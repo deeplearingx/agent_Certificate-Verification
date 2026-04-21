@@ -1,76 +1,73 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-参数报告生成模块 - 负责Markdown报告生成、表格渲染
+Parameter report helpers for the LangGraph parameter check.
 
-从 param_check.py 和 core/report_generator.py 迁移
+This module keeps the public helper names used by `parameter.py`, but the
+implementation is intentionally small and stable:
+- clean up known failure markers
+- normalize uncertainty text when tool-based calculation is used
+- build parameter tables
+- summarize batch detail tables by measurement point, not by parameter name
 """
 
+from __future__ import annotations
+
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
-# 本地导入
-from langchain_app.utils import get_app_config, AppConfig
-from langchain_app.core import VerificationReport
-from .parser import (
-    parse_value_with_unit,
-    extract_basis_code,
-    to_plain_decimal,
-)
+from langchain_app.utils import AppConfig, get_app_config
 
 
-def get_config(cfg: Optional[AppConfig] = None):
-    """获取配置对象"""
+def get_config(cfg: Optional[AppConfig] = None) -> AppConfig:
     return cfg or get_app_config()
 
 
+def _escape_markdown_table_cell(value: Any) -> str:
+    text = "" if value is None else str(value).strip()
+    if not text:
+        return "-"
+    text = text.replace("\\", "\\\\")
+    text = text.replace("\r\n", "<br>").replace("\n", "<br>").replace("\r", "<br>")
+    text = text.replace("|", "\\|")
+    return text
+
+
 def enforce_kb_missing_fail(md: str) -> str:
-    """强制知识库缺失时失败"""
+    """Normalize KB-missing cases to REVIEW rather than FAIL."""
     if not md:
         return md
 
-    # 检查是否包含 KB_NOT_FOUND 或 KB_ABSENT 标记
-    if any(tag in md for tag in ["KB_NOT_FOUND", "KB_ABSENT", "知识库未匹配"]):
-        # 强制将 PASS 标记为 FAIL
-        md = re.sub(r"\*\*PASS\*\*", "**FAIL**", md)
-        md = re.sub(r"✅\s*PASS", "❌ FAIL", md)
-
-        # 检查是否包含具体的 fail 原因
+    if any(tag in md for tag in ("KB_NOT_FOUND", "KB_ABSENT", "知识库未匹配")):
+        md = re.sub(r"\*\*PASS\*\*", "**REVIEW**", md)
+        md = re.sub(r"✅\s*PASS", "⚠ REVIEW", md)
         if "知识库未匹配" not in md and "KB_NOT_FOUND" not in md:
-            md = re.sub(r"(\|.*\|.*\|)", r"\1知识库未匹配，强制判定为失败", md)
-
+            md = re.sub(r"(\|.*\|.*\|)", r"\1知识库未匹配，需人工核验", md)
     return md
 
 
 def enforce_uncertainty_by_tool(md: str) -> str:
-    """强制按工具计算不确定度"""
+    """Normalize wording so tool-based uncertainty calculation is explicit."""
     if not md:
         return md
 
-    # 查找所有包含不确定度的表格
-    table_pattern = r"(\|.*?\|.*?(?:不确定度|U|u).*?\|.*?\|)"
-    tables = re.findall(table_pattern, md, flags=re.DOTALL)
-
-    if tables:
-        for table in tables:
-            # 强制将不确定度计算结果视为工具计算
-            md = md.replace(
-                table,
-                table.replace("手动计算", "工具计算")
-                     .replace("人工计算", "工具计算")
-            )
-
+    md = md.replace("手动计算", "工具计算")
+    md = md.replace("人工计算", "工具计算")
     return md
 
 
 def build_param_table(entries: List[Dict], top_k: int = 10) -> str:
-    """构建参数表格"""
     if not entries:
-        return "| 参数名 | 测量值 | 单位 | 范围 | 误差 | 不确定度 | 状态 |\n|------|------|------|------|------|--------|------|\n| - | - | - | - | - | - | KB_ABSENT |\n"
+        return (
+            "| 参数名 | 测量值 | 单位 | 范围 | 误差 | 不确定度 | 状态 |\n"
+            "|------|------|------|------|------|--------|------|\n"
+            "| - | - | - | - | - | - | KB_ABSENT |\n"
+        )
 
-    table_lines = []
-    table_lines.append("| 参数名 | 测量值 | 单位 | 范围 | 误差 | 不确定度 | 状态 |")
-    table_lines.append("|------|------|------|------|------|--------|------|")
+    table_lines = [
+        "| 参数名 | 测量值 | 单位 | 范围 | 误差 | 不确定度 | 状态 |",
+        "|------|------|------|------|------|--------|------|",
+    ]
 
     for entry in entries[:top_k]:
         param_name = entry.get("参数名称", entry.get("PARAM_NAME", "-"))
@@ -80,64 +77,175 @@ def build_param_table(entries: List[Dict], top_k: int = 10) -> str:
         error_val = str(entry.get("误差", entry.get("error_val", "-")))
         u_val = str(entry.get("不确定度", entry.get("cert_u", "-")))
         status = entry.get("status", "PASS")
-
-        table_lines.append(f"| {param_name} | {measure_val} | {unit} | {range_val} | {error_val} | {u_val} | {status} |")
+        row = [
+            _escape_markdown_table_cell(param_name),
+            _escape_markdown_table_cell(measure_val),
+            _escape_markdown_table_cell(unit),
+            _escape_markdown_table_cell(range_val),
+            _escape_markdown_table_cell(error_val),
+            _escape_markdown_table_cell(u_val),
+            _escape_markdown_table_cell(status),
+        ]
+        table_lines.append("| " + " | ".join(row) + " |")
 
     if len(entries) > top_k:
-        table_lines.append(f"| ... 等{len(entries)-top_k}个参数 | ... | ... | ... | ... | ... | ... |")
+        table_lines.append(f"| ... 其余{len(entries) - top_k}个参数 | ... | ... | ... | ... | ... | ... |")
 
     return "\n".join(table_lines)
 
 
 def extract_param_names_from_table(md: str) -> List[str]:
-    """从 Markdown 表格中提取参数名称列"""
+    """Extract the first column values from the first parameter-style table."""
     if not md:
         return []
 
-    param_names = []
-    lines = md.split("\n")
+    lines = md.splitlines()
+    param_names: List[str] = []
+    in_table = False
+    header_seen = False
 
-    for i, line in enumerate(lines):
-        if "| 参数名" in line:
-            # 找到表头行，下面一行是分隔符
-            if i + 2 < len(lines):
-                # 遍历表格数据行
-                j = i + 2
-                while j < len(lines) and "|" in lines[j]:
-                    cells = lines[j].split("|")
-                    if len(cells) >= 2:
-                        param_name = cells[1].strip()
-                        if param_name and param_name != "..." and param_name != "-":
-                            param_names.append(param_name)
-                    j += 1
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            if in_table:
+                break
+            continue
 
-    return param_names
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        if not header_seen:
+            if any(token in stripped for token in ("参数名", "测量点", "点位")):
+                header_seen = True
+                in_table = True
+            continue
+
+        if all(set(cell) <= {"-", ":"} for cell in cells):
+            continue
+        if not cells:
+            continue
+
+        first_cell = cells[0]
+        if first_cell and first_cell != "-":
+            param_names.append(first_cell)
+
+    # De-duplicate while preserving order
+    seen = set()
+    unique_names = []
+    for name in param_names:
+        if name not in seen:
+            seen.add(name)
+            unique_names.append(name)
+    return unique_names
+
+
+def _extract_detail_table_lines(md: str) -> List[str]:
+    """Extract the first batch detail table from a generated report."""
+    if not md:
+        return []
+
+    lines = md.splitlines()
+    start_idx = None
+    for idx, line in enumerate(lines):
+        if "参数核验详情" in line:
+            start_idx = idx + 1
+            break
+
+    if start_idx is None:
+        for idx, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("|") and "判定" in stripped:
+                start_idx = idx
+                break
+
+    if start_idx is None:
+        return []
+
+    table_lines: List[str] = []
+    in_table = False
+    for line in lines[start_idx:]:
+        stripped = line.strip()
+        if stripped.startswith("|"):
+            in_table = True
+            table_lines.append(line)
+            continue
+        if in_table:
+            break
+
+    return table_lines
+
+
+def _summarize_detail_table_lines(table_lines: List[str]) -> Dict[str, int]:
+    """Count PASS / FAIL / ERROR / UNKNOWN rows in a detail table."""
+    summary = {"pass": 0, "fail": 0, "error": 0, "unknown": 0, "total": 0}
+    if not table_lines:
+        return summary
+
+    status_idx = None
+    for line in table_lines:
+        if not line.startswith("|"):
+            continue
+
+        cols = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if status_idx is None:
+            for idx, col in enumerate(cols):
+                if col in {"判定", "status", "状态"}:
+                    status_idx = idx
+                    break
+            continue
+
+        if all(set(col) <= {"-", ":", " "} for col in cols):
+            continue
+        if status_idx >= len(cols):
+            continue
+
+        status = cols[status_idx].upper()
+        summary["total"] += 1
+        if "PASS" in status:
+            summary["pass"] += 1
+        elif "FAIL" in status:
+            summary["fail"] += 1
+        elif "ERROR" in status:
+            summary["error"] += 1
+        else:
+            summary["unknown"] += 1
+
+    return summary
 
 
 def build_batch_summary_table(param_names: List[str], results: List[Dict]) -> str:
-    """构建批次摘要表格"""
-    table_lines = []
-    table_lines.append("| 参数名 | 状态 | 说明 |")
-    table_lines.append("|------|------|------|")
+    """Build a simple summary table keyed by parameter name."""
+    table_lines = [
+        "| 参数名 | 状态 | 说明 |",
+        "|------|------|------|",
+    ]
 
     for param_name in param_names:
         param_results = [r for r in results if r.get("param_name") == param_name]
         if param_results:
-            status = param_results[0].get("status", "ERROR")
-            reason = param_results[0].get("reason", "-")
-            status_icon = "✅" if status == "PASS" else "❌" if status == "FAIL" else "⚠️"
-            status_text = f"{status_icon} {status}"
-            table_lines.append(f"| {param_name} | {status_text} | {reason} |")
+            status = str(param_results[0].get("status", "ERROR"))
+            reason = str(param_results[0].get("reason", "-"))
+            status_icon = "✅" if status == "PASS" else "❌" if status == "FAIL" else "⏳"
+            row = [
+                _escape_markdown_table_cell(param_name),
+                _escape_markdown_table_cell(f"{status_icon} {status}"),
+                _escape_markdown_table_cell(reason),
+            ]
+            table_lines.append("| " + " | ".join(row) + " |")
         else:
-            table_lines.append(f"| {param_name} | ⚠️ ERROR | 未找到核验结果 |")
+            row = [
+                _escape_markdown_table_cell(param_name),
+                _escape_markdown_table_cell("⏳ ERROR"),
+                _escape_markdown_table_cell("未找到核验结果"),
+            ]
+            table_lines.append("| " + " | ".join(row) + " |")
 
     return "\n".join(table_lines)
 
 
 def enforce_batch_summary_from_table(
-    md: str, expected_param_names: Optional[List[str]] = None
+    md: str,
+    expected_param_names: Optional[List[str]] = None,
 ) -> str:
-    """强制从表格生成批次摘要"""
+    """Prepend a batch summary based on the detail table rows."""
     if not md:
         return md
 
@@ -145,36 +253,28 @@ def enforce_batch_summary_from_table(
     if expected_param_names:
         param_names = expected_param_names
 
-    if not param_names:
+    detail_summary = _summarize_detail_table_lines(_extract_detail_table_lines(md))
+    if not param_names and detail_summary["total"] == 0:
         return md
 
-    # 构建简单的批次摘要
-    summary_lines = []
-    summary_lines.append("## 批次摘要")
+    if detail_summary["total"] > 0:
+        pass_count = detail_summary["pass"]
+        fail_count = detail_summary["fail"]
+        error_count = detail_summary["error"]
+        unknown_count = detail_summary["unknown"]
+        total_count = detail_summary["total"]
+    else:
+        pass_count = fail_count = error_count = unknown_count = 0
+        total_count = len(param_names)
 
-    # 统计状态
-    pass_count = 0
-    fail_count = 0
-    error_count = 0
-    unknown_count = 0
-
-    lines = md.split("\n")
-    for line in lines:
-        if "|" in line and line.strip() and not any(keyword in line for keyword in ["| 参数名", "|------"]):
-            cells = [cell.strip() for cell in line.split("|")]
-            if len(cells) > 2 and cells[0] and cells[0] != "-":
-                status = cells[-1].strip() if len(cells) > 1 else "UNKNOWN"
-                if "PASS" in status:
-                    pass_count += 1
-                elif "FAIL" in status:
-                    fail_count += 1
-                elif "ERROR" in status:
-                    error_count += 1
-                else:
-                    unknown_count += 1
-
-    summary_lines.append(f"| 参数总数 | 通过 | 失败 | 错误 | 未知 |")
-    summary_lines.append(f"|---------|------|------|------|------|")
-    summary_lines.append(f"| {len(param_names)} | {pass_count} | {fail_count} | {error_count} | {unknown_count} |")
+    summary_lines = [
+        "## 批次统计",
+        f"- 参数种类: {len(param_names)} 个",
+        f"- 测量点数: {total_count} 个",
+        "",
+        "| 测量点总数 | 通过 | 失败 | 错误 | 未知 |",
+        "|---------|------|------|------|------|",
+        f"| {total_count} | {pass_count} | {fail_count} | {error_count} | {unknown_count} |",
+    ]
 
     return "\n".join(summary_lines) + "\n" + md

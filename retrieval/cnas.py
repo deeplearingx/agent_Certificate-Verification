@@ -16,7 +16,8 @@ class CnasRetrievalService:
         self,
         db_dir: str,
         collection_name: str = "calibration_data",
-        embedding_model: str = "BAAI/bge-m3"
+        embedding_model: str = "BAAI/bge-m3",
+        embedding_function=None,
     ):
         """
         初始化 CNAS 检索服务
@@ -29,7 +30,8 @@ class CnasRetrievalService:
         self.db = VectorDatabase(
             collection_name=collection_name,
             persist_directory=db_dir,
-            embedding_model=embedding_model
+            embedding_model=embedding_model,
+            embedding_function=embedding_function,
         )
         self.db_dir = db_dir
         self.collection_name = collection_name
@@ -74,10 +76,19 @@ class CnasRetrievalService:
         """获取集合信息"""
         return self.db.get_collection_info()
 
+    def search_calibration_by_criterion(
+        self,
+        query: str,
+        k: int = 5,
+        filter_condition: Optional[Dict[str, Any]] = None
+    ) -> List[Document]:
+        """兼容旧接口名。"""
+        return self.search_calibration_data(query, k, filter_condition)
+
 
 # ==================== 工厂函数 ====================
 
-def create_cnas_retrieval_service(config) -> CnasRetrievalService:
+def create_cnas_retrieval_service(config, embedding_function=None) -> CnasRetrievalService:
     """
     根据配置创建 CNAS 检索服务
 
@@ -90,7 +101,8 @@ def create_cnas_retrieval_service(config) -> CnasRetrievalService:
     return CnasRetrievalService(
         db_dir=config.cnas_db_dir,
         collection_name=config.cnas_collection,
-        embedding_model=config.embed_model_path
+        embedding_model=config.embed_model_path,
+        embedding_function=embedding_function,
     )
 
 

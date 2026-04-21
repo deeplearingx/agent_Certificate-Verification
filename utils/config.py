@@ -10,6 +10,7 @@ import os
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Optional
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -38,6 +39,16 @@ def _env_bool(name: str, default: bool) -> bool:
     if value in (None, ""):
         return default
     return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if value in (None, ""):
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 @dataclass(frozen=True)
@@ -109,6 +120,57 @@ class AppConfig:
             reports_dir=Path(_env_str("REPORTS_DIR", str(root_dir / "reports"))),
         )
 
+    @classmethod
+    def from_runtime_namespace(cls, runtime_cfg: Any) -> "AppConfig":
+        """从旧的运行时命名空间恢复 AppConfig。"""
+        if isinstance(runtime_cfg, cls):
+            return runtime_cfg
+        if runtime_cfg is None:
+            return get_app_config()
+
+        def _get(name: str, default: Any) -> Any:
+            return getattr(runtime_cfg, name, default)
+
+        root_dir = Path(_get("ROOT_DIR", _get("root_dir", ROOT_DIR))).resolve()
+
+        def _path(value: Any, default: Path) -> Path:
+            if value in (None, ""):
+                return default
+            p = Path(value)
+            return p if p.is_absolute() else (root_dir / p)
+
+        return cls(
+            root_dir=root_dir,
+            api_key=_get("API_KEY", _get("api_key", "")),
+            api_base=_get("API_BASE", _get("api_base", "https://api.deepseek.com/v1")),
+            model=_get("MODEL", _get("model", "deepseek-chat")),
+            temperature=float(_get("TEMPERATURE", _get("temperature", 0.1))),
+            max_tokens=int(_get("MAX_TOKENS", _get("max_tokens", 2048))),
+            topk=int(_get("TOPK", _get("topk", 50))),
+            batch_size=int(_get("BATCH_SIZE", _get("batch_size", 5))),
+            max_workers=int(_get("MAX_WORKERS", _get("max_workers", 5))),
+            embed_model_path=str(_path(_get("EMBED_MODEL_PATH", _get("embed_model_path", root_dir / "models")), root_dir / "models")),
+            cnas_db_dir=str(_path(_get("CNAS_DB_DIR", _get("cnas_db_dir", root_dir / "vector_db" / "cnas_calibration")), root_dir / "vector_db" / "cnas_calibration")),
+            temperature_db_dir=str(_path(_get("TEMP_DB_DIR", _get("temperature_db_dir", root_dir / "vector_db" / "temperature")), root_dir / "vector_db" / "temperature")),
+            general_cycle_db_dir=str(_path(_get("GENERAL_DB_DIR", _get("general_cycle_db_dir", root_dir / "vector_db" / "general_cycle")), root_dir / "vector_db" / "general_cycle")),
+            huawei_cycle_db_dir=str(_path(_get("HUAWEI_DB_DIR", _get("huawei_cycle_db_dir", root_dir / "vector_db" / "huawei_cycle")), root_dir / "vector_db" / "huawei_cycle")),
+            address_db_dir=str(_path(_get("ADDR_DB_DIR", _get("address_db_dir", root_dir / "vector_db" / "address")), root_dir / "vector_db" / "address")),
+            cnas_collection=str(_get("CNAS_COLLECTION", _get("cnas_collection", "calibration_data"))),
+            address_collection=str(_get("ADDR_COLLECTION", _get("address_collection", "calibration_address"))),
+            default_cycle=str(_get("DEFAULT_CYCLE", _get("default_cycle", "12个月"))),
+            use_llm_verification=_coerce_bool(_get("USE_LLM_VERIFICATION", _get("use_llm_verification", True)), True),
+            use_llm_location_check=_coerce_bool(_get("USE_LLM_LOCATION_CHECK", _get("use_llm_location_check", True)), True),
+            must_match_threshold=float(_get("MUST_MATCH_THRESHOLD", _get("must_match_threshold", 0.45))),
+            optional_match_threshold=float(_get("OPTIONAL_MATCH_THRESHOLD", _get("optional_match_threshold", 0.45))),
+            llm_temperature=float(_get("LLM_TEMPERATURE", _get("llm_temperature", 0.0))),
+            llm_max_tokens=int(_get("LLM_MAX_TOKENS", _get("llm_max_tokens", 256))),
+            local_pdf_dir=_path(_get("LOCAL_PDF_DIR", _get("local_pdf_dir", root_dir / "local_pdf")), root_dir / "local_pdf"),
+            local_md_dir=_path(_get("LOCAL_MD_DIR", _get("local_md_dir", root_dir / "local_md")), root_dir / "local_md"),
+            local_json_dir=_path(_get("LOCAL_JSON_DIR", _get("local_json_dir", root_dir / "local_json")), root_dir / "local_json"),
+            final_reports_dir=_path(_get("FINAL_REPORTS_DIR", _get("final_reports_dir", root_dir / "final_reports")), root_dir / "final_reports"),
+            reports_dir=_path(_get("REPORTS_DIR", _get("reports_dir", root_dir / "reports")), root_dir / "reports"),
+        )
+
     def ensure_directories(self) -> "AppConfig":
         """确保目录存在"""
         for path in [
@@ -147,6 +209,8 @@ class AppConfig:
             MODEL=self.model,
             TEMPERATURE=self.temperature,
             MAX_TOKENS=self.max_tokens,
+            ROOT_DIR=str(self.root_dir),
+            root_dir=str(self.root_dir),
             TOPK=self.topk,
             BATCH_SIZE=self.batch_size,
             max_workers=self.max_workers,
@@ -180,3 +244,12 @@ class AppConfig:
 def get_app_config() -> AppConfig:
     """获取应用配置"""
     return AppConfig.from_env().ensure_directories()
+
+
+def coerce_app_config(cfg: Optional[Any]) -> AppConfig:
+    """将 AppConfig 或旧 runtime namespace 统一为 AppConfig。"""
+    if isinstance(cfg, AppConfig):
+        return cfg
+    if cfg is None:
+        return get_app_config()
+    return AppConfig.from_runtime_namespace(cfg).ensure_directories()

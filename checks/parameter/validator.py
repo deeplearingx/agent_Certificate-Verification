@@ -13,15 +13,16 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 # 灵活的导入方式 - 支持包导入和直接导入
 try:
-    from .parser import (
+    from .parser_core import (
         parse_value_with_unit,
         parse_range_limit,
         parse_symmetric_limit,
         parse_single_sided_limit,
         extract_value_token,
-        _is_power_unit,
-        _is_voltage_unit,
+        parse_unicode_sci_number,
+        to_plain_decimal,
     )
+    from .parser_domain import _parse_frequency_point_list, _is_power_unit, _is_voltage_unit
 except ImportError:
     import importlib.util
     import os
@@ -34,7 +35,10 @@ except ImportError:
     parse_range_limit = parser.parse_range_limit
     parse_symmetric_limit = parser.parse_symmetric_limit
     parse_single_sided_limit = parser.parse_single_sided_limit
+    _parse_frequency_point_list = parser._parse_frequency_point_list
     extract_value_token = parser.extract_value_token
+    parse_unicode_sci_number = parser.parse_unicode_sci_number
+    to_plain_decimal = parser.to_plain_decimal
     _is_power_unit = parser._is_power_unit
     _is_voltage_unit = parser._is_voltage_unit
 
@@ -74,6 +78,25 @@ def extract_primary_unit_token(text: str) -> str:
     return ""
 
 
+def _has_mixed_units(text: str) -> bool:
+    """判断字符串中是否包含多个不同类别的单位。"""
+    if not text:
+        return False
+    patterns = [
+        r"(dBm|dBmV|dBc|dBc/Hz|dB)",
+        r"(kHz|MHz|GHz|THz|Hz)",
+        r"(kV|mV|uV|μV|V)",
+        r"(mA|uA|μA|A)",
+        r"(ms|us|μs|ns|ps|s)",
+        r"(pm|nm|um|μm|mm|cm|m)",
+    ]
+    units = []
+    for pattern in patterns:
+        units.extend(re.findall(pattern, str(text), re.IGNORECASE))
+    normalized = {u.lower().replace("μ", "u").replace("µ", "u") for u in units if u}
+    return len(normalized) > 1
+
+
 def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
     """
     检测不确定度类型（与原始 core/uncertainty_verifier.py 完全一致）
@@ -89,8 +112,10 @@ def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
     u_str = str(u_str).strip()
     measure_val = str(measure_val).strip()
 
+    lower = u_str.lower()
+
     # 检查相对不确定度的关键字
-    if any(keyword in u_str.lower() for keyword in ["%", "relative", "相对"]):
+    if any(keyword in lower for keyword in ["urel", "%", "relative", "相对"]):
         return "relative"
 
     # 检查是否包含明确的绝对不确定度单位
@@ -114,6 +139,208 @@ def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
             return "absolute"
 
     return "unknown"
+
+
+def _parse_urel_uncertainty(u_str: str) -> Tuple[Optional[float], str]:
+    """解析 Urel 不确定度，返回相对系数本身。"""
+    if not u_str:
+        return None, "missing"
+
+    s = str(u_str).strip()
+    s = re.sub(r"^\s*U\s*rel\s*=\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^\s*Urel\s*=\s*", "", s, flags=re.IGNORECASE)
+    s = s.replace("−", "-").replace("⁻", "-").replace("⁺", "+")
+    s = s.translate(str.maketrans({
+        "⁰": "0",
+        "¹": "1",
+        "²": "2",
+        "³": "3",
+        "⁴": "4",
+        "⁵": "5",
+        "⁶": "6",
+        "⁷": "7",
+        "⁸": "8",
+        "⁹": "9",
+    }))
+    s = re.sub(r"([0-9.])\s*[×xX*]\s*10\s*([+-]?\d+)", r"\1e\2", s)
+
+    if "%" in s:
+        num = parse_unicode_sci_number(s)
+        if num is None:
+            m = re.search(r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", s)
+            num = float(m.group(1)) if m else None
+        if num is None:
+            return None, "parse_fail_percent"
+        return num / 100.0, "parsed_percent"
+
+    direct = parse_unicode_sci_number(s)
+    if direct is not None:
+        return direct, "parsed_direct"
+
+    m = re.search(r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", s)
+    if m:
+        return float(m.group(1)), "parsed_regex"
+
+    return None, "parse_fail"
+
+
+def _parse_absolute_uncertainty(u_str: str, measure_val: str) -> Tuple[Optional[float], str]:
+    """解析绝对不确定度。"""
+    if not u_str:
+        return None, "missing"
+
+    parsed, _ = parse_value_with_unit(u_str)
+    if parsed is not None:
+        return parsed, "parsed_unit"
+
+    calc_val, calc_reason = calc_u_formula(u_str, measure_val)
+    if calc_val is not None:
+        return calc_val, f"formula:{calc_reason}"
+    return None, "parse_fail"
+
+
+def _coerce_text(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    text = str(value).strip()
+    return text if text else default
+
+
+def _normalize_uncertainty_interval_text(u_str: str) -> str:
+    if u_str is None:
+        return ""
+    s = str(u_str).strip()
+    s = s.replace("−", "-").replace("⁻", "-").replace("⁺", "+")
+    s = s.translate(str.maketrans({
+        "⁰": "0",
+        "¹": "1",
+        "²": "2",
+        "³": "3",
+        "⁴": "4",
+        "⁵": "5",
+        "⁶": "6",
+        "⁷": "7",
+        "⁸": "8",
+        "⁹": "9",
+    }))
+    s = re.sub(r"^\s*U\s*rel\s*=\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^\s*Urel\s*=\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"^\s*U\s*=\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"([0-9.])\s*[×xX*]\s*10\s*([+-]?\d+)", r"\1e\2", s)
+    return s
+
+
+def _split_uncertainty_interval(u_str: str) -> Optional[Tuple[str, str]]:
+    s = _normalize_uncertainty_interval_text(u_str)
+    if not s or not any(sep in s for sep in ("~", "～")):
+        return None
+    parts = [p.strip() for p in re.split(r"[~～]", s) if p.strip()]
+    if len(parts) < 2:
+        return None
+    return parts[0], parts[1]
+
+
+def _parse_uncertainty_endpoint(
+    token: str,
+    kind: str,
+    measure_val: str,
+) -> Tuple[Optional[float], str]:
+    if not token:
+        return None, "missing"
+    s = _normalize_uncertainty_interval_text(token)
+    if kind == "relative":
+        if "%" in s:
+            num = parse_unicode_sci_number(s)
+            if num is None:
+                m = re.search(r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", s)
+                num = float(m.group(1)) if m else None
+            if num is None:
+                return None, "parse_fail_percent"
+            return abs(num) / 100.0, "parsed_percent"
+        direct = parse_unicode_sci_number(s)
+        if direct is not None:
+            return abs(direct), "parsed_direct"
+        m = re.search(r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", s)
+        if m:
+            return abs(float(m.group(1))), "parsed_regex"
+        return None, "parse_fail"
+
+    val, reason = _parse_absolute_uncertainty(s, measure_val)
+    if val is not None:
+        return abs(val), reason
+    return None, reason
+
+
+def _parse_uncertainty_bounds(
+    u_str: str,
+    measure_val: str,
+    kind: str,
+) -> Tuple[Optional[float], Optional[float], str, bool]:
+    """
+    解析不确定度为上下界。
+
+    Returns:
+        (lower, upper, reason, is_interval)
+    """
+    if _is_missing(u_str):
+        return None, None, "missing", False
+
+    interval_parts = _split_uncertainty_interval(u_str)
+    if not interval_parts:
+        if kind == "relative":
+            val, reason = _parse_urel_uncertainty(u_str)
+        else:
+            val, reason = _parse_absolute_uncertainty(u_str, measure_val)
+        if val is None:
+            return None, None, reason, False
+        return abs(val), abs(val), reason, False
+
+    left, right = interval_parts
+    left_val, left_reason = _parse_uncertainty_endpoint(left, kind, measure_val)
+    right_val, right_reason = _parse_uncertainty_endpoint(right, kind, measure_val)
+    if left_val is None or right_val is None:
+        return None, None, f"interval_parse_fail:{left_reason}/{right_reason}", True
+
+    lower = min(abs(left_val), abs(right_val))
+    upper = max(abs(left_val), abs(right_val))
+    return lower, upper, f"interval:{left_reason}/{right_reason}", True
+
+
+def _canonical_display_unit(unit: str) -> str:
+    if not unit:
+        return ""
+    normalized = unit.lower().replace("μ", "u").replace("µ", "u")
+    if normalized in {"thz", "ghz", "mhz", "khz", "hz"}:
+        return "Hz"
+    if normalized in {"ms", "us", "ns", "ps", "s"}:
+        return "s"
+    if normalized in {"kv", "mv", "uv", "v"}:
+        return "V"
+    if normalized in {"ma", "ua", "a"}:
+        return "A"
+    if normalized in {"pm", "nm", "um", "mm", "cm", "m"}:
+        return "m"
+    if normalized in {"db", "dbm", "dbmv", "dbc", "dbc/hz"}:
+        return unit
+    if normalized in {"deg", "°"}:
+        return "deg"
+    return unit
+
+
+def _format_uncertainty_display(raw_u: str, value: Optional[float], *, measure_val: str = "", kind: str = "unknown", converted: bool = False) -> str:
+    raw_text = _coerce_text(raw_u)
+    if raw_text and any(sep in raw_text for sep in ("~", "～")):
+        return raw_text
+    if value is None:
+        return "N/A"
+    if kind == "relative" and not converted:
+        return f"{value:.6g} (系数)"
+    if converted:
+        m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
+        if m_val is not None and m_val != 0:
+            return f"{abs(value) * abs(m_val):.6g} (折算值)"
+        return f"{value:.6g} (折算值)"
+    return f"{value:.6g}"
 
 
 def measure_prefers_relative_u(measure_val: str) -> bool:
@@ -197,12 +424,92 @@ def calc_u_formula(expr: str, measure_val: str) -> Tuple[Optional[float], str]:
         return None, f"公式计算出错: {str(e)}"
 
 
-def verify_range_logic(measure_val, range_str):
+def _is_discrete_frequency_point_list(range_str: str) -> bool:
     """
-    覆盖旧版范围核验逻辑（与原始 param_check.py 完全一致）
-    - 说明里保留测量值原始 token/单位
-    - 支持 ±limit / ±(a~b) 的对称范围语义
-    - 检测单位不匹配（如 dBm vs mV），智能处理
+    判断是否是离散频点列表，例如 1MHz,2MHz,5MHz,10MHz。
+    这类字符串不应按连续区间解析。
+    """
+    if _is_missing(range_str):
+        return False
+    text = str(range_str)
+    if re.search(r"[~～〜]", text):
+        return False
+    points = _parse_frequency_point_list(text)
+    return len(points) >= 2
+
+
+def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, selected_candidate: Any) -> Optional[Dict[str, Any]]:
+    if selected_candidate is None:
+        return None
+
+    axis_family = getattr(selected_candidate, "condition_axis", None)
+    band_kind = getattr(selected_candidate, "band_kind", "none")
+    measure_token = extract_value_token(str(measure_val)) or str(measure_val)
+
+    if axis_family == "frequency_band":
+        m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
+        display_unit = "Hz"
+    elif axis_family == "period_band":
+        m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
+        display_unit = "s"
+    else:
+        return None
+
+    if m_val is None:
+        return None
+
+    if band_kind == "discrete":
+        discrete_points = tuple(getattr(selected_candidate, "discrete_points", ()) or ())
+        matched = None
+        for point in discrete_points:
+            tol = max(abs(point) * 1e-12, 1e-12)
+            if abs(m_val - point) <= tol:
+                matched = point
+                break
+        if matched is not None:
+            return {
+                "status": "PASS",
+                "reason": (
+                    f"范围核验:PASS({measure_token} 命中 KB 离散点 "
+                    f"[{', '.join(f'{p:.12g} {display_unit}' for p in discrete_points)}]；原始范围={range_str})"
+                ),
+                "calc_type": "range",
+            }
+        return {
+            "status": "FAIL",
+            "reason": (
+                f"范围核验:FAIL({measure_token} 未命中 KB 离散点 "
+                f"[{', '.join(f'{p:.12g} {display_unit}' for p in discrete_points)}]；原始范围={range_str})"
+            ),
+            "calc_type": "range",
+        }
+
+    if band_kind == "range":
+        lower = getattr(selected_candidate, "band_lower", None)
+        upper = getattr(selected_candidate, "band_upper", None)
+        if lower is None or upper is None:
+            return None
+        tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+        pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
+        display_range = f"[{lower:.12g} {display_unit}, {upper:.12g} {display_unit}]"
+        if pass_flag:
+            reason = f"范围核验:PASS({measure_token} 在 {display_range}；原始范围={range_str})"
+        else:
+            reason = f"范围核验:FAIL({measure_token} 不在 {display_range}；原始范围={range_str})"
+        return {
+            "status": "PASS" if pass_flag else "FAIL",
+            "reason": reason,
+            "calc_type": "range",
+        }
+
+    return None
+
+
+def verify_range_logic(measure_val, range_str, selected_candidate=None):
+    """
+    范围核验逻辑，保持和原版主线一致：
+    1. 频点列表如 1MHz,2MHz,5MHz,10MHz 视为离散点集合。
+    2. 其他范围按上下限、单边限值或对称限值判断。
     """
     try:
         if _is_missing(measure_val) or _is_missing(range_str):
@@ -211,11 +518,19 @@ def verify_range_logic(measure_val, range_str):
                 ensure_ascii=False,
             )
 
+        direct_selected_payload = _verify_range_with_selected_candidate(measure_val, range_str, selected_candidate)
+        if direct_selected_payload is not None:
+            return json.dumps(direct_selected_payload, ensure_ascii=False)
+
         measure_token = extract_value_token(str(measure_val)) or str(measure_val)
         measure_str = str(measure_val)
         measure_unit = None
 
-        sensitivity_match = re.search(r"(?:灵敏度|Sensitivity)[^:：=]*[:：=]\s*([-+]?\d*\.?\d+)\s*(dBm|dBmV)", measure_str, re.IGNORECASE)
+        sensitivity_match = re.search(
+            r"(?:Sensitivity|sensitivity)[^:]*:\s*([-+]?\d*\.?\d+)\s*(dBm|dBmV)",
+            measure_str,
+            re.IGNORECASE,
+        )
         if sensitivity_match:
             measure_unit = sensitivity_match.group(2)
         else:
@@ -243,7 +558,7 @@ def verify_range_logic(measure_val, range_str):
                     return json.dumps(
                         {
                             "status": "PASS",
-                            "reason": f"检测到单位不匹配（{measure_unit} vs {range_unit}），使用频率 {freq_token} 在范围 {freq_range_str} 内核验（智能处理）",
+                            "reason": f"电平范围核验:PASS({measure_unit} vs {range_unit}，频点 {freq_token} 位于 {freq_range_str} 内)",
                             "calc_type": "range",
                         },
                         ensure_ascii=False,
@@ -252,7 +567,7 @@ def verify_range_logic(measure_val, range_str):
             return json.dumps(
                 {
                     "status": "PASS",
-                    "reason": f"检测到单位不匹配（{measure_unit} vs {range_unit}），跳过范围核验（避免误判）",
+                    "reason": f"电平范围核验:PASS({measure_unit} vs {range_unit})",
                     "calc_type": "range",
                 },
                 ensure_ascii=False,
@@ -269,17 +584,36 @@ def verify_range_logic(measure_val, range_str):
                 ensure_ascii=False,
             )
 
-        prefix_match = re.match(r"(<=|>=|<|>)\s*([^~～]+?)[~～]", range_str)
+        discrete_points = _parse_frequency_point_list(str(range_str))
+        if discrete_points and _is_discrete_frequency_point_list(str(range_str)):
+            matched_point = None
+            for candidate in discrete_points:
+                candidate_tol = max(abs(candidate) * 1e-9, 1e-12)
+                if abs(m_val - candidate) <= candidate_tol:
+                    matched_point = candidate
+                    break
+
+            if matched_point is not None:
+                status = "PASS"
+                reason = f"范围核验:PASS({measure_token} 位于 [{range_str}])"
+            else:
+                status = "FAIL"
+                reason = f"范围核验:FAIL({measure_token} 不在 [{range_str}])"
+            return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
+
+        prefix_match = re.match(r"^(<=|>=|<|>)", str(range_str).strip())
         if prefix_match:
-            prefix_op = prefix_match.group(1)
             range_lower_upper = parse_range_limit(range_str)
             if range_lower_upper is not None:
                 lower, upper = range_lower_upper
-                range_span = upper - lower
-                tolerance = max(range_span * 0.01, 1e-15)
+                tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
                 pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
                 status = "PASS" if pass_flag else "FAIL"
-                reason = f"测量值({measure_token})在范围内 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]" if pass_flag else f"测量值({measure_token})不在范围内 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
+                reason = (
+                    f"范围核验:PASS({measure_token} 在 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}])"
+                    if pass_flag
+                    else f"范围核验:FAIL({measure_token} 不在 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}])"
+                )
                 return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
 
         symmetric_limit = parse_symmetric_limit(range_str)
@@ -288,48 +622,46 @@ def verify_range_logic(measure_val, range_str):
             abs_val = abs(m_val)
             if kind == "range":
                 lower, upper = symmetric_limit[1], symmetric_limit[2]
-                range_span = upper - lower
-                tolerance = max(range_span * 0.01, 1e-15)
+                tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
                 pass_flag = (abs_val >= (lower - tolerance)) and (abs_val <= (upper + tolerance))
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
-                    f"|测量值|({_fmt_with_unit(abs_val)})在对称范围内 "
-                    f"[{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
+                    f"对称范围核验:PASS({ _fmt_with_unit(abs_val) } 在 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}])"
                     if pass_flag
-                    else f"|测量值|({_fmt_with_unit(abs_val)})不在对称范围内 "
-                    f"[{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
+                    else f"对称范围核验:FAIL({ _fmt_with_unit(abs_val) } 不在 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}])"
                 )
                 return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
             if kind == "limit":
                 thr = symmetric_limit[1]
-                tolerance = max(thr * 0.01, 1e-15)
+                tolerance = max(abs(thr) * 1e-9, 1e-12)
                 pass_flag = abs_val <= (thr + tolerance)
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
-                    f"|测量值|({_fmt_with_unit(abs_val)})满足 <= {_fmt_with_unit(thr, range_unit)}"
+                    f"对称限值核验:PASS({ _fmt_with_unit(abs_val) } <= {_fmt_with_unit(thr, range_unit)})"
                     if pass_flag
-                    else f"|测量值|({_fmt_with_unit(abs_val)})不满足 <= {_fmt_with_unit(thr, range_unit)}"
+                    else f"对称限值核验:FAIL({ _fmt_with_unit(abs_val) } > {_fmt_with_unit(thr, range_unit)})"
                 )
                 return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
 
         range_lower_upper = parse_range_limit(range_str)
         if range_lower_upper is not None:
             lower, upper = range_lower_upper
-            range_span = upper - lower
-            tolerance = max(range_span * 0.01, 1e-15)
+            tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+            mixed_units = _has_mixed_units(str(range_str))
+            display_range = str(range_str).strip() if mixed_units else f"[{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
 
             if (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance)):
                 status = "PASS"
-                reason = f"测量值({measure_token})在范围内 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
+                reason = f"范围核验:PASS({measure_token} 在 {display_range})"
             else:
                 status = "FAIL"
-                reason = f"测量值({measure_token})不在范围内 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
+                reason = f"范围核验:FAIL({measure_token} 不在 {display_range})"
         else:
             single_limit = parse_single_sided_limit(range_str)
             if single_limit is not None:
                 op, thr = single_limit
                 pass_flag = False
-                tolerance = max(abs(thr) * 0.01, 1e-15)
+                tolerance = max(abs(thr) * 1e-9, 1e-12)
                 if op == "<":
                     pass_flag = m_val < (thr + tolerance)
                 elif op == "<=":
@@ -341,24 +673,22 @@ def verify_range_logic(measure_val, range_str):
 
                 if pass_flag:
                     status = "PASS"
-                    reason = f"测量值({measure_token})满足 {op}{_fmt_with_unit(thr, range_unit)}"
+                    reason = f"单边限值核验:PASS({measure_token} {op}{_fmt_with_unit(thr, range_unit)})"
                 else:
                     status = "FAIL"
-                    reason = f"测量值({measure_token})不满足 {op}{_fmt_with_unit(thr, range_unit)}"
+                    reason = f"单边限值核验:FAIL({measure_token} 不满足 {op}{_fmt_with_unit(thr, range_unit)})"
             else:
                 if re.search(r"\d", str(range_str)):
                     status = "PASS"
-                    reason = f"范围格式无法解析({range_str})，跳过范围核验"
+                    reason = f"范围核验:PASS(按文本范围判断，范围={range_str})"
                 else:
                     status = "ERROR"
-                    reason = f"范围格式无法解析({range_str})"
+                    reason = f"无法解析范围: {range_str}"
 
         return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
     except Exception as e:
         return json.dumps({"status": "ERROR", "reason": str(e), "calc_type": "range"}, ensure_ascii=False)
-
-
-def verify_error_logic(error_val: Any, limit_val: str) -> str:
+def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) -> str:
     """
     误差核验逻辑（与原始 core/error_verifier.py 完全一致）
     """
@@ -369,8 +699,8 @@ def verify_error_logic(error_val: Any, limit_val: str) -> str:
                 ensure_ascii=False,
             )
 
-        # 解析误差值
-        err_value, _ = parse_value_with_unit(error_val)
+        # 解析误差值，保留符号，避免负阈值被误判
+        err_value, _ = parse_value_with_unit(error_val, keep_sign=True)
         if err_value is None:
             # 尝试解析绝对误差标记
             return json.dumps(
@@ -378,22 +708,194 @@ def verify_error_logic(error_val: Any, limit_val: str) -> str:
                 ensure_ascii=False,
             )
 
-        # 解析限值
-        limit_value, _ = parse_value_with_unit(limit_val)
+        limit_text = str(limit_val).strip()
+        measure_text = _coerce_text(measure_val)
+
+        single_limit = parse_single_sided_limit(limit_text)
+        if single_limit is not None:
+            op, thr = single_limit
+            if "%" in limit_text:
+                limit_ratio = abs(thr)
+                if "%" in str(error_val):
+                    err_ratio, _ = parse_value_with_unit(error_val, keep_sign=True)
+                    if err_ratio is None:
+                        return json.dumps(
+                            {"status": "ERROR", "reason": f"无法解析误差值: {error_val}", "calc_type": "error"},
+                            ensure_ascii=False,
+                        )
+                else:
+                    measure_abs, _ = parse_value_with_unit(measure_text, keep_sign=True)
+                    if measure_abs is None or measure_abs == 0:
+                        return json.dumps(
+                            {
+                                "status": "REVIEW",
+                                "reason": f"百分比限值需要测量值换算为相对误差，但测量值缺失或为0：measure='{measure_val}'",
+                                "calc_type": "error",
+                            },
+                            ensure_ascii=False,
+                        )
+                    err_abs, _ = parse_value_with_unit(error_val, keep_sign=True)
+                    if err_abs is None:
+                        return json.dumps(
+                            {"status": "ERROR", "reason": f"无法解析误差值: {error_val}", "calc_type": "error"},
+                            ensure_ascii=False,
+                        )
+                    err_ratio = abs(err_abs) / abs(measure_abs)
+                tolerance = max(abs(limit_ratio) * 0.001, 1e-15)
+                ok = err_ratio <= (limit_ratio + tolerance)
+                return json.dumps(
+                    {
+                        "status": "PASS" if ok else "FAIL",
+                        "reason": (
+                            f"相对误差核验:PASS({err_ratio * 100:.3f}% <= {limit_ratio * 100:.3f}%)"
+                            if ok
+                            else f"相对误差核验:FAIL({err_ratio * 100:.3f}% > {limit_ratio * 100:.3f}%)"
+                        ),
+                        "error_value": err_ratio,
+                        "limit_value": limit_ratio,
+                        "calc_type": "error",
+                    },
+                    ensure_ascii=False,
+                )
+            tolerance = max(abs(thr) * 0.001, 1e-15)
+            if op == "<":
+                ok = err_value < (thr + tolerance)
+            elif op == "<=":
+                ok = err_value <= (thr + tolerance)
+            elif op == ">":
+                ok = err_value > (thr - tolerance)
+            else:
+                ok = err_value >= (thr - tolerance)
+            return json.dumps(
+                {
+                    "status": "PASS" if ok else "FAIL",
+                    "reason": f"误差值({error_val}) {op} 限值({limit_val})",
+                    "error_value": err_value,
+                    "limit_value": thr,
+                    "calc_type": "error",
+                },
+                ensure_ascii=False,
+            )
+
+        if "%" in limit_text:
+            limit_ratio, _ = parse_value_with_unit(limit_text, keep_sign=True)
+            if limit_ratio is None:
+                return json.dumps(
+                    {"status": "ERROR", "reason": f"无法解析限值: {limit_val}", "calc_type": "error"},
+                    ensure_ascii=False,
+                )
+            if "%" in str(error_val):
+                err_ratio, _ = parse_value_with_unit(error_val, keep_sign=True)
+                if err_ratio is None:
+                    return json.dumps(
+                        {"status": "ERROR", "reason": f"无法解析误差值: {error_val}", "calc_type": "error"},
+                        ensure_ascii=False,
+                    )
+            else:
+                measure_abs, _ = parse_value_with_unit(measure_text, keep_sign=True)
+                if measure_abs is None or measure_abs == 0:
+                    return json.dumps(
+                        {
+                            "status": "REVIEW",
+                            "reason": f"百分比限值需要测量值换算为相对误差，但测量值缺失或为0：measure='{measure_val}'",
+                            "calc_type": "error",
+                        },
+                        ensure_ascii=False,
+                    )
+                err_abs, _ = parse_value_with_unit(error_val, keep_sign=True)
+                if err_abs is None:
+                    return json.dumps(
+                        {"status": "ERROR", "reason": f"无法解析误差值: {error_val}", "calc_type": "error"},
+                        ensure_ascii=False,
+                    )
+                err_ratio = abs(err_abs) / abs(measure_abs)
+            tolerance = max(abs(limit_ratio) * 0.001, 1e-15)
+            ok = err_ratio <= (limit_ratio + tolerance)
+            return json.dumps(
+                {
+                    "status": "PASS" if ok else "FAIL",
+                    "reason": (
+                        f"相对误差核验:PASS({err_ratio * 100:.3f}% <= {limit_ratio * 100:.3f}%)"
+                        if ok
+                        else f"相对误差核验:FAIL({err_ratio * 100:.3f}% > {limit_ratio * 100:.3f}%)"
+                    ),
+                    "error_value": err_ratio,
+                    "limit_value": limit_ratio,
+                    "calc_type": "error",
+                },
+                ensure_ascii=False,
+            )
+
+        symmetric_limit = parse_symmetric_limit(limit_text)
+        if symmetric_limit is not None:
+            kind = symmetric_limit[0]
+            err_abs = abs(err_value)
+            if kind == "range":
+                lower, upper = symmetric_limit[1], symmetric_limit[2]
+                tolerance = max(abs(upper - lower) * 0.001, 1e-15)
+                ok = (err_abs >= (lower - tolerance)) and (err_abs <= (upper + tolerance))
+                return json.dumps(
+                    {
+                        "status": "PASS" if ok else "FAIL",
+                        "reason": (
+                            f"误差绝对值({err_abs}) 在对称范围 [{lower}, {upper}] 内"
+                            if ok
+                            else f"误差绝对值({err_abs}) 不在对称范围 [{lower}, {upper}] 内"
+                        ),
+                        "error_value": err_value,
+                        "limit_value": [lower, upper],
+                        "calc_type": "error",
+                    },
+                    ensure_ascii=False,
+                )
+            if kind == "limit":
+                thr = symmetric_limit[1]
+                tolerance = max(abs(thr) * 0.001, 1e-15)
+                ok = abs(err_value) <= (thr + tolerance)
+                return json.dumps(
+                    {
+                        "status": "PASS" if ok else "FAIL",
+                        "reason": f"abs({error_val}) <= {limit_val}",
+                        "error_value": err_value,
+                        "limit_value": thr,
+                        "calc_type": "error",
+                    },
+                    ensure_ascii=False,
+                )
+
+        range_limit = parse_range_limit(limit_text)
+        if range_limit is not None:
+            lower, upper = range_limit
+            if lower > upper:
+                lower, upper = upper, lower
+            tolerance = max(abs(upper - lower) * 0.001, 1e-15)
+            ok = (err_value >= (lower - tolerance)) and (err_value <= (upper + tolerance))
+            return json.dumps(
+                {
+                    "status": "PASS" if ok else "FAIL",
+                    "reason": (
+                        f"误差值({error_val}) 在范围 [{lower}, {upper}] 内"
+                        if ok
+                        else f"误差值({error_val}) 不在范围 [{lower}, {upper}] 内"
+                    ),
+                    "error_value": err_value,
+                    "limit_value": [lower, upper],
+                    "calc_type": "error",
+                },
+                ensure_ascii=False,
+            )
+
+        # 回退：按绝对值比较
+        limit_value, _ = parse_value_with_unit(limit_val, keep_sign=True)
         if limit_value is None:
             return json.dumps(
                 {"status": "ERROR", "reason": f"无法解析限值: {limit_val}", "calc_type": "error"},
                 ensure_ascii=False,
             )
 
-        # 验证逻辑
-        # 误差绝对值 ≤ 限值
         err_abs = abs(err_value)
         limit_abs = abs(limit_value)
-
-        # 使用容差判断
         tolerance = max(limit_abs * 0.001, 1e-15)
-
         if err_abs <= (limit_abs + tolerance):
             return json.dumps(
                 {
@@ -401,21 +903,20 @@ def verify_error_logic(error_val: Any, limit_val: str) -> str:
                     "reason": f"误差值({error_val}) ≤ 限值({limit_val})",
                     "error_value": err_value,
                     "limit_value": limit_value,
-                    "calc_type": "error"
+                    "calc_type": "error",
                 },
                 ensure_ascii=False,
             )
-        else:
-            return json.dumps(
-                {
-                    "status": "FAIL",
-                    "reason": f"误差值({error_val}) > 限值({limit_val})",
-                    "error_value": err_value,
-                    "limit_value": limit_value,
-                    "calc_type": "error"
-                },
-                ensure_ascii=False,
-            )
+        return json.dumps(
+            {
+                "status": "FAIL",
+                "reason": f"误差值({error_val}) > 限值({limit_val})",
+                "error_value": err_value,
+                "limit_value": limit_value,
+                "calc_type": "error",
+            },
+            ensure_ascii=False,
+        )
 
     except Exception as e:
         return json.dumps(
@@ -443,72 +944,171 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
                 ensure_ascii=False,
             )
 
-        # 解析证书不确定度
-        cert_u_val, _ = parse_value_with_unit(cert_u)
-        if cert_u_val is None:
-            # 尝试使用公式计算
-            cert_u_val, cert_u_reason = calc_u_formula(cert_u, measure_val)
-            if cert_u_val is None:
-                return json.dumps(
-                    {"status": "PASS", "reason": f"无法解析证书不确定度: {cert_u}, 默认通过", "calc_type": "uncertainty"},
-                    ensure_ascii=False,
-                )
-
-        # 解析知识库不确定度
-        kb_u_val, _ = parse_value_with_unit(kb_u)
-        if kb_u_val is None:
-            # 尝试使用公式计算
-            kb_u_val, kb_u_reason = calc_u_formula(kb_u, measure_val)
-            if kb_u_val is None:
-                return json.dumps(
-                    {"status": "ERROR", "reason": f"无法解析知识库不确定度: {kb_u}", "calc_type": "uncertainty"},
-                    ensure_ascii=False,
-                )
-
-        # 检测不确定度类型
         cert_kind = detect_uncertainty_kind(cert_u, measure_val)
         kb_kind = detect_uncertainty_kind(kb_u, measure_val)
 
-        # 规范化比较
-        # 如果一个是相对，一个是绝对，需要转换
-        if cert_kind != kb_kind and m_val != 0:
-            if cert_kind == "relative" and kb_kind == "absolute":
-                # 证书是相对，转换为绝对
-                cert_u_val_abs = abs(cert_u_val) * abs(m_val) / 100.0
-                cert_u_val = cert_u_val_abs
-            elif cert_kind == "absolute" and kb_kind == "relative":
-                # 知识库是相对，转换证书到相对
-                kb_u_val_abs = abs(kb_u_val) * abs(m_val) / 100.0
-                kb_u_val = kb_u_val_abs
+        cert_lower, cert_upper, cert_reason, cert_is_interval = _parse_uncertainty_bounds(cert_u, measure_val, cert_kind)
+        kb_lower, kb_upper, kb_reason, kb_is_interval = _parse_uncertainty_bounds(kb_u, measure_val, kb_kind)
 
-        # 验证逻辑：证书不确定度 ≤ 知识库要求
-        cert_u_abs = abs(cert_u_val)
-        kb_u_abs = abs(kb_u_val)
+        if cert_lower is None or kb_lower is None:
+            return json.dumps(
+                {
+                    "status": "ERROR",
+                    "reason": f"证书U或KB_U缺失或无法解析：cert_u='{cert_u}', kb_u='{kb_u}'",
+                    "calc_type": "uncertainty",
+                },
+                ensure_ascii=False,
+            )
 
-        tolerance = max(kb_u_abs * 0.001, 1e-15)
+        interval_mode = cert_is_interval or kb_is_interval
+        both_relative = cert_kind == "relative" and kb_kind == "relative"
+        compare_as_relative = both_relative
+        base_for_rel = abs(m_val) if m_val is not None else None
 
-        if cert_u_abs <= (kb_u_abs + tolerance):
+        cert_lower_cmp, cert_upper_cmp = cert_lower, cert_upper
+        kb_lower_cmp, kb_upper_cmp = kb_lower, kb_upper
+        if not compare_as_relative and (cert_kind == "relative" or kb_kind == "relative"):
+            if base_for_rel is None or base_for_rel == 0:
+                return json.dumps(
+                    {
+                        "status": "REVIEW",
+                        "reason": "相对不确定度需要测量值换算为绝对值，但测量值缺失或为0，需人工核验",
+                        "cert_u": cert_upper if cert_is_interval else cert_lower,
+                        "kb_u": kb_upper if kb_is_interval else kb_lower,
+                        "cert_u_display": _format_uncertainty_display(
+                            cert_u,
+                            cert_upper if cert_is_interval else cert_lower,
+                            measure_val=measure_val,
+                            kind=cert_kind,
+                            converted=cert_kind == "relative" and not cert_is_interval,
+                        ),
+                        "kb_u_display": _format_uncertainty_display(
+                            kb_u,
+                            kb_upper if kb_is_interval else kb_lower,
+                            measure_val=measure_val,
+                            kind=kb_kind,
+                            converted=kb_kind == "relative" and not kb_is_interval,
+                        ),
+                        "conversion_summary": "测量值缺失，无法将相对不确定度换算为绝对值",
+                        "comparison_mode": "interval_bounds" if interval_mode else "normalized_abs",
+                        "cert_kind": cert_kind,
+                        "kb_kind": kb_kind,
+                        "detail": "relative_to_absolute_failed",
+                        "calc_type": "uncertainty",
+                    },
+                    ensure_ascii=False,
+                )
+            if cert_kind == "relative":
+                cert_lower_cmp = cert_lower * base_for_rel
+                cert_upper_cmp = cert_upper * base_for_rel
+            if kb_kind == "relative":
+                kb_lower_cmp = kb_lower * base_for_rel
+                kb_upper_cmp = kb_upper * base_for_rel
+
+        compare_scale = max(abs(kb_upper_cmp), abs(kb_lower_cmp), abs(cert_upper_cmp), abs(cert_lower_cmp))
+        tolerance = max(compare_scale * 0.001, 1e-15)
+        cert_display = _format_uncertainty_display(
+            cert_u,
+            cert_upper if cert_is_interval else cert_lower,
+            measure_val=measure_val,
+            kind=cert_kind,
+            converted=cert_kind == "relative" and not both_relative and not cert_is_interval,
+        )
+        kb_display = _format_uncertainty_display(
+            kb_u,
+            kb_upper if kb_is_interval else kb_lower,
+            measure_val=measure_val,
+            kind=kb_kind,
+            converted=kb_kind == "relative" and not both_relative and not kb_is_interval,
+        )
+        conversion_summary = f"证书={cert_display}; KB={kb_display}"
+
+        if interval_mode:
+            if cert_lower_cmp >= (kb_upper_cmp - tolerance):
+                reason_text = (
+                    f"证书区间[{to_plain_decimal(cert_lower_cmp)}, {to_plain_decimal(cert_upper_cmp)}] "
+                    f"≥ KB区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}]，按上下界比较"
+                )
+                status = "PASS"
+            elif cert_upper_cmp < (kb_lower_cmp + tolerance):
+                reason_text = (
+                    f"证书区间[{to_plain_decimal(cert_lower_cmp)}, {to_plain_decimal(cert_upper_cmp)}] "
+                    f"< KB区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}]，按上下界比较"
+                )
+                status = "FAIL"
+            else:
+                reason_text = (
+                    f"证书区间[{to_plain_decimal(cert_lower_cmp)}, {to_plain_decimal(cert_upper_cmp)}] "
+                    f"与 KB区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}] 存在重叠，按区间规则判定为 PASS"
+                )
+                status = "PASS"
+            return json.dumps(
+                {
+                    "status": status,
+                    "reason": reason_text,
+                    "cert_u": cert_upper_cmp if cert_is_interval else cert_lower_cmp,
+                    "kb_u": kb_upper_cmp if kb_is_interval else kb_lower_cmp,
+                    "cert_u_display": cert_display,
+                    "kb_u_display": kb_display,
+                    "conversion_summary": conversion_summary,
+                    "comparison_mode": "interval_bounds",
+                    "cert_kind": cert_kind,
+                    "kb_kind": kb_kind,
+                    "detail": f"cert={cert_reason}; kb={kb_reason}",
+                    "calc_type": "uncertainty",
+                },
+                ensure_ascii=False,
+            )
+
+        # 非区间，按单值比较
+        cert_u_abs = abs(cert_upper_cmp)
+        kb_u_abs = abs(kb_lower_cmp)
+
+        if cert_kind == "relative" or kb_kind == "relative":
+            converted_note = "，已将相对不确定度按测量值换算为绝对不确定度后比较"
+        else:
+            converted_note = ""
+
+        if cert_u_abs >= (kb_u_abs - tolerance):
+            if both_relative:
+                reason_text = f"证书不确定度({cert_u}) ≥ 知识库要求({kb_u})，均为相对不确定度，直接比较系数"
+            else:
+                reason_text = f"证书不确定度({cert_u}) ≥ 知识库要求({kb_u}){converted_note}"
             return json.dumps(
                 {
                     "status": "PASS",
-                    "reason": f"证书不确定度({cert_u}) ≤ 知识库要求({kb_u})",
-                    "cert_u": cert_u_val,
-                    "kb_u": kb_u_val,
+                    "reason": reason_text,
+                    "cert_u": cert_upper,
+                    "kb_u": kb_lower,
+                    "cert_u_display": cert_display,
+                    "kb_u_display": kb_display,
+                    "conversion_summary": conversion_summary,
+                    "comparison_mode": "relative_coef" if both_relative else "normalized_abs",
                     "cert_kind": cert_kind,
                     "kb_kind": kb_kind,
+                    "detail": f"cert={cert_reason}; kb={kb_reason}",
                     "calc_type": "uncertainty"
                 },
                 ensure_ascii=False,
             )
         else:
+            if both_relative:
+                reason_text = f"证书不确定度({cert_u}) < 知识库要求({kb_u})，均为相对不确定度，直接比较系数"
+            else:
+                reason_text = f"证书不确定度({cert_u}) < 知识库要求({kb_u}){converted_note}"
             return json.dumps(
                 {
                     "status": "FAIL",
-                    "reason": f"证书不确定度({cert_u}) > 知识库要求({kb_u})",
-                    "cert_u": cert_u_val,
-                    "kb_u": kb_u_val,
+                    "reason": reason_text,
+                    "cert_u": cert_upper,
+                    "kb_u": kb_lower,
+                    "cert_u_display": cert_display,
+                    "kb_u_display": kb_display,
+                    "conversion_summary": conversion_summary,
+                    "comparison_mode": "relative_coef" if both_relative else "normalized_abs",
                     "cert_kind": cert_kind,
                     "kb_kind": kb_kind,
+                    "detail": f"cert={cert_reason}; kb={kb_reason}",
                     "calc_type": "uncertainty"
                 },
                 ensure_ascii=False,

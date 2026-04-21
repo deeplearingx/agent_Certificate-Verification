@@ -285,8 +285,8 @@ cp .env.example .env
 |--------|---------|------|
 | cnas_calibration | CNAS认可的校准能力 | 参数与不确定度核验 |
 | temperature | 温度要求.xlsx | 环境条件核验 |
-| general_cycle | 通用建议校准周期.xlsx | 校准周期核验 |
-| huawei_cycle | 华为建议校准周期.xlsx | 华为设备周期核验 |
+| general_cycle_data | 通用建议校准周期.xlsx | 校准周期核验 |
+| huawei_cycle_data | 华为建议校准周期.xlsx | 华为设备周期核验 |
 | address | 校准地点.xlsx | 校准地点核验 |
 
 ## 与原始项目兼容性

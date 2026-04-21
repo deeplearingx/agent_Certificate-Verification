@@ -6,6 +6,6 @@
 包含配置管理等工具函数
 """
 
-from .config import AppConfig, get_app_config
+from .config import AppConfig, coerce_app_config, get_app_config
 
-__all__ = ["AppConfig", "get_app_config"]
+__all__ = ["AppConfig", "coerce_app_config", "get_app_config"]

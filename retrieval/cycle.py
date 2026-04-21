@@ -26,14 +26,16 @@ class CycleRetrievalService:
             huawei_db_dir: 华为特定周期数据库目录
             embedding_model: 嵌入模型名称
         """
+        self.general_collection_name = "general_cycle_data"
+        self.huawei_collection_name = "huawei_cycle_data"
         self.general_db = VectorDatabase(
-            collection_name="general_cycle",
+            collection_name=self.general_collection_name,
             persist_directory=general_db_dir,
             embedding_model=embedding_model
         )
 
         self.huawei_db = VectorDatabase(
-            collection_name="huawei_cycle",
+            collection_name=self.huawei_collection_name,
             persist_directory=huawei_db_dir,
             embedding_model=embedding_model
         )
@@ -56,7 +58,10 @@ class CycleRetrievalService:
         Returns:
             List[Document]: 检索结果
         """
-        return self.general_db.similarity_search(instrument_name, k)
+        try:
+            return self.general_db.similarity_search(instrument_name, k)
+        except Exception:
+            return self._search_with_fallback(self.general_db_dir, ["general_cycle_data", "general_cycle"], instrument_name, k)
 
     def search_huawei_cycle(
         self,
@@ -73,7 +78,10 @@ class CycleRetrievalService:
         Returns:
             List[Document]: 检索结果
         """
-        return self.huawei_db.similarity_search(instrument_name, k)
+        try:
+            return self.huawei_db.similarity_search(instrument_name, k)
+        except Exception:
+            return self._search_with_fallback(self.huawei_db_dir, ["huawei_cycle_data", "huawei_cycle"], instrument_name, k)
 
     def search_cycle_requirements(
         self,
@@ -123,6 +131,38 @@ class CycleRetrievalService:
             "general": self.general_db.get_collection_info(),
             "huawei": self.huawei_db.get_collection_info()
         }
+
+    def _search_with_fallback(self, db_dir: str, collection_names: List[str], query: str, k: int) -> List[Document]:
+        """Fallback to whichever collection name exists in the persisted DB."""
+        import chromadb
+        from chromadb.config import Settings
+
+        client = chromadb.PersistentClient(path=db_dir, settings=Settings(anonymized_telemetry=False))
+        for collection_name in collection_names:
+            try:
+                collection = client.get_collection(collection_name)
+            except Exception:
+                continue
+
+            try:
+                data = collection.get(limit=k, offset=0, include=["documents", "metadatas"])
+            except Exception:
+                continue
+
+            documents = data.get("documents") or []
+            metadatas = data.get("metadatas") or []
+            if not documents:
+                continue
+
+            scored = []
+            for doc_text, metadata in zip(documents, metadatas):
+                text = f"{doc_text or ''} {metadata or {}}"
+                score = 1.0 if query and query in text else 0.5
+                scored.append((Document(page_content=doc_text or "", metadata=metadata or {}), score))
+            scored.sort(key=lambda item: item[1], reverse=True)
+            return [doc for doc, _ in scored[:k]]
+
+        return []
 
 
 # ==================== 工厂函数 ====================

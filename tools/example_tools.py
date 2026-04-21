@@ -6,7 +6,17 @@
 包含与原始项目功能匹配的各项核验工具
 """
 
-from langchain.tools import tool
+try:
+    from langchain.tools import tool
+except ModuleNotFoundError:
+    def tool(*args, **kwargs):
+        if args and callable(args[0]) and not kwargs:
+            return args[0]
+
+        def decorator(func):
+            return func
+
+        return decorator
 from typing import List, Dict, Any, Optional
 from pathlib import Path
 import json
@@ -214,7 +224,7 @@ def location_check(json_content: str) -> str:
 
             report = check_location(
                 temp_json_path,
-                cfg=config.to_runtime_namespace(),
+                cfg=config,
                 embedder_obj=embedder
             )
 
@@ -253,7 +263,7 @@ def cycle_check(json_content: str) -> str:
         try:
             report = check_cycle_reasonableness(
                 temp_json_path,
-                config.to_runtime_namespace()
+                config
             )
 
             return report
@@ -294,7 +304,7 @@ def parameter_check(json_content: str) -> str:
 
             report = run_llm_mode(
                 temp_json_path,
-                config.to_runtime_namespace(),
+                config,
                 embedder_obj=embedder
             )
 

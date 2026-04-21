@@ -17,7 +17,7 @@ from typing import Dict, Any, Optional, List, Tuple
 from pathlib import Path
 
 # 本地导入
-from langchain_app.utils import get_app_config, AppConfig
+from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import AddressRetrievalService, create_address_retrieval_service
 from langchain_app.retrieval import CnasRetrievalService, create_cnas_retrieval_service
@@ -27,7 +27,7 @@ from langchain_app.retrieval import CnasRetrievalService, create_cnas_retrieval_
 
 def get_config(cfg: Optional[AppConfig] = None):
     """获取配置对象"""
-    return cfg or get_app_config()
+    return coerce_app_config(cfg)
 
 
 # ========== 工具函数 ==========
@@ -84,7 +84,7 @@ def is_specific_location(text: str) -> bool:
 
 # ========== LLM 调用模块 ==========
 
-def llm_is_specific_location(llm_client: LLMClient, location_text: str) -> Dict[str, Any]:
+def llm_is_specific_location(llm_client: Optional[LLMClient], location_text: str) -> Dict[str, Any]:
     """
     大模型审核具体地点是否足够具体
     """
@@ -107,8 +107,12 @@ def llm_is_specific_location(llm_client: LLMClient, location_text: str) -> Dict[
         "signals里放你识别到的具体性线索类别，例如：楼层/房间/实验室/车间/楼栋/区域/编号 等。"
     )
 
+    client = llm_client
+    if client is None:
+        return {"is_specific": False, "reason": "LLM客户端未初始化", "signals": []}
+
     try:
-        resp = llm_client.invoke_text(user_prompt, system_prompt)
+        resp = client.invoke_text(user_prompt, system_prompt)
         txt = resp.strip()
         txt = re.sub(r"^```json\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
 
@@ -213,6 +217,7 @@ def verify_calibration_location(
     location_text: str,
     has_star: bool,
     topk: int = 5,
+    llm_client: Optional[LLMClient] = None,
 ) -> Dict[str, Any]:
     """校准地点核验（按*号分流）"""
     loc = (location_text or "").strip()
@@ -245,8 +250,9 @@ def verify_calibration_location(
             contains_addr = addr
             break
 
-    MUST_MATCH_THRESHOLD = 0.45
-    OPTIONAL_MATCH_THRESHOLD = 0.45
+    MUST_MATCH_THRESHOLD = getattr(cfg, "must_match_threshold", 0.45)
+    OPTIONAL_MATCH_THRESHOLD = getattr(cfg, "optional_match_threshold", 0.45)
+    thr = OPTIONAL_MATCH_THRESHOLD
 
     def matched_db(strict: bool) -> Tuple[bool, float]:
         thr = MUST_MATCH_THRESHOLD if strict else OPTIONAL_MATCH_THRESHOLD
@@ -274,43 +280,56 @@ def verify_calibration_location(
                 "db_hits": hits,
             }
 
-    if cfg.use_llm_location_check:
-        llm_client = LLMClient(config=cfg)
-        llm_judge = llm_is_specific_location(llm_client, loc)
-        if llm_judge["is_specific"]:
+        if cfg.use_llm_location_check:
+            llm_judge = llm_is_specific_location(llm_client, loc)
+            if llm_judge["is_specific"]:
+                return {
+                    "status": "PASS",
+                    "reason": "仪器带*：地点未命中地址库，但LLM判定地点描述足够具体",
+                    "has_star": True,
+                    "matched_db": False,
+                    "contains_hit": contains_hit,
+                    "contains_addr": contains_addr,
+                    "best_dist": best_dist,
+                    "threshold": thr,
+                    "specificity_source": "llm",
+                    "specificity_detail": llm_judge,
+                    "db_hits": hits,
+                }
+            else:
+                return {
+                    "status": "FAIL",
+                    "reason": "仪器带*：地点未命中地址库，且LLM判定描述不够具体（需具体到楼栋/楼层/房间/设施/车间等）",
+                    "has_star": True,
+                    "matched_db": False,
+                    "contains_hit": contains_hit,
+                    "contains_addr": contains_addr,
+                    "best_dist": best_dist,
+                    "threshold": thr,
+                    "specificity_source": "llm",
+                    "specificity_detail": llm_judge,
+                    "db_hits": hits,
+                }
+
+        # 不用LLM，走regex
+        if is_specific_location(loc):
             return {
                 "status": "PASS",
-                "reason": "仪器带*：地点未命中地址库，但LLM判定地点描述足够具体",
+                "reason": "仪器带*：地点未命中地址库，但代码识别到地点描述足够具体",
                 "has_star": True,
                 "matched_db": False,
                 "contains_hit": contains_hit,
                 "contains_addr": contains_addr,
                 "best_dist": best_dist,
                 "threshold": thr,
-                "specificity_source": "llm",
-                "specificity_detail": llm_judge,
-                "db_hits": hits,
-            }
-        else:
-            return {
-                "status": "FAIL",
-                "reason": "仪器带*：地点未命中地址库，且LLM判定描述不够具体（需具体到楼栋/楼层/房间/设施/车间等）",
-                "has_star": True,
-                "matched_db": False,
-                "contains_hit": contains_hit,
-                "contains_addr": contains_addr,
-                "best_dist": best_dist,
-                "threshold": thr,
-                "specificity_source": "llm",
-                "specificity_detail": llm_judge,
+                "specificity_source": "regex",
+                "specificity_detail": None,
                 "db_hits": hits,
             }
 
-    # 不用LLM，走regex
-    if is_specific_location(loc):
         return {
-            "status": "PASS",
-            "reason": "仪器带*：地点未命中地址库，但代码识别到地点描述足够具体",
+            "status": "FAIL",
+            "reason": "仪器带*：地点未命中地址库，且代码未识别到楼栋/楼层/房间/设施/车间等",
             "has_star": True,
             "matched_db": False,
             "contains_hit": contains_hit,
@@ -322,16 +341,33 @@ def verify_calibration_location(
             "db_hits": hits,
         }
 
+    # ---------- 不带* ----------
+    ok, thr = matched_db(strict=True)
+    if ok:
+        return {
+            "status": "PASS",
+            "reason": f"仪器不带*：地点命中地址库（best_dist={best_dist}) 或包含库内地址",
+            "has_star": False,
+            "matched_db": True,
+            "contains_hit": contains_hit,
+            "contains_addr": contains_addr,
+            "best_dist": best_dist,
+            "threshold": thr,
+            "specificity_source": "db",
+            "specificity_detail": None,
+            "db_hits": hits,
+        }
+
     return {
         "status": "FAIL",
-        "reason": "仪器带*：地点未命中地址库，且代码未识别到楼栋/楼层/房间/设施/车间等",
-        "has_star": True,
+        "reason": "仪器不带*：地点必须来自地址库，但当前地点未匹配到库内校准地址",
+        "has_star": False,
         "matched_db": False,
         "contains_hit": contains_hit,
         "contains_addr": contains_addr,
         "best_dist": best_dist,
         "threshold": thr,
-        "specificity_source": "regex",
+        "specificity_source": "db",
         "specificity_detail": None,
         "db_hits": hits,
     }
@@ -402,6 +438,7 @@ def check_location(
     cfg: Optional[AppConfig] = None,
     stop_event=None,
     embedder_obj=None,
+    llm_client: Optional[LLMClient] = None,
 ) -> str:
     """
     校准地点核验入口（与原始函数完全兼容）
@@ -432,11 +469,19 @@ def check_location(
 
     has_star = any(any(it["has_star"] for it in out["instruments"]) for out in basis_details)
 
+    client = llm_client
+    if client is None and cfg.use_llm_location_check:
+        try:
+            client = LLMClient(config=cfg)
+        except Exception:
+            client = None
+
     loc_res = verify_calibration_location(
         cfg=cfg,
         location_text=location_text,
         has_star=has_star,
         topk=5,
+        llm_client=client,
     )
 
     # ============ 报告输出 ============

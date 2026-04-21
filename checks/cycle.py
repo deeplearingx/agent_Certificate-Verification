@@ -18,7 +18,7 @@ from pathlib import Path
 from datetime import datetime
 
 # 本地导入
-from langchain_app.utils import get_app_config, AppConfig
+from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import CycleRetrievalService, create_cycle_retrieval_service
 
@@ -27,7 +27,7 @@ from langchain_app.retrieval import CycleRetrievalService, create_cycle_retrieva
 
 def get_config(cfg: Optional[AppConfig] = None):
     """获取配置对象"""
-    return cfg or get_app_config()
+    return coerce_app_config(cfg)
 
 
 # ========== 工具函数 ==========
@@ -166,7 +166,7 @@ def check_env_consistency(temp: str, rh: str, temp_in: str, rh_in: str):
 # ========== LLM 调用模块 ==========
 
 def verify_cycle_with_llm(
-    llm_client: LLMClient,
+    llm_client: Optional[LLMClient],
     client_name: str,
     instrument_name: str,
     criterion: str,
@@ -201,8 +201,16 @@ def verify_cycle_with_llm(
         "请判断证书记录的校准周期是否合理，并严格返回 JSON。"
     )
 
+    client = llm_client
+    if client is None:
+        return {
+            "find": 0,
+            "reason": "LLM客户端未初始化",
+            "table": "",
+        }
+
     try:
-        resp = llm_client.invoke_text(user_prompt, system_prompt)
+        resp = client.invoke_text(user_prompt, system_prompt)
         content = resp.strip()
         if content.startswith("```json"):
             content = content[7:]
@@ -228,6 +236,7 @@ def check_cycle_reasonableness(
     cfg: Optional[AppConfig] = None,
     stop_event=None,
     embedder_obj=None,
+    llm_client: Optional[LLMClient] = None,
 ) -> str:
     """
     校准周期合理性核验（与原始函数完全兼容）
@@ -263,7 +272,12 @@ def check_cycle_reasonableness(
 
     env_consistency_result = check_env_consistency(temp, rh, temp_in, rh_in)
 
-    llm_client = LLMClient(config=cfg)
+    client = llm_client
+    if client is None:
+        try:
+            client = LLMClient(config=cfg)
+        except Exception:
+            client = None
     cycle_service = create_cycle_retrieval_service(cfg)
 
     all_db_entries = []
@@ -287,7 +301,7 @@ def check_cycle_reasonableness(
                 })
 
             if db_entries:
-                llm_result = verify_cycle_with_llm(llm_client, client_name, instrument_name, criterion, report_cycle,
+                llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
                                                    db_entries)
                 if llm_result.get("find", 0) == 1:
                     all_db_entries.extend(db_entries)
@@ -306,7 +320,7 @@ def check_cycle_reasonableness(
                 })
 
             if db_entries:
-                llm_result = verify_cycle_with_llm(llm_client, client_name, instrument_name, criterion, report_cycle,
+                llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
                                                    db_entries)
                 if llm_result.get("find", 0) == 1:
                     all_db_entries.extend(db_entries)
@@ -320,7 +334,7 @@ def check_cycle_reasonableness(
                 "来源": "默认标准(兜底)"
             }]
 
-            llm_result = verify_cycle_with_llm(llm_client, client_name, instrument_name, criterion, report_cycle,
+            llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
                                                default_entry)
 
             if llm_result.get("find", 0) == 1:
@@ -340,6 +354,12 @@ def check_cycle_reasonableness(
             seen.add(key)
 
     report = VerificationReport()
+    report.set_header(
+        source_name=Path(json_file).name,
+        model=getattr(cfg, "model", ""),
+        temperature=getattr(cfg, "temperature", 0.0),
+        topk=getattr(cfg, "topk", 3),
+    )
     report.add_section("# [报告] 校准周期合理性核验报告")
     report.add_section("")
     report.add_section(f"**客户名称：** {client_name}")

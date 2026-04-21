@@ -1,106 +1,53 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-报告组装节点
+Final report assembly node.
 """
 
+import time
 from pathlib import Path
 
+from langchain_app.core.report_generator import build_verification_report_header
 from langchain_app.graph.state import VerificationState
-from langchain_app.core import VerificationReport
 
 
 def assemble_report_node(state: VerificationState) -> VerificationState:
-    """
-    组装最终核验报告
-
-    Args:
-        state: 当前状态
-
-    Returns:
-        VerificationState: 更新后的状态
-    """
     state.set_progress(1.0, "报告组装")
     state.add_log("开始报告组装")
 
     try:
-        report = VerificationReport()
-        source_name = Path(state.source_pdf_path).name if state.source_pdf_path else ""
-        report.set_header(
-            source_name=source_name,
-            model=getattr(state.runtime_cfg, "model", ""),
-            temperature=getattr(state.runtime_cfg, "temperature", 0.0),
-            topk=getattr(state.runtime_cfg, "topk", 3)
+        report = build_verification_report_header(
+            source_name=Path(state.source_pdf_path).name if state.source_pdf_path else "",
+            verified_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+            model=getattr(state.config, "model", ""),
+            temperature=getattr(state.config, "temperature", 0.0),
+            topk=getattr(state.config, "topk", 3),
         )
 
-        # 添加完整性核验报告
-        if state.integrity_result:
-            report.add_section("## 第一步：完整性核验")
-            report.add_section(state.integrity_result)
+        for idx, section in enumerate(state.report_sections):
+            report.add_section(section, prepend_divider=idx > 0)
 
-        # 添加环境条件核验报告
-        if state.environment_result:
-            report.add_section("## 第二步：环境条件核验", prepend_divider=True)
-            report.add_section(state.environment_result)
-
-        # 添加校准地点核验报告
-        if state.location_result:
-            report.add_section("## 第三步：校准地点核验", prepend_divider=True)
-            report.add_section(state.location_result)
-
-        # 添加校准周期核验报告
-        if state.cycle_result:
-            report.add_section("## 第四步：校准周期核验", prepend_divider=True)
-            report.add_section(state.cycle_result)
-
-        # 添加参数与不确定度核验报告
-        if state.parameter_result:
-            report.add_section("## 第五步：参数与不确定度核验", prepend_divider=True)
-            report.add_section(state.parameter_result)
-
-        # 保存最终报告
         state.final_report = report.render()
+        state.emit_status("Verification completed")
+        state.emit_progress(100)
         state.set_progress(1.0, "报告组装完成")
-        state.add_log("报告组装成功")
-
-    except Exception as e:
-        state.add_error(f"报告组装失败: {e}")
+        state.add_log("报告组装完成")
+        return state
+    except Exception as exc:
+        state.emit_error(f"报告组装失败: {exc}")
         state.set_progress(1.0, "报告组装失败")
+        return state
 
-    return state
-
-
-# ==================== 兼容旧接口 ====================
 
 def assemble_report_from_results(results) -> str:
-    """
-    兼容性函数，用于直接从结果组装报告
-
-    Args:
-        results: 包含各个核验结果的字典
-
-    Returns:
-        str: 完整的报告
-    """
-    report = VerificationReport()
-
-    sections = [
-        ("第一步：完整性核验", results.get("integrity")),
-        ("第二步：环境条件核验", results.get("environment")),
-        ("第三步：校准地点核验", results.get("location")),
-        ("第四步：校准周期核验", results.get("cycle")),
-        ("第五步：参数与不确定度核验", results.get("parameter")),
-    ]
-
-    first_section = True
-    for section_title, section_content in sections:
-        if section_content:
-            if first_section:
-                report.add_section(f"## {section_title}")
-                first_section = False
-            else:
-                report.add_section(f"## {section_title}", prepend_divider=True)
-
-            report.add_section(section_content)
-
+    report = build_verification_report_header(
+        source_name="",
+        verified_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+        model="",
+        temperature=0.0,
+        topk=3,
+    )
+    for idx, section in enumerate(results.values()):
+        if section:
+            report.add_section(section, prepend_divider=idx > 0)
     return report.render()

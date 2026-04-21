@@ -26,6 +26,8 @@ class VerificationState(BaseModel):
     runtime_cfg: Optional[Any] = Field(default=None, description="运行时配置")
     embedder: Optional[Any] = Field(default=None, description="嵌入模型对象")
     llm_client: Optional[Any] = Field(default=None, description="LLM客户端")
+    hooks: Optional[Any] = Field(default=None, description="UI hooks")
+    stop_event: Optional[Any] = Field(default=None, description="任务停止事件")
 
     # ==================== 核验结果 ====================
     integrity_result: Optional[str] = Field(default=None, description="完整性核验结果")
@@ -36,6 +38,7 @@ class VerificationState(BaseModel):
 
     # ==================== 报告与日志 ====================
     final_report: Optional[str] = Field(default=None, description="最终核验报告")
+    report_sections: List[str] = Field(default_factory=list, description="按原主线顺序累积的报告分段")
     logs: List[str] = Field(default_factory=list, description="运行日志")
     warnings: List[str] = Field(default_factory=list, description="警告信息")
     errors: List[str] = Field(default_factory=list, description="错误信息")
@@ -59,11 +62,47 @@ class VerificationState(BaseModel):
         """添加错误"""
         self.errors.append(message)
 
+    def add_report_section(self, content: str):
+        """按原流水线顺序追加报告段落"""
+        if content:
+            normalized = content.strip()
+            # 仅剥离完整报告头，避免误伤参数核验这类以标题开头的正常章节。
+            if normalized.startswith("# 全流程智能核验报告") and "\n---\n" in normalized:
+                normalized = normalized.split("\n---\n", 1)[1].lstrip("\n")
+            self.report_sections.append(normalized)
+
     def set_progress(self, progress: float, step: Optional[str] = None):
         """设置进度"""
         self.progress = max(0.0, min(1.0, progress))
         if step:
             self.current_step = step
+
+    def emit_status(self, message: str):
+        if self.hooks and getattr(self.hooks, "emit_status", None):
+            self.hooks.emit_status(message)
+
+    def emit_progress(self, value: int):
+        if self.hooks and getattr(self.hooks, "emit_progress", None):
+            self.hooks.emit_progress(value)
+
+    def emit_info(self, message: str):
+        self.add_log(message)
+        if self.hooks and getattr(self.hooks, "emit_info", None):
+            self.hooks.emit_info(message)
+
+    def emit_warning(self, message: str):
+        self.add_warning(message)
+        if self.hooks and getattr(self.hooks, "emit_warning", None):
+            self.hooks.emit_warning(message)
+
+    def emit_error(self, message: str):
+        self.add_error(message)
+        if self.hooks and getattr(self.hooks, "emit_error", None):
+            self.hooks.emit_error(message)
+
+    def emit_success(self, message: str):
+        if self.hooks and getattr(self.hooks, "emit_success", None):
+            self.hooks.emit_success(message)
 
     def get_all_results(self) -> Dict[str, Optional[str]]:
         """获取所有核验结果"""
@@ -96,7 +135,9 @@ def create_initial_state(
     config: Any = None,
     runtime_cfg: Any = None,
     embedder: Optional[Any] = None,
-    llm_client: Optional[Any] = None
+    llm_client: Optional[Any] = None,
+    hooks: Optional[Any] = None,
+    stop_event: Optional[Any] = None,
 ) -> VerificationState:
     """
     创建初始状态
@@ -114,11 +155,14 @@ def create_initial_state(
     """
     state = VerificationState(
         config=config,
-        runtime_cfg=runtime_cfg or (config.to_runtime_namespace() if config else None),
+        runtime_cfg=runtime_cfg or config,
         embedder=embedder,
         llm_client=llm_client,
+        hooks=hooks,
+        stop_event=stop_event,
         logs=[],
-        progress=0.0
+        progress=0.0,
+        report_sections=[],
     )
 
     if pdf_path:

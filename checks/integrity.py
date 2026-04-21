@@ -16,7 +16,7 @@ from typing import Dict, Any, Optional, List
 from pathlib import Path
 
 # 本地导入
-from langchain_app.utils import get_app_config, AppConfig
+from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 
 
@@ -24,7 +24,7 @@ from langchain_app.core import LLMClient, VerificationReport
 
 def get_config(cfg: Optional[AppConfig] = None):
     """获取配置对象"""
-    return cfg or get_app_config()
+    return coerce_app_config(cfg)
 
 
 # ========== 工具函数 ==========
@@ -55,7 +55,12 @@ def generate_report_filename(file_path: str, output_dir: Optional[str] = None):
 
 # ========== LLM 调用模块 ==========
 
-def verify_with_llm(fields: Dict[str, Any], cert_no: str, cfg: Optional[AppConfig] = None) -> str:
+def verify_with_llm(
+    fields: Dict[str, Any],
+    cert_no: str,
+    cfg: Optional[AppConfig] = None,
+    llm_client: Optional[LLMClient] = None,
+) -> str:
     """
     使用 LangChain LLMClient 进行字段语义合理性核验。
 
@@ -68,7 +73,9 @@ def verify_with_llm(fields: Dict[str, Any], cert_no: str, cfg: Optional[AppConfi
         核验结果（Markdown 格式）
     """
     cfg = get_config(cfg)
-    llm_client = LLMClient(config=cfg)
+    client = llm_client
+    if client is None:
+        return "> **LLM核验跳过**：LLM 客户端未初始化"
 
     system_prompt = (
         "你是一名资深计量校准核验专家。你的任务是对校准证书的关键信息字段进行逻辑核验。\n"
@@ -87,7 +94,10 @@ def verify_with_llm(fields: Dict[str, Any], cert_no: str, cfg: Optional[AppConfi
 
     user_prompt += "\n请根据上述规则生成核验表格。"
 
-    return llm_client.invoke_text(user_prompt, system_prompt)
+    try:
+        return client.invoke_text(user_prompt, system_prompt)
+    except Exception as exc:
+        return f"> **LLM核验失败**：{exc}"
 
 
 # ========== 核验证书完整性主函数 ==========
@@ -97,6 +107,7 @@ def check_certificate_integrity(
     cfg: Optional[AppConfig] = None,
     stop_event=None,
     embedder_obj=None,
+    llm_client: Optional[LLMClient] = None,
 ) -> str:
     """
     核验证书完整性 - 与原始函数完全兼容
@@ -161,6 +172,12 @@ def check_certificate_integrity(
     criteria_list = props.get("校准依据") or []
 
     report = VerificationReport()
+    report.set_header(
+        source_name=os.path.basename(json_file),
+        model=getattr(cfg, "model", ""),
+        temperature=getattr(cfg, "temperature", 0.0),
+        topk=getattr(cfg, "topk", 3),
+    )
     report.add_section("# [报告] 校准证书完整性核验报告")
     report.add_section(f"**证书文件**：{os.path.basename(json_file)}")
     report.add_section(f"**是否CNAS**：[完成] {is_cnas}")
@@ -186,6 +203,12 @@ def check_certificate_integrity(
             report.add_section(f"  - {criterion}")
 
     if cfg.use_llm_verification:
+        client = llm_client
+        if client is None:
+            try:
+                client = LLMClient(config=cfg)
+            except Exception:
+                client = None
         fields_to_verify = {
             "仪器名称": instrument_name,
             "型号规格": model_name,
@@ -195,7 +218,7 @@ def check_certificate_integrity(
             "相对湿度": hum_raw
         }
 
-        llm_report = verify_with_llm(fields_to_verify, cert_no, cfg)
+        llm_report = verify_with_llm(fields_to_verify, cert_no, cfg, llm_client=client)
         report.add_section("## 四、语义合理性核验")
         report.add_section(llm_report)
 

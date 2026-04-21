@@ -17,7 +17,7 @@ from typing import Dict, Any, Optional, List
 from pathlib import Path
 
 # 本地导入
-from langchain_app.utils import get_app_config, AppConfig
+from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import TemperatureRetrievalService, create_temperature_retrieval_service
 
@@ -26,7 +26,7 @@ from langchain_app.retrieval import TemperatureRetrievalService, create_temperat
 
 def get_config(cfg: Optional[AppConfig] = None):
     """获取配置对象"""
-    return cfg or get_app_config()
+    return coerce_app_config(cfg)
 
 
 # ========== 工具函数 ==========
@@ -43,7 +43,7 @@ def extract_numbers_from_str(s: str):
 # ========== LLM 调用模块 ==========
 
 def verify_with_llm(
-    llm_client: LLMClient,
+    llm_client: Optional[LLMClient],
     criterion: str,
     current_temp: Optional[float],
     current_hum: Optional[float],
@@ -86,7 +86,14 @@ def verify_with_llm(
         f"请判断当前温度、湿度和温差是否符合要求，并在表格中说明理由。"
     )
 
-    return llm_client.invoke_text(user_prompt, system_prompt)
+    client = llm_client
+    if client is None:
+        return "> **LLM核验跳过**：LLM 客户端未初始化"
+
+    try:
+        return client.invoke_text(user_prompt, system_prompt)
+    except Exception as exc:
+        return f"> **LLM核验失败**：{exc}"
 
 
 # ========== 核验逻辑 ==========
@@ -96,6 +103,7 @@ def check_environment(
     cfg: Optional[AppConfig] = None,
     stop_event=None,
     embedder_obj=None,
+    llm_client: Optional[LLMClient] = None,
 ) -> str:
     """
     核验环境条件 - 与原始函数完全兼容
@@ -124,9 +132,20 @@ def check_environment(
     current_hum = current_hum[0] if current_hum else None
 
     temp_service = create_temperature_retrieval_service(cfg)
-    llm_client = LLMClient(config=cfg)
+    client = llm_client
+    if client is None:
+        try:
+            client = LLMClient(config=cfg)
+        except Exception:
+            client = None
 
     report = VerificationReport()
+    report.set_header(
+        source_name=Path(json_file).name,
+        model=getattr(cfg, "model", ""),
+        temperature=getattr(cfg, "temperature", 0.0),
+        topk=getattr(cfg, "topk", 3),
+    )
     report.add_section("# 第二步：环境条件核验")
 
     for criterion in criteria_list:
@@ -169,7 +188,7 @@ def check_environment(
                 f"{rec['温度要求']} | {rec['相对湿度要求']} | {rec['最大温度变化范围']} | {rec['认可组织']} |"
             )
 
-        llm_result = verify_with_llm(llm_client, criterion, current_temp, current_hum, db_entries)
+        llm_result = verify_with_llm(client, criterion, current_temp, current_hum, db_entries)
         report.add_section(f"\n## 依据 {code} 核验结果：\n{llm_result}\n")
 
     return report.render()

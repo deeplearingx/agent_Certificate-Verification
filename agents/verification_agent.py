@@ -10,8 +10,16 @@
 - 可选的高级入口，非核心执行流程
 """
 
-from langchain.agents import create_agent
-from langchain.tools import BaseTool
+try:
+    from langchain.agents import create_agent
+except ModuleNotFoundError:
+    create_agent = None
+
+try:
+    from langchain.tools import BaseTool
+except ModuleNotFoundError:
+    class BaseTool:  # type: ignore[no-redef]
+        pass
 from typing import List, Optional
 
 from langchain_app.tools.example_tools import get_all_tools
@@ -90,10 +98,9 @@ class VerificationAgent:
 
     async def arun_verification(self, pdf_path: str) -> str:
         """异步运行文档核验"""
-        from concurrent.futures import ThreadPoolExecutor
+        import asyncio
 
-        executor = ThreadPoolExecutor(max_workers=1)
-        return await executor.submit(self.run_verification, pdf_path)
+        return await asyncio.to_thread(self.run_verification, pdf_path)
 
     def get_agent_info(self) -> dict:
         """获取 Agent 信息"""
@@ -106,7 +113,8 @@ class VerificationAgent:
 
     def create_simple_agent(self):
         """创建简单的 Agent (备用方法)"""
-        from langchain.agents import create_agent
+        if create_agent is None:
+            raise ModuleNotFoundError("langchain is required to create a simple agent")
         self.agent = create_agent(
             model=self.llm,
             tools=self.tools,
