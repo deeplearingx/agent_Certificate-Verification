@@ -20,6 +20,7 @@ class NormalizedKbCandidate:
     basis_code: str
     measured: str
     capability_target: str
+    result_quantity: str
     condition_axis: Optional[str]
     band_kind: str
     band_lower: Optional[float]
@@ -40,6 +41,7 @@ class NormalizedCertPoint:
     measure_value: str
     reference_value: str
     error_value: str
+    point_value: str
     cert_u: str
     semantic_target: str
     axis_value: Optional[float]
@@ -284,6 +286,8 @@ def _derive_semantic_target(
     if param_semantic.task_intent == "noise_check":
         return "phase_noise"
     if param_semantic.task_intent == "quality_check":
+        if param_semantic.primary_quantity == "spectral_purity":
+            return "spectral_purity"
         return "modulation_quality"
 
     if param_semantic.primary_quantity == "period":
@@ -371,6 +375,9 @@ def normalize_cert_point(
         if count_axis is not None:
             axis_family = "count_axis"
             axis_value = count_axis
+    elif param_semantic.condition_axis == "offset_frequency" and freq_axis is not None:
+        axis_family = "offset_frequency"
+        axis_value = freq_axis
     elif param_semantic.condition_axis == "period_band" or (param_semantic.primary_quantity == "period" and time_axis is not None):
         axis_family = "period_band"
         axis_value = time_axis
@@ -393,7 +400,7 @@ def normalize_cert_point(
     if semantic_target == "unknown":
         normalization_notes.append("unknown semantic")
         required_fields_ok = False
-    if param_semantic.unit_family == "unknown" and semantic_target not in {"count_accuracy", "reference_oscillator"}:
+    if param_semantic.unit_family == "unknown" and semantic_target not in {"count_accuracy", "reference_oscillator", "modulation_quality"}:
         normalization_notes.append("unit family mismatch")
         required_fields_ok = False
     if (
@@ -410,6 +417,7 @@ def normalize_cert_point(
         measure_value=measure_value,
         reference_value=reference_value,
         error_value=error_value,
+        point_value=point_value,
         cert_u=cert_u,
         semantic_target=semantic_target,
         axis_value=axis_value,
@@ -499,6 +507,7 @@ def normalize_kb_candidate(entry: Dict[str, Any]) -> NormalizedKbCandidate:
         basis_code=basis_code,
         measured=measured,
         capability_target=capability.capability_target,
+        result_quantity=capability.result_quantity,
         condition_axis=effective_axis,
         band_kind=band_kind,
         band_lower=band_lower,
@@ -520,7 +529,24 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
         return "time"
     if target == "count_accuracy":
         return "count"
-    if target in {"input_sensitivity", "power_accuracy", "phase_noise", "modulation_quality", "dynamic_range"}:
+    if target == "dynamic_range":
+        source = candidate.source or {}
+        text = " ".join(
+            part
+            for part in (
+                _coerce_text(candidate.measured),
+                _coerce_text(source.get("measure_range_text")),
+                _coerce_text(source.get("raw")),
+                _coerce_text(source.get("raw_block")),
+            )
+            if part
+        ).lower()
+        if any(token in text for token in ("m/s", "m/s2", "m/s3", "m/s²", "m/s³", "速度", "加速度")):
+            return "motion"
+        if any(token in text for token in ("伪距分辨力", "pseudorange resolution", "(0.01～0.1)m", "(0.01~0.1)m")):
+            return "length"
+        return "voltage_power"
+    if target in {"input_sensitivity", "power_accuracy", "phase_noise", "modulation_quality", "spectral_purity"}:
         return "voltage_power"
     return "unknown"
 
@@ -537,6 +563,8 @@ def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSe
         return ["phase_noise"]
     if cert_point.semantic_target == "modulation_quality":
         return ["modulation_quality"]
+    if cert_point.semantic_target == "spectral_purity":
+        return ["spectral_purity"]
     if cert_point.semantic_target == "power_accuracy":
         return ["power_accuracy"]
     if cert_point.semantic_target == "period_accuracy" and not base_targets:
@@ -616,6 +644,63 @@ def _specificity(candidate: NormalizedKbCandidate) -> float:
     return float("inf")
 
 
+_POWER_RANGE_UNITS = re.compile(r"(?:dbm|db|mw|uw|µw|μw|w)\b", re.IGNORECASE)
+
+
+def _parse_power_probe_value(text: str) -> Optional[float]:
+    raw = _coerce_text(text)
+    if not raw or not _POWER_RANGE_UNITS.search(raw):
+        return None
+    parsed, _ = parse_value_with_unit(raw, keep_sign=True)
+    return parsed
+
+
+def _candidate_power_interval(candidate: NormalizedKbCandidate) -> Optional[Tuple[float, float]]:
+    if candidate.result_quantity != "power_value":
+        return None
+    for text in _candidate_texts(candidate.source):
+        raw = _coerce_text(text)
+        if not raw or not _POWER_RANGE_UNITS.search(raw):
+            continue
+        parsed = parse_range_limit(raw)
+        if parsed is None:
+            continue
+        lower, upper = parsed
+        if lower is None or upper is None:
+            continue
+        return (min(lower, upper), max(lower, upper))
+    return None
+
+
+def _power_range_priority(cert_point: NormalizedCertPoint, candidate: NormalizedKbCandidate) -> int:
+    if cert_point.semantic_target != "power_accuracy":
+        return 1
+
+    probe_value = None
+    for text in (cert_point.point_value, cert_point.reference_value, cert_point.measure_value):
+        probe_value = _parse_power_probe_value(text)
+        if probe_value is not None:
+            break
+    if probe_value is None:
+        return 1
+
+    interval = _candidate_power_interval(candidate)
+    if interval is None:
+        return 1
+
+    lower, upper = interval
+    tol = max(abs(upper - lower) * 1e-12, 1e-12)
+    return 0 if lower - tol <= probe_value <= upper + tol else 2
+
+
+def _power_range_specificity(candidate: NormalizedKbCandidate) -> float:
+    interval = _candidate_power_interval(candidate)
+    if interval is None:
+        return float("inf")
+    lower, upper = interval
+    return max(upper - lower, 0.0)
+
+
 def _section_match_priority(cert_point: NormalizedCertPoint, candidate: NormalizedKbCandidate) -> int:
     section_group = _infer_section_group(cert_point.section_label, cert_point.param_name)
     if section_group == "time_base":
@@ -628,7 +713,7 @@ def _section_match_priority(cert_point: NormalizedCertPoint, candidate: Normaliz
 
 
 def _reference_metric_priority(cert_point: NormalizedCertPoint, candidate: NormalizedKbCandidate) -> int:
-    if cert_point.semantic_target != "reference_oscillator":
+    if cert_point.semantic_target not in {"reference_oscillator", "modulation_quality", "dynamic_range"}:
         return 1
 
     metric_match = _reference_metric_matches(cert_point, candidate)
@@ -640,11 +725,8 @@ def _reference_metric_priority(cert_point: NormalizedCertPoint, candidate: Norma
 
 
 def _reference_metric_matches(cert_point: NormalizedCertPoint, candidate: NormalizedKbCandidate) -> Optional[bool]:
-    if cert_point.semantic_target != "reference_oscillator":
-        return None
-
     section_text = " ".join(
-        part for part in [cert_point.section_label, cert_point.param_name] if _coerce_text(part)
+        part for part in [cert_point.section_label, cert_point.param_name, cert_point.point_value] if _coerce_text(part)
     ).lower()
     candidate_text = " ".join(
         part
@@ -657,32 +739,90 @@ def _reference_metric_matches(cert_point: NormalizedCertPoint, candidate: Normal
         if part
     ).lower()
 
-    metric_groups = [
-        (
-            ("开机特性", "warm-up", "warm up", "warm-up characteristics", "warm up characteristics"),
-            ("开机特性", "warm-up", "warm up"),
-        ),
-        (
-            ("相对频率偏差", "relative frequency deviation"),
-            ("相对频率偏差", "relative frequency deviation"),
-        ),
-        (
-            ("频率复现性", "reproducibility"),
-            ("频率复现性", "reproducibility"),
-        ),
-        (
-            ("日老化率", "aging", "ageing"),
-            ("日老化率", "aging", "ageing"),
-        ),
-        (
-            ("短期频率稳定度", "short-term stability", "frequency stability", "频率稳定度", "1s频率稳定度", "1 s频率稳定度"),
-            ("频率稳定度", "1s频率稳定度", "1 s频率稳定度", "short-term stability", "frequency stability"),
-        ),
-    ]
+    if cert_point.semantic_target == "reference_oscillator":
+        metric_groups = [
+            (
+                ("开机特性", "warm-up", "warm up", "warm-up characteristics", "warm up characteristics"),
+                ("开机特性", "warm-up", "warm up"),
+            ),
+            (
+                ("相对频率偏差", "relative frequency deviation"),
+                ("相对频率偏差", "relative frequency deviation"),
+            ),
+            (
+                ("频率复现性", "reproducibility"),
+                ("频率复现性", "reproducibility"),
+            ),
+            (
+                ("日老化率", "aging", "ageing"),
+                ("日老化率", "aging", "ageing"),
+            ),
+            (
+                ("短期频率稳定度", "short-term stability", "frequency stability", "频率稳定度", "1s频率稳定度", "1 s频率稳定度"),
+                ("频率稳定度", "1s频率稳定度", "1 s频率稳定度", "short-term stability", "frequency stability"),
+            ),
+        ]
 
-    for section_tokens, candidate_tokens in metric_groups:
-        if any(token in section_text for token in section_tokens):
-            return any(token in candidate_text for token in candidate_tokens)
+        for section_tokens, candidate_tokens in metric_groups:
+            if any(token in section_text for token in section_tokens):
+                return any(token in candidate_text for token in candidate_tokens)
+        return None
+
+    if cert_point.semantic_target == "modulation_quality":
+        def _modulation_metric(text: str) -> Optional[str]:
+            metric_groups = [
+                ("iq_offset", ("iq offset", "iq偏移", "iq 偏移")),
+                ("phase_error", ("phase error", "相位误差")),
+                ("evm", ("evm", "error vector magnitude", "误差矢量幅度")),
+            ]
+            for metric_name, tokens in metric_groups:
+                if any(token in text for token in tokens):
+                    return metric_name
+            return None
+
+        cert_metric = _modulation_metric(section_text)
+        if cert_metric is None:
+            return None
+        candidate_metric = _modulation_metric(candidate_text)
+        return cert_metric == candidate_metric
+
+    if cert_point.semantic_target == "spectral_purity":
+        def _spectral_metric(text: str) -> Optional[str]:
+            metric_groups = [
+                ("spurious", ("杂波抑制", "非谐波抑制", "spur suppression", "spurious suppression")),
+                ("harmonic", ("二次谐波", "谐波抑制", "harmonic suppression")),
+            ]
+            for metric_name, tokens in metric_groups:
+                if any(token in text for token in tokens):
+                    return metric_name
+            return None
+
+        cert_metric = _spectral_metric(section_text)
+        if cert_metric is None:
+            return None
+        candidate_metric = _spectral_metric(candidate_text)
+        return cert_metric == candidate_metric
+
+    if cert_point.semantic_target == "dynamic_range":
+        def _dynamic_metric(text: str) -> Optional[str]:
+            metric_groups = [
+                ("power", ("功率动态范围", "power dynamic range")),
+                ("pseudorange", ("伪距分辨力", "pseudorange resolution")),
+                ("pseudorange_rate", ("伪距率分辨力", "pseudorange rate resolution")),
+                ("jerk", ("加加速度", "stacking velocity", "jerk")),
+                ("acceleration", ("加速度", "accelerated speed", "acceleration")),
+                ("speed", ("速度", "speed", "velocity")),
+            ]
+            for metric_name, tokens in metric_groups:
+                if any(token in text for token in tokens):
+                    return metric_name
+            return None
+
+        cert_metric = _dynamic_metric(section_text)
+        if cert_metric is None:
+            return None
+        candidate_metric = _dynamic_metric(candidate_text)
+        return cert_metric == candidate_metric
     return None
 
 
@@ -775,7 +915,7 @@ def select_kb_candidates(
         if point_interval is not None:
             break
 
-    scored: List[Tuple[Tuple[int, int, float, int, int, str], NormalizedKbCandidate, str]] = []
+    scored: List[Tuple[Tuple[int, int, int, float, float, int, int, str], NormalizedKbCandidate, str]] = []
     for candidate in filtered_candidates:
         axis_score, axis_reason = _axis_match_score(cert_point, candidate, point_interval)
         if axis_score is None:
@@ -786,6 +926,8 @@ def select_kb_candidates(
         tie_break = (
             -axis_score,
             _reference_metric_priority(cert_point, candidate),
+            _power_range_priority(cert_point, candidate),
+            _power_range_specificity(candidate),
             _specificity(candidate),
             discrete_rank,
             _section_match_priority(cert_point, candidate),

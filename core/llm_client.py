@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
-from typing import Any, Iterator, List, Optional, Type
+from typing import Any, Dict, Iterator, List, Optional, Type
 
 from pydantic import BaseModel
 
@@ -25,6 +25,72 @@ _PROXY_ENV_KEYS = (
 
 class LLMInvocationError(RuntimeError):
     """Raised when the wrapped LLM call fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_code: str = "",
+        error_stage: str = "",
+        error_type: str = "",
+        error_message: str = "",
+    ):
+        super().__init__(message)
+        self.error_code = error_code
+        self.error_stage = error_stage
+        self.error_type = error_type
+        self.error_message = error_message or message
+
+
+def _short_exception_message(exc: BaseException) -> str:
+    text = " ".join(str(exc).split())
+    return text[:300]
+
+
+def describe_llm_exception(exc: BaseException, *, default_stage: str = "request_invoke") -> Dict[str, str]:
+    error_type = type(exc).__name__
+    if isinstance(exc, LLMInvocationError):
+        return {
+            "error_code": exc.error_code or error_type or "LLMInvocationError",
+            "error_stage": exc.error_stage or default_stage,
+            "error_type": exc.error_type or error_type,
+            "error_message": exc.error_message or _short_exception_message(exc),
+        }
+
+    message = _short_exception_message(exc)
+    lower = f"{error_type} {message}".lower()
+    error_stage = default_stage
+    error_code = error_type or "LLMInvocationError"
+
+    if isinstance(exc, ModuleNotFoundError) or "no module named" in lower:
+        error_stage = "client_init"
+        error_code = "DependencyMissing"
+    elif any(token in lower for token in ("authentication", "unauthorized", "invalid api key", "api key", "401", "permission denied", "forbidden")):
+        error_code = "AuthenticationError"
+    elif any(token in lower for token in ("timeout", "timed out", "max retries", "connection", "dns", "network", "proxy", "unreachable", "connecterror", "connectionerror")):
+        error_code = "NetworkError"
+    elif any(token in lower for token in ("validationerror", "schema", "structured", "json", "parse", "parser")):
+        error_stage = "structured_parse"
+        error_code = "StructuredParseError"
+    elif any(token in lower for token in ("empty response", "no response", "empty output", "null response")):
+        error_stage = "structured_parse"
+        error_code = "EmptyResponseError"
+
+    return {
+        "error_code": error_code,
+        "error_stage": error_stage,
+        "error_type": error_type,
+        "error_message": message or error_type,
+    }
+
+
+def _is_official_deepseek_base_url(base_url: str) -> bool:
+    text = (base_url or "").strip().lower()
+    return text.startswith("https://api.deepseek.com/")
+
+
+def _is_deepseek_model(model: str) -> bool:
+    return (model or "").strip().lower().startswith("deepseek")
 
 
 @contextmanager
@@ -60,13 +126,43 @@ class LLMClient:
             temperature = config.temperature
             max_tokens = config.max_tokens
 
+        raw_api_key = api_key
         api_key = api_key or ""
         base_url = base_url or "https://api.deepseek.com/v1"
         model = model or "deepseek-chat"
+        self.provider_name = "openai-compatible"
+
+        prefer_chat_deepseek = _is_deepseek_model(model) and _is_official_deepseek_base_url(base_url)
+        if prefer_chat_deepseek:
+            try:
+                from langchain_deepseek import ChatDeepSeek
+
+                client_kwargs = {
+                    "model": model,
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                }
+                # Let ChatDeepSeek read DEEPSEEK_API_KEY from the environment when
+                # the caller did not explicitly pass a non-empty key.
+                if raw_api_key:
+                    client_kwargs["api_key"] = raw_api_key
+                with _temporarily_disable_proxy_environment():
+                    self.llm = ChatDeepSeek(**client_kwargs)
+                self.provider_name = "deepseek"
+                return
+            except ModuleNotFoundError:
+                # Fall back to the OpenAI-compatible wrapper when the dedicated
+                # DeepSeek package is not installed in the target runtime.
+                pass
 
         try:
             from langchain_openai import ChatOpenAI
         except ModuleNotFoundError as exc:
+            if prefer_chat_deepseek:
+                raise ModuleNotFoundError(
+                    "langchain_deepseek is preferred for deepseek-chat on the official DeepSeek endpoint, "
+                    "and langchain_openai is required as the compatibility fallback"
+                ) from exc
             raise ModuleNotFoundError(
                 "langchain_openai is required to instantiate LLMClient"
             ) from exc
@@ -102,7 +198,14 @@ class LLMClient:
         try:
             return chain.invoke(messages)
         except Exception as exc:
-            raise LLMInvocationError(f"Error generating response: {exc}") from exc
+            details = describe_llm_exception(exc)
+            raise LLMInvocationError(
+                f"Error generating response: {details['error_message']}",
+                error_code=details["error_code"],
+                error_stage=details["error_stage"],
+                error_type=details["error_type"],
+                error_message=details["error_message"],
+            ) from exc
 
     async def ainvoke_messages(self, messages: List[Any]) -> str:
         from langchain_core.output_parsers import StrOutputParser
@@ -111,7 +214,14 @@ class LLMClient:
         try:
             return await chain.ainvoke(messages)
         except Exception as exc:
-            raise LLMInvocationError(f"Error generating response: {exc}") from exc
+            details = describe_llm_exception(exc)
+            raise LLMInvocationError(
+                f"Error generating response: {details['error_message']}",
+                error_code=details["error_code"],
+                error_stage=details["error_stage"],
+                error_type=details["error_type"],
+                error_message=details["error_message"],
+            ) from exc
 
     def invoke_structured(
         self,
@@ -130,7 +240,14 @@ class LLMClient:
             model_with_structure = self.llm.with_structured_output(output_model)
             return model_with_structure.invoke(messages)
         except Exception as exc:
-            raise LLMInvocationError(f"Error generating structured response: {exc}") from exc
+            details = describe_llm_exception(exc)
+            raise LLMInvocationError(
+                f"Error generating structured response: {details['error_message']}",
+                error_code=details["error_code"],
+                error_stage=details["error_stage"],
+                error_type=details["error_type"],
+                error_message=details["error_message"],
+            ) from exc
 
     def generate_response(self, prompt: str, system_prompt: str = "") -> str:
         return self.invoke_text(prompt, system_prompt)

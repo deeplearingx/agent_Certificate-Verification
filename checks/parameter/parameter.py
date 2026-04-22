@@ -12,22 +12,23 @@ import time
 import hashlib
 import math
 import importlib
-from dataclasses import dataclass, field
+import logging
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 
-from pydantic import BaseModel
-
 # 本地导入
 from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
+from langchain_app.core.llm_client import describe_llm_exception
 from . import parser_core as _parser_core_module
 from . import parser_domain as _parser_domain_module
 from . import retrieval as _retrieval_module
 from . import semantic as _semantic_module
 from . import rules as _rules_module
+from . import planner as _planner_module
 from . import selector as _selector_module
 from . import validator as _validator_module
 from . import reporter as _reporter_module
@@ -66,9 +67,22 @@ from .semantic import (
     semantic_filter_basis_entries,
     _extract_frequency_hz_from_text,
 )
+from .planner import (
+    build_candidate_summaries,
+    build_raw_field_summary,
+    live_mode_allows_takeover,
+    model_dump_compat,
+    planner_candidate_limit,
+    planner_mode,
+    PlannerRequestResult,
+    request_planner_decision,
+    should_trigger_planner,
+    validate_planner_decision,
+)
 from .rules import FALLBACK_SCORE_RULES
 from .rules import SEMANTIC_RULE_REGISTRY, SEMANTIC_TARGET_WHITELIST
 from .validator import (
+    extract_primary_unit_token,
     verify_range_logic,
     verify_error_logic,
     verify_uncertainty_logic,
@@ -84,6 +98,7 @@ from .reporter import (
 
 
 LAST_QUERY_ERROR: Optional[str] = None
+logger = logging.getLogger(__name__)
 _RUNTIME_BINDING_LOCK = Lock()
 _RUNTIME_DEPENDENCY_MODULES = {
     "parser_core": _parser_core_module,
@@ -91,6 +106,7 @@ _RUNTIME_DEPENDENCY_MODULES = {
     "retrieval": _retrieval_module,
     "semantic": _semantic_module,
     "rules": _rules_module,
+    "planner": _planner_module,
     "selector": _selector_module,
     "validator": _validator_module,
     "reporter": _reporter_module,
@@ -136,6 +152,17 @@ _RUNTIME_BINDING_SYMBOLS = {
         "SEMANTIC_RULE_REGISTRY",
         "SEMANTIC_TARGET_WHITELIST",
     ),
+    "planner": (
+        "build_candidate_summaries",
+        "build_raw_field_summary",
+        "live_mode_allows_takeover",
+        "model_dump_compat",
+        "planner_candidate_limit",
+        "planner_mode",
+        "request_planner_decision",
+        "should_trigger_planner",
+        "validate_planner_decision",
+    ),
     "validator": (
         "verify_range_logic",
         "verify_error_logic",
@@ -154,6 +181,7 @@ _RUNTIME_RELOAD_ORDER = (
     "parser_core",
     "parser_domain",
     "rules",
+    "planner",
     "selector",
     "semantic",
     "retrieval",
@@ -165,6 +193,7 @@ PARAM_RESULT_TABLE_HEADER = [
     "序号",
     "点位",
     "测量点",
+    "测试条件",
     "KB编号",
     "KB条目",
     "证书匹配项",
@@ -207,15 +236,17 @@ class ParamCheckRow:
 class BatchExecutionResult:
     markdown: str
     rows: List[ParamCheckRow] = field(default_factory=list)
+    planner_traces: List[Dict[str, Any]] = field(default_factory=list)
 
 
-class LLMSemanticSuggestion(BaseModel):
-    semantic_target: str = ""
-    measure_value_alias: str = ""
-    reference_value_alias: str = ""
-    error_value_alias: str = ""
-    point_value_alias: str = ""
-    reason: str = ""
+@dataclass
+class PlannerExecutionResult:
+    selection_result: Any
+    selected_candidate: Optional[Any]
+    selected_kb: Optional[KbCapability]
+    selection_context: str
+    note: str = ""
+    trace: Optional[Dict[str, Any]] = None
 
 
 def _runtime_dependency_paths() -> List[Path]:
@@ -314,120 +345,745 @@ def _normalize_key_for_match(text: Any) -> str:
     return re.sub(r"\s+", "", _coerce_text(text).lower())
 
 
-def _semantic_rule_for_target(semantic_target: str) -> Dict[str, Any]:
-    return dict(SEMANTIC_RULE_REGISTRY.get(semantic_target, {}))
-
-
 def _normalized_fields_for_llm(param: Dict[str, Any]) -> Dict[str, str]:
     normalized = {}
     for key, value in _get_normalized_mapping(param).items():
         text = _coerce_text(value)
         if text:
             normalized[key] = text
+
+    extracted_fields = {
+        "measure_value": _extract_param_measure_value(param),
+        "reference_value": _extract_param_reference_value(param),
+        "error_value": _extract_param_error_value(param),
+        "point_value": _extract_param_point_value(param),
+        "cert_u": _extract_param_cert_u(param),
+    }
+    for key, value in extracted_fields.items():
+        text = _coerce_text(value)
+        if text:
+            normalized[key] = text
     return normalized
 
 
-def _llm_expected_unit_family(selection_result: Any) -> str:
-    cert_point = getattr(selection_result, "cert_point", None)
-    if cert_point is not None:
-        axis_family = getattr(cert_point, "axis_family", None)
-        if axis_family == "frequency_band":
-            return "frequency"
-        if axis_family == "period_band":
-            return "time"
-        if axis_family == "count_axis":
-            return "count"
-    param_semantic = getattr(selection_result, "param_semantic", None)
-    if param_semantic is not None:
-        return _coerce_text(getattr(param_semantic, "unit_family", "")) or "unknown"
-    return "unknown"
+def _planner_raw_field_source(param: Dict[str, Any]) -> Dict[str, Any]:
+    source = _get_detail_mapping(param)
+    if source:
+        return source
+    if not isinstance(param, dict):
+        return {}
+    return {
+        key: value
+        for key, value in param.items()
+        if not str(key).startswith("__") and not isinstance(value, (dict, list, tuple))
+    }
 
 
-def _should_try_llm_semantic_fallback(
+def _planner_trace_output_path(json_file: str, cfg: AppConfig) -> Path:
+    return cfg.final_reports_dir / "_planner_traces" / f"Report_{Path(json_file).stem}.json"
+
+
+def _write_planner_trace_sidecar(
     *,
-    selection_result: Any,
+    json_file: str,
     cfg: AppConfig,
-) -> bool:
-    if not getattr(cfg, "use_llm_verification", False):
-        return False
-    if not getattr(cfg, "api_key", ""):
-        return False
-    if selection_result is None or getattr(selection_result, "selected_candidate", None) is not None:
-        return False
-    audit = getattr(selection_result, "audit", None)
-    if audit is None or not getattr(audit, "basis_candidates", None):
-        return False
-    rationale = _coerce_text(getattr(audit, "rationale", "")).lower()
-    return rationale in {"unknown semantic", "same basis but no compatible candidate"}
-
-
-def _request_llm_semantic_suggestion(
-    *,
-    llm_client: Optional[LLMClient],
-    criterion: str,
-    param_name: str,
-    normalized_fields: Dict[str, str],
-    basis_candidates: List[str],
-) -> Optional[LLMSemanticSuggestion]:
-    if llm_client is None:
+    traces: List[Dict[str, Any]],
+) -> Optional[Path]:
+    if not traces:
         return None
 
-    prompt = "\n".join(
+    output_path = _planner_trace_output_path(json_file, cfg)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "json_file": json_file,
+        "planner_mode": planner_mode(cfg),
+        "trace_count": len(traces),
+        "traces": traces,
+    }
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return output_path
+
+
+def _build_planner_trace_id(
+    *,
+    criterion: str,
+    batch_index: int,
+    cert_index: int,
+    param_name: str,
+) -> str:
+    raw = "|".join(
         [
-            "你是参数语义建议器，只能从给定白名单中选 semantic_target。",
-            "不要判断 PASS/FAIL，只输出 semantic_target 和字段对齐建议。",
-            f"依据: {criterion}",
-            f"章节/参数名: {param_name}",
-            f"标准化字段: {json.dumps(normalized_fields, ensure_ascii=False, sort_keys=True)}",
-            f"同规程候选: {json.dumps(basis_candidates[:12], ensure_ascii=False)}",
-            f"可选 semantic_target 白名单: {json.dumps(list(SEMANTIC_TARGET_WHITELIST), ensure_ascii=False)}",
+            _coerce_text(extract_basis_code(criterion) or criterion or "N/A"),
+            str(batch_index),
+            str(cert_index),
+            _coerce_text(param_name) or "unknown",
         ]
     )
-    try:
-        return llm_client.invoke_structured(
-            user_prompt=prompt,
-            output_model=LLMSemanticSuggestion,
-            system_prompt="只做语义建议，不得输出 PASS/FAIL，不得编造白名单外标签。",
-        )
-    except Exception:
-        return None
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _validate_llm_semantic_suggestion(
+def _merge_condition_text(existing: str, planner_condition_text: str) -> str:
+    parts: List[str] = []
+    seen = set()
+    for raw in (existing, planner_condition_text):
+        for piece in _coerce_text(raw).split(";"):
+            text = _coerce_text(piece)
+            if not text:
+                continue
+            norm = _normalize_key_for_match(text)
+            if norm in seen:
+                continue
+            seen.add(norm)
+            parts.append(text)
+    return "; ".join(parts)
+
+
+def _validate_planner_bound_value(target: str, value: str) -> bool:
+    text = _coerce_text(value)
+    if not text:
+        return False
+    if target in {"point_value", "condition_value", "signal_condition", "modulation_condition"}:
+        return True
+    if target == "frequency_condition":
+        return _extract_frequency_hz_from_text(text) is not None
+    parsed, _ = parse_value_with_unit(text, keep_sign=True)
+    if parsed is not None:
+        return True
+    return _extract_frequency_hz_from_text(text) is not None
+
+
+def _apply_planner_field_bindings(
     *,
-    suggestion: Optional[LLMSemanticSuggestion],
+    decision: Any,
+    param: Dict[str, Any],
+) -> Tuple[bool, str, Dict[str, str], str]:
+    raw_source = _planner_raw_field_source(param)
+    if not raw_source:
+        return False, "planner raw field source unavailable", {}, ""
+
+    bindings = model_dump_compat(decision).get("field_bindings") or {}
+    if not bindings:
+        return True, "planner field bindings empty", {}, ""
+
+    bound_values: Dict[str, str] = {}
+    condition_parts: List[str] = []
+    for target, source_header in bindings.items():
+        value = _coerce_text(raw_source.get(source_header))
+        if not _validate_planner_bound_value(target, value):
+            return False, f"planner field binding invalid: {target} <- {source_header}", {}, ""
+        bound_values[target] = value
+        if target == "condition_value":
+            condition_parts.append(f"条件: {value}")
+        elif target == "frequency_condition":
+            condition_parts.append(f"频率: {value}")
+        elif target == "offset_condition":
+            condition_parts.append(f"偏置: {value}")
+        elif target == "signal_condition":
+            condition_parts.append(f"信号: {value}")
+        elif target == "modulation_condition":
+            condition_parts.append(f"调制: {value}")
+
+    return True, "planner field bindings accepted", bound_values, "; ".join(condition_parts)
+
+
+def _build_planner_selection_context(
+    *,
+    original_point_blob: str,
+    point_value: str,
+    measure_value: str,
+    reference_value: str,
+    error_value: str,
+    planner_condition_text: str,
+) -> str:
+    return " ".join(
+        part
+        for part in [
+            f"点位:{point_value}" if point_value and point_value != "N/A" else "",
+            f"测量值:{measure_value}" if measure_value else "",
+            f"标准值:{reference_value}" if reference_value else "",
+            f"误差:{error_value}" if error_value else "",
+            planner_condition_text,
+            original_point_blob,
+        ]
+        if part
+    ).strip()
+
+
+def _is_db_resolution_text(text: str) -> bool:
+    lowered = _coerce_text(text).lower()
+    if not lowered or "dbm" in lowered:
+        return False
+    return "db" in lowered
+
+
+def _is_plain_hz_error(text: str) -> bool:
+    lowered = _coerce_text(text).lower()
+    if not lowered or "hz" not in lowered:
+        return False
+    return not any(unit in lowered for unit in ("khz", "mhz", "ghz", "thz"))
+
+
+def _planner_replay_subtype(
+    *,
+    param_name: str,
+    semantic_target: str,
+    measure_value: str,
+    reference_value: str,
+    error_value: str,
+    point_value: str,
+) -> str:
+    lowered_name = _coerce_text(param_name).lower()
+    if semantic_target == "frequency_accuracy":
+        if (
+            any(token in lowered_name for token in ("rf cw frequency", "载波频率", "carrier frequency"))
+            and (_extract_frequency_hz_from_text(reference_value) is not None or _extract_frequency_hz_from_text(measure_value) is not None)
+            and _is_plain_hz_error(error_value)
+        ):
+            return "carrier_frequency_error"
+        if any(token in lowered_name for token in ("时基", "参考频率", "timebase", "reference frequency")):
+            return "timebase_accuracy"
+        if _coerce_text(reference_value).lower() == "10 mhz":
+            return "timebase_accuracy"
+        return ""
+    if semantic_target == "power_accuracy":
+        if any(token in lowered_name for token in ("resolution", "分辨力")) and any(
+            _is_db_resolution_text(value)
+            for value in (measure_value, reference_value, error_value, point_value)
+        ):
+            return "power_resolution"
+        if any(token in lowered_name for token in ("偏差", "error", "deviation")):
+            return "power_error"
+        if any("dbm" in _coerce_text(value).lower() for value in (measure_value, reference_value, point_value)):
+            return "power_range"
+        return ""
+    return ""
+
+
+def _planner_candidate_subtype(candidate: Any, semantic_target: str) -> str:
+    measured = _coerce_text(getattr(candidate, "measured", ""))
+    source = getattr(candidate, "source", {}) or {}
+    text = " ".join(
+        part
+        for part in (
+            measured,
+            _coerce_text(source.get("measure_range_text")),
+            _coerce_text(source.get("raw")),
+            _coerce_text(source.get("raw_block")),
+        )
+        if part
+    ).lower()
+    if semantic_target == "frequency_accuracy":
+        if any(token in text for token in ("载波频率偏差", "carrier frequency", "载波")):
+            return "carrier_frequency_error"
+        if any(token in text for token in ("时基准确度", "timebase", "10mhz", "10 mhz")):
+            return "timebase_accuracy"
+        return ""
+    if semantic_target == "power_accuracy":
+        if any(token in text for token in ("功率分辨力", "power resolution", "分辨力")):
+            return "power_resolution"
+        if any(token in text for token in ("功率偏差", "power deviation", "偏差")):
+            return "power_error"
+        if any(token in text for token in ("功率范围", "power range", "电平", "dBm".lower())):
+            return "power_range"
+        return ""
+    return ""
+
+
+def _planner_same_basis_candidate_pool(
+    *,
+    kb_items: List[Dict[str, Any]],
+    criterion: str,
+) -> List[Tuple[Any, Dict[str, Any]]]:
+    from .selector import normalize_kb_candidate
+
+    basis_code_norm = norm_code(extract_basis_code(criterion) or criterion or "")
+    pool: List[Tuple[Any, Dict[str, Any]]] = []
+    for entry in kb_items:
+        candidate = normalize_kb_candidate(entry)
+        if basis_code_norm and norm_code(getattr(candidate, "basis_code", "")) != basis_code_norm:
+            continue
+        pool.append((candidate, entry))
+    return pool
+
+
+def _planner_prior_entries(
+    *,
+    same_basis_pool: List[Tuple[Any, Dict[str, Any]]],
+    candidate_ids: List[str],
+    semantic_target: str,
+    replay_subtype: str,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    ordered_ids = [_coerce_text(candidate_id) for candidate_id in candidate_ids if _coerce_text(candidate_id)]
+    candidate_map = {candidate.candidate_id: (candidate, entry) for candidate, entry in same_basis_pool}
+    matched_pairs: List[Tuple[Any, Dict[str, Any]]] = [
+        candidate_map[candidate_id] for candidate_id in ordered_ids if candidate_id in candidate_map
+    ]
+    matched_ids = [candidate.candidate_id for candidate, _ in matched_pairs]
+    subtype_matched_pairs: List[Tuple[Any, Dict[str, Any]]] = []
+    if replay_subtype:
+        subtype_matched_pairs = [
+            (candidate, entry)
+            for candidate, entry in matched_pairs
+            if _planner_candidate_subtype(candidate, semantic_target) == replay_subtype
+        ]
+    active_pairs = subtype_matched_pairs or matched_pairs
+    metadata = {
+        "requested_candidate_ids": ordered_ids,
+        "matched_candidate_ids": matched_ids,
+        "active_candidate_ids": [candidate.candidate_id for candidate, _ in active_pairs],
+        "replay_subtype": replay_subtype,
+        "subtype_filtered": bool(replay_subtype and subtype_matched_pairs),
+    }
+    return [entry for _, entry in active_pairs], metadata
+
+
+def _planner_replay_result_summary(selection_result: Any) -> Dict[str, Any]:
+    if selection_result is None:
+        return {
+            "selected_candidate_id": "",
+            "rationale": "",
+            "semantic_target": "",
+            "ranked_candidate_ids": [],
+        }
+    return {
+        "selected_candidate_id": _coerce_text(getattr(selection_result, "selected_candidate_id", "")),
+        "rationale": _coerce_text(getattr(selection_result.audit, "rationale", "")),
+        "semantic_target": _coerce_text(getattr(selection_result.cert_point, "semantic_target", "")),
+        "ranked_candidate_ids": [
+            _coerce_text(getattr(candidate, "candidate_id", "")) for candidate in (getattr(selection_result, "ranked_candidates", []) or [])
+        ],
+    }
+
+
+def _planner_note_lines(summary: Dict[str, Any]) -> List[str]:
+    if not summary:
+        return []
+    candidate_ids = summary.get("planner_candidate_ids") or []
+    candidate_text = ", ".join(candidate_ids) if candidate_ids else "N/A"
+    confidence = summary.get("planner_confidence")
+    confidence_text = "N/A"
+    if isinstance(confidence, (int, float)):
+        confidence_text = f"{float(confidence):.2f}"
+    return [
+        f"`planner_mode` {_coerce_text(summary.get('planner_mode'), 'shadow')}",
+        f"`planner_action` {_coerce_text(summary.get('planner_action'), 'abstain')}",
+        f"`planner_semantic_target` {_coerce_text(summary.get('planner_semantic_target'), 'N/A') or 'N/A'}",
+        f"`planner_candidate_ids` {candidate_text}",
+        f"`planner_confidence` {confidence_text}",
+        f"`planner_reason` {_coerce_text(summary.get('planner_reason'), 'N/A') or 'N/A'}",
+    ]
+
+
+def _planner_client_state(
+    *,
+    cfg: AppConfig,
+    llm_client: Optional[LLMClient],
+    llm_client_error: Optional[Dict[str, str]],
+) -> Dict[str, Any]:
+    init_error = dict(llm_client_error or {})
+    if llm_client is not None:
+        return {"available": True, "init_error": init_error}
+    if init_error:
+        return {"available": False, "init_error": init_error}
+    if not getattr(cfg, "use_llm_verification", False):
+        return {
+            "available": False,
+            "init_error": {
+                "error_stage": "client_missing",
+                "error_code": "LLMDisabled",
+                "error_message": "llm verification disabled",
+            },
+        }
+    if not _coerce_text(getattr(cfg, "api_key", "")):
+        return {
+            "available": False,
+            "init_error": {
+                "error_stage": "client_missing",
+                "error_code": "MissingAPIKey",
+                "error_message": "api key missing",
+            },
+        }
+    return {"available": False, "init_error": {}}
+
+
+def _planner_summary_reason(
+    *,
+    request_result: PlannerRequestResult,
+    validation_reason: str,
+    client_state: Dict[str, Any],
+) -> str:
+    init_error = dict(client_state.get("init_error") or {})
+    if init_error:
+        stage = _coerce_text(init_error.get("error_stage"))
+        code = _coerce_text(init_error.get("error_code"))
+        message = _coerce_text(init_error.get("error_message"))
+        if stage == "client_missing":
+            if code == "LLMDisabled":
+                return "planner client unavailable: llm disabled"
+            if code == "MissingAPIKey":
+                return "planner client unavailable: api key missing"
+            return f"planner client unavailable: {message or code or 'unknown'}"
+        if stage == "client_init":
+            detail = message or code or "unknown"
+            return f"planner init failed: {detail}"
+    if not request_result.request_ok:
+        stage = _coerce_text(request_result.error_stage)
+        code = _coerce_text(request_result.error_code)
+        if stage == "structured_parse":
+            return f"planner structured parse failed: {code or 'unknown'}"
+        if stage == "client_init":
+            return f"planner init failed: {code or 'unknown'}"
+        if stage == "client_missing":
+            return f"planner client unavailable: {code or 'unknown'}"
+        return f"planner request failed: {code or 'unknown'}"
+    if validation_reason.startswith("planner "):
+        return f"planner decision rejected: {validation_reason.removeprefix('planner ')}"
+    return validation_reason
+
+
+def _attach_planner_summary(
     selection_result: Any,
+    *,
+    trace_id: str,
+    planner_summary: Dict[str, Any],
+) -> Any:
+    if selection_result is None:
+        return None
+    audit = getattr(selection_result, "audit", None)
+    if audit is None:
+        return selection_result
+    return replace(
+        selection_result,
+        audit=replace(
+            audit,
+            planner_trace_id=trace_id,
+            planner_summary=dict(planner_summary),
+        ),
+    )
+
+
+def _run_parameter_planner(
+    *,
+    llm_client: Optional[LLMClient],
+    llm_client_error: Optional[Dict[str, str]],
+    cfg: AppConfig,
+    criterion: str,
+    batch_index: int,
+    param: Dict[str, Any],
+    param_name: str,
+    selection_result: Any,
+    kb_items: List[Dict[str, Any]],
+    point_blob: str,
+    selection_context: str,
     normalized_fields: Dict[str, str],
-) -> Tuple[bool, str]:
-    if suggestion is None:
-        return False, "LLM 无返回"
+    parser_meta: Dict[str, Any],
+    measure_val: str,
+    reference_val: str,
+    error_val: str,
+    point_value: str,
+) -> PlannerExecutionResult:
+    default_selected_candidate = getattr(selection_result, "selected_candidate", None)
+    default_selected_kb = selection_result.selected[0] if getattr(selection_result, "selected", None) else None
 
-    semantic_target = _coerce_text(suggestion.semantic_target)
-    if semantic_target not in SEMANTIC_TARGET_WHITELIST:
-        return False, "LLM suggestion rejected: semantic target not in whitelist"
+    if not should_trigger_planner(selection_result=selection_result, cfg=cfg, llm_client=llm_client):
+        return PlannerExecutionResult(
+            selection_result=selection_result,
+            selected_candidate=default_selected_candidate,
+            selected_kb=default_selected_kb,
+            selection_context=selection_context,
+        )
 
-    rule = _semantic_rule_for_target(semantic_target)
-    if not rule:
-        return False, "LLM suggestion rejected: unknown semantic target"
+    trace_id = _build_planner_trace_id(
+        criterion=criterion,
+        batch_index=batch_index,
+        cert_index=int(param.get("__cert_index", 0) or 0),
+        param_name=param_name,
+    )
+    mode = planner_mode(cfg)
+    client_state = _planner_client_state(cfg=cfg, llm_client=llm_client, llm_client_error=llm_client_error)
+    raw_field_summary = build_raw_field_summary(_planner_raw_field_source(param))
+    candidate_summaries = build_candidate_summaries(
+        selection_result,
+        limit=planner_candidate_limit(cfg),
+    )
+    request_result = request_planner_decision(
+        llm_client=llm_client,
+        criterion=criterion,
+        param_name=param_name,
+        section_label=param_name,
+        parser_meta=parser_meta,
+        normalized_fields=normalized_fields,
+        raw_field_summary=raw_field_summary,
+        deterministic_rationale=_coerce_text(getattr(selection_result.audit, "rationale", "")),
+        candidate_summaries=candidate_summaries,
+        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+    )
+    validation_ok, validation_reason, sanitized_decision = validate_planner_decision(
+        request_result=request_result,
+        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+        raw_field_summary=raw_field_summary,
+        candidate_summaries=candidate_summaries,
+    )
 
-    expected_unit_family = _coerce_text(rule.get("unit_family", "unknown")) or "unknown"
-    actual_unit_family = _llm_expected_unit_family(selection_result)
-    if (
-        actual_unit_family not in {"unknown", "count"}
-        and expected_unit_family not in {"unknown", actual_unit_family}
-    ):
-        return False, "LLM suggestion rejected: unit family mismatch"
+    trace: Dict[str, Any] = {
+        "trace_id": trace_id,
+        "planner_mode": mode,
+        "basis_code": criterion,
+        "batch_index": batch_index,
+        "cert_index": int(param.get("__cert_index", 0) or 0),
+        "param_name": param_name,
+        "deterministic": {
+            "rationale": _coerce_text(getattr(selection_result.audit, "rationale", "")),
+            "semantic_target": _coerce_text(getattr(selection_result.cert_point, "semantic_target", "")),
+            "selected_candidate_id": _coerce_text(getattr(selection_result, "selected_candidate_id", "")),
+        },
+        "parser_meta": parser_meta,
+        "normalized_fields": normalized_fields,
+        "raw_field_summary": raw_field_summary,
+        "candidate_summaries": candidate_summaries,
+        "client": client_state,
+        "request": {
+            "ok": request_result.request_ok,
+            "error_stage": _coerce_text(request_result.error_stage),
+            "error_code": _coerce_text(request_result.error_code),
+            "error_message": _coerce_text(request_result.error_message),
+        },
+        "decision": model_dump_compat(request_result.decision),
+        "validation": {
+            "accepted": validation_ok,
+            "reason": validation_reason,
+        },
+    }
 
-    required_fields = tuple(rule.get("required_fields", ()))
-    missing_fields = [field for field in required_fields if not _coerce_text(normalized_fields.get(field))]
-    if missing_fields:
-        return False, f"LLM suggestion rejected: missing required fields {', '.join(missing_fields)}"
+    decision_payload = sanitized_decision or request_result.decision
+    summary = {
+        "planner_mode": mode,
+        "planner_action": _coerce_text(getattr(decision_payload, "action", "")) or ("invalid" if not validation_ok else "abstain"),
+        "planner_semantic_target": _coerce_text(getattr(decision_payload, "semantic_target", "")),
+        "planner_candidate_ids": list(getattr(decision_payload, "candidate_ids", []) or []),
+        "planner_confidence": float(getattr(decision_payload, "confidence", 0.0) or 0.0),
+        "planner_reason": _coerce_text(
+            getattr(decision_payload, "reason", "")
+            or getattr(decision_payload, "abstain_reason", "")
+        ),
+    }
+    if not summary["planner_reason"]:
+        summary["planner_reason"] = _planner_summary_reason(
+            request_result=request_result,
+            validation_reason=validation_reason,
+            client_state=client_state,
+        )
 
-    cert_point = getattr(selection_result, "cert_point", None)
-    if cert_point is not None and getattr(cert_point, "axis_family", None) is None:
-        return False, "LLM suggestion rejected: axis extraction ambiguous"
+    if not request_result.request_ok or not validation_ok:
+        logger.warning(
+            "Planner issue trace_id=%s param=%s basis=%s stage=%s code=%s",
+            trace_id,
+            param_name,
+            criterion,
+            _coerce_text(request_result.error_stage or (client_state.get("init_error") or {}).get("error_stage") or "validation"),
+            _coerce_text(request_result.error_code or (client_state.get("init_error") or {}).get("error_code") or validation_reason),
+        )
 
-    return True, semantic_target
+    if not validation_ok or sanitized_decision is None:
+        attached_result = _attach_planner_summary(selection_result, trace_id=trace_id, planner_summary=summary)
+        trace["summary"] = summary
+        return PlannerExecutionResult(
+            selection_result=attached_result,
+            selected_candidate=default_selected_candidate,
+            selected_kb=default_selected_kb,
+            selection_context=selection_context,
+            note=_format_explanation_block(_planner_note_lines(summary)),
+            trace=trace,
+        )
+
+    if sanitized_decision.action == "abstain":
+        attached_result = _attach_planner_summary(selection_result, trace_id=trace_id, planner_summary=summary)
+        trace["summary"] = summary
+        return PlannerExecutionResult(
+            selection_result=attached_result,
+            selected_candidate=default_selected_candidate,
+            selected_kb=default_selected_kb,
+            selection_context=selection_context,
+            note=_format_explanation_block(_planner_note_lines(summary)),
+            trace=trace,
+        )
+
+    binding_ok, binding_reason, bound_values, planner_condition_text = _apply_planner_field_bindings(
+        decision=sanitized_decision,
+        param=param,
+    )
+    trace["bindings"] = {
+        "accepted": binding_ok,
+        "reason": binding_reason,
+        "values": bound_values,
+        "planner_condition_text": planner_condition_text,
+    }
+    if not binding_ok:
+        summary["planner_reason"] = binding_reason
+        attached_result = _attach_planner_summary(selection_result, trace_id=trace_id, planner_summary=summary)
+        trace["summary"] = summary
+        return PlannerExecutionResult(
+            selection_result=attached_result,
+            selected_candidate=default_selected_candidate,
+            selected_kb=default_selected_kb,
+            selection_context=selection_context,
+            note=_format_explanation_block(_planner_note_lines(summary)),
+            trace=trace,
+        )
+
+    planned_measure_val = bound_values.get("measure_value", measure_val)
+    planned_reference_val = bound_values.get("reference_value", reference_val)
+    planned_error_val = bound_values.get("error_value", error_val)
+    planned_point_val = bound_values.get("point_value", point_value if point_value != "N/A" else "")
+    planned_selection_context = _build_planner_selection_context(
+        original_point_blob=point_blob,
+        point_value=planned_point_val,
+        measure_value=planned_measure_val,
+        reference_value=planned_reference_val,
+        error_value=planned_error_val,
+        planner_condition_text=planner_condition_text,
+    )
+    replay_subtype = _planner_replay_subtype(
+        param_name=param_name,
+        semantic_target=sanitized_decision.semantic_target,
+        measure_value=planned_measure_val,
+        reference_value=planned_reference_val,
+        error_value=planned_error_val,
+        point_value=planned_point_val,
+    )
+    same_basis_pool = _planner_same_basis_candidate_pool(kb_items=kb_items, criterion=criterion)
+    same_basis_entries = [entry for _, entry in same_basis_pool]
+    formal_replay_trace: Dict[str, Any] = {
+        "semantic_target": sanitized_decision.semantic_target,
+        "replay_subtype": replay_subtype,
+        "used_planner_candidates": False,
+        "fallback_reason": "",
+        "same_basis_candidate_count": len(same_basis_entries),
+    }
+
+    retry_result = None
+    if sanitized_decision.candidate_ids:
+        planner_prior_entries, planner_prior_meta = _planner_prior_entries(
+            same_basis_pool=same_basis_pool,
+            candidate_ids=list(sanitized_decision.candidate_ids),
+            semantic_target=sanitized_decision.semantic_target,
+            replay_subtype=replay_subtype,
+        )
+        formal_replay_trace["planner_candidate_pool"] = planner_prior_meta
+        if planner_prior_entries:
+            planner_prior_result = select_basis_with_audit(
+                param_name=param_name,
+                point_text=planned_selection_context,
+                cert_u=_extract_param_cert_u(param),
+                kb_entries=planner_prior_entries,
+                basis_code=criterion,
+                section_label=param_name,
+                measure_value=planned_measure_val,
+                reference_value=planned_reference_val,
+                error_value=planned_error_val,
+                point_value=planned_point_val,
+                semantic_target_override=sanitized_decision.semantic_target,
+                override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
+            )
+            formal_replay_trace["planner_candidate_replay"] = _planner_replay_result_summary(planner_prior_result)
+            if getattr(planner_prior_result, "selected_candidate", None) is not None:
+                retry_result = planner_prior_result
+                formal_replay_trace["used_planner_candidates"] = True
+            else:
+                formal_replay_trace["fallback_reason"] = "planner nominated candidates produced no compatible candidate"
+        else:
+            formal_replay_trace["fallback_reason"] = "planner candidate ids not found in same-basis pool"
+    else:
+        formal_replay_trace["fallback_reason"] = "planner candidate ids unavailable"
+
+    if retry_result is None:
+        retry_result = select_basis_with_audit(
+            param_name=param_name,
+            point_text=planned_selection_context,
+            cert_u=_extract_param_cert_u(param),
+            kb_entries=same_basis_entries or kb_items,
+            basis_code=criterion,
+            section_label=param_name,
+            measure_value=planned_measure_val,
+            reference_value=planned_reference_val,
+            error_value=planned_error_val,
+            point_value=planned_point_val,
+            semantic_target_override=sanitized_decision.semantic_target,
+            override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
+        )
+        formal_replay_trace["same_basis_replay"] = _planner_replay_result_summary(retry_result)
+
+    retry_candidate = getattr(retry_result, "selected_candidate", None)
+    retry_selected_kb = retry_result.selected[0] if getattr(retry_result, "selected", None) else None
+    formal_replay_trace.update(_planner_replay_result_summary(retry_result))
+    trace["formal_replay"] = formal_replay_trace
+    trace["retry"] = {
+        "selected_candidate_id": formal_replay_trace["selected_candidate_id"],
+        "rationale": formal_replay_trace["rationale"],
+        "semantic_target": formal_replay_trace["semantic_target"],
+    }
+
+    live_allowed, live_reason = live_mode_allows_takeover(
+        cfg=cfg,
+        decision=sanitized_decision,
+        retry_result=retry_result,
+        validation_ok=validation_ok and binding_ok,
+        replay_used_planner_candidates=bool(formal_replay_trace.get("used_planner_candidates")),
+        fallback_reason=_coerce_text(formal_replay_trace.get("fallback_reason")),
+        replay_subtype=_coerce_text(formal_replay_trace.get("replay_subtype")),
+    )
+    trace["live"] = {
+        "allowed": live_allowed,
+        "reason": live_reason,
+    }
+
+    if mode == "shadow":
+        summary["planner_reason"] = (
+            sanitized_decision.reason
+            or f"shadow formal replay selected {trace['retry']['selected_candidate_id'] or '无候选'}"
+        )
+    elif live_allowed:
+        summary["planner_reason"] = sanitized_decision.reason or live_reason
+    else:
+        summary["planner_reason"] = sanitized_decision.reason or live_reason
+
+    trace["summary"] = summary
+
+    if live_allowed:
+        trace["final"] = {
+            "selected_candidate_id": _coerce_text(getattr(retry_result, "selected_candidate_id", "")),
+            "selection_source": "formal_replay",
+        }
+        attached_retry_result = _attach_planner_summary(
+            retry_result,
+            trace_id=trace_id,
+            planner_summary=summary,
+        )
+        return PlannerExecutionResult(
+            selection_result=attached_retry_result,
+            selected_candidate=retry_candidate,
+            selected_kb=retry_selected_kb,
+            selection_context=planned_selection_context,
+            note=_format_explanation_block(_planner_note_lines(summary)),
+            trace=trace,
+        )
+
+    trace["final"] = {
+        "selected_candidate_id": _coerce_text(getattr(selection_result, "selected_candidate_id", "")),
+        "selection_source": "deterministic",
+    }
+    attached_result = _attach_planner_summary(selection_result, trace_id=trace_id, planner_summary=summary)
+    return PlannerExecutionResult(
+        selection_result=attached_result,
+        selected_candidate=default_selected_candidate,
+        selected_kb=default_selected_kb,
+        selection_context=selection_context,
+            note=_format_explanation_block(_planner_note_lines(summary)),
+            trace=trace,
+        )
+
+
 
 
 def _extract_alias_value(
@@ -555,6 +1211,8 @@ def _build_measure_context_from_detail(detail: Dict[str, Any], param_name: str =
         primary_tokens.extend(["灵敏度", "sensitivity"])
     if "偏差" in pn or "deviation" in pn:
         primary_tokens.extend(["偏差", "deviation"])
+    if any(token in pn for token in ("功率", "power", "电平", "level")) and not primary_tokens:
+        primary_tokens.extend(["功率", "power", "电平", "level"])
     if "频率" in pn and not primary_tokens:
         primary_tokens.extend(["频率", "frequency"])
     if "周期" in pn and not primary_tokens:
@@ -591,12 +1249,125 @@ def _build_measure_context_from_detail(detail: Dict[str, Any], param_name: str =
     return "; ".join(piece for piece in pieces if piece)
 
 
+def _extract_param_condition_text(param: Dict[str, Any]) -> str:
+    source = _get_detail_mapping(param) or param
+    if not isinstance(source, dict) or not source:
+        return ""
+
+    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
+    param_name_norm = _normalize_key_for_match(param_name)
+    prefers_condition_display = any(
+        token in param_name_norm
+        for token in (
+            "功率",
+            "power",
+            "电平",
+            "level",
+            "灵敏度",
+            "sensitivity",
+            "调制",
+            "modulation",
+            "phase noise",
+            "相位噪声",
+            "dynamic range",
+            "动态范围",
+            "spurious",
+            "杂散",
+        )
+    )
+    if not prefers_condition_display:
+        return ""
+
+    point_value = _extract_param_point_value(param)
+    match_value = _extract_param_measure_value(param)
+    reference_value = _extract_param_reference_value(param)
+    error_value = _extract_param_error_value(param)
+    cert_u = _extract_param_cert_u(param)
+    used_values = {
+        _coerce_text(point_value).lower(),
+        _coerce_text(match_value).lower(),
+        _coerce_text(reference_value).lower(),
+        _coerce_text(error_value).lower(),
+        _coerce_text(cert_u).lower(),
+    }
+
+    candidates: List[Tuple[str, str, str]] = []
+    alias_groups = (
+        ("信号", ("信号", "Signal", "signal", "系统", "System", "system", "制式", "模式", "Mode", "mode")),
+        ("频率", ("频率", "Frequency", "frequency", "输出频率", "测试频率", "测量频率", "载波频率", "Carrier Frequency")),
+        ("调制", ("调制", "Modulation", "modulation")),
+        ("带宽", ("带宽", "Bandwidth", "bandwidth", "RBW", "VBW")),
+        ("载波", ("载波", "Carrier", "carrier")),
+    )
+
+    for display_label, aliases in alias_groups:
+        value = _extract_alias_value(
+            source,
+            list(aliases),
+            excludes=["limit", "range", "uncert", "u(", "误差", "error", "标准值", "reference", "点位", "point"],
+        )
+        value_text = _coerce_text(value)
+        if not value_text:
+            continue
+        normalized_value = value_text.lower()
+        if normalized_value in used_values:
+            if display_label != "频率":
+                continue
+            if _coerce_text(match_value).lower() != normalized_value:
+                continue
+        candidates.append((display_label, value_text, _normalize_key_for_match(display_label)))
+
+    seen_labels = set()
+    parts: List[str] = []
+    for display_label, value_text, label_key in candidates:
+        if label_key in seen_labels:
+            continue
+        seen_labels.add(label_key)
+        parts.append(f"{display_label}: {value_text}")
+    return "; ".join(parts)
+
+
 def _extract_param_measure_value(param: Dict[str, Any]) -> str:
     normalized = _get_normalized_mapping(param)
+    parser_meta = _get_parser_meta(param)
+    section_rule = _coerce_text(parser_meta.get("section_rule"))
+    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
+    param_name_lower = param_name.lower()
+    prefers_metric_as_measure = (
+        section_rule in {"modulation_quality", "phase_noise", "spectral_purity"}
+        or any(
+            token in param_name_lower
+            for token in (
+                "signal quality",
+                "信号质量",
+                "phase noise",
+                "相位噪声",
+                "spectral purity",
+                "signal purity",
+                "信号纯度",
+            )
+        )
+    )
+    is_power_like = _is_power_like_param_name(param_name)
+
+    normalized_reference = _coerce_text(normalized.get("reference_value"))
+    normalized_point = _coerce_text(normalized.get("point_value"))
     normalized_measure = _coerce_text(normalized.get("measure_value"))
+    if (
+        prefers_metric_as_measure
+        and normalized_measure
+        and normalized_reference
+        and _looks_like_condition_frequency_value(normalized_measure)
+        and not _looks_like_condition_frequency_value(normalized_reference)
+    ):
+        return normalized_reference
+    if is_power_like:
+        if _looks_like_power_value(normalized_reference):
+            return normalized_reference
+        if _looks_like_power_value(normalized_point):
+            return normalized_point
     if normalized_measure:
         return normalized_measure
-    normalized_point = _coerce_text(normalized.get("point_value"))
     if normalized_point:
         return normalized_point
 
@@ -604,7 +1375,6 @@ def _extract_param_measure_value(param: Dict[str, Any]) -> str:
     if not isinstance(source, dict):
         return ""
 
-    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
     is_reference_like = _is_reference_oscillator_param_name(param_name)
 
     # 先取“实际被测量值”，不要把点位/通道当作测量值。
@@ -813,11 +1583,16 @@ def _extract_param_error_value(param: Dict[str, Any]) -> str:
     if normalized_error:
         return normalized_error
 
+    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
+    if _is_power_like_param_name(param_name):
+        derived_power_error = _derive_power_error_from_point_and_reference(param)
+        if derived_power_error:
+            return derived_power_error
+
     source = _get_detail_mapping(param) or param
     if not isinstance(source, dict):
         return ""
 
-    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
     is_reference_like = _is_reference_oscillator_param_name(param_name)
 
     alias_groups = []
@@ -841,7 +1616,10 @@ def _extract_param_error_value(param: Dict[str, Any]) -> str:
     )
 
     for aliases in alias_groups:
-        value = _extract_alias_value(source, aliases, excludes=["limit", "range", "uncert", "u("])
+        excludes = ["limit", "range", "uncert", "u("]
+        if aliases == ["测量值", "结果", "输出", "示值", "读数", "值"]:
+            excludes.extend(["reference", "标准值", "标称值", "nominal"])
+        value = _extract_alias_value(source, aliases, excludes=excludes)
         if value:
             return value
 
@@ -868,10 +1646,17 @@ def _extract_param_point_value(param: Dict[str, Any]) -> str:
     if not isinstance(source, dict):
         return ""
 
+    parser_meta = _get_parser_meta(param)
+    section_rule = _coerce_text(parser_meta.get("section_rule"))
+    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
+    param_name_lower = param_name.lower()
+
     for aliases in (
         ["点位", "Point", "point"],
         ["通道", "Channel", "channel"],
+        ["偏置", "Offset", "offset"],
         ["取样时间", "Gate Time", "gate time", "闸门时间"],
+        ["可调节功率值", "Slider Power value", "slider power value", "设定值", "Setting", "power setting", "set level"],
         ["Band", "band"],
         ["档位", "档", "Range", "range"],
         ["端口", "Port", "port"],
@@ -880,13 +1665,70 @@ def _extract_param_point_value(param: Dict[str, Any]) -> str:
         if value:
             return _normalize_point_value(value)
 
+    if section_rule in {"modulation_quality", "spectral_purity"} or any(
+        token in param_name_lower
+        for token in ("signal quality", "信号质量", "spectral purity", "信号纯度")
+    ):
+        value = _extract_alias_value(
+            source,
+            ["被测量", "Measured", "measured", "参数", "Parameter", "parameter", "项目", "Item", "item"],
+        )
+        if value:
+            return _normalize_point_value(value)
+
     for key, value in source.items():
         key_norm = _normalize_key_for_match(key)
-        if any(token in key_norm for token in ("点位", "point", "通道", "channel", "band", "档位", "port")):
+        if any(token in key_norm for token in ("点位", "point", "通道", "channel", "偏置", "offset", "band", "档位", "port")):
             text = _normalize_point_value(value)
             if text:
                 return text
     return ""
+
+
+def _is_power_like_param_name(param_name: str) -> bool:
+    text = _coerce_text(param_name).lower()
+    if not text:
+        return False
+    return any(token in text for token in ("功率", "power", "电平", "level"))
+
+
+def _looks_like_power_value(text: str) -> bool:
+    value = _coerce_text(text).lower()
+    if not value:
+        return False
+    return bool(re.search(r"\b(?:dbm|db|w|mw|uv|mv|v)\b", value))
+
+
+def _looks_like_condition_frequency_value(text: str) -> bool:
+    value = _coerce_text(text).lower()
+    if not value:
+        return False
+    if "dbc/hz" in value or "/hz" in value:
+        return False
+    return bool(re.search(r"[-+]?\d+(?:\.\d+)?\s*(?:g|m|k)?hz\b", value))
+
+
+def _format_delta_value(delta: float, unit: str) -> str:
+    rounded = 0.0 if abs(delta) < 1e-15 else delta
+    return f"{rounded:.12g} {unit}".strip()
+
+
+def _derive_power_error_from_point_and_reference(param: Dict[str, Any]) -> str:
+    point_value = _extract_param_point_value(param)
+    reference_value = _extract_param_reference_value(param)
+    if not point_value or not reference_value:
+        return ""
+
+    point_num, _ = parse_value_with_unit(point_value, keep_sign=True)
+    ref_num, _ = parse_value_with_unit(reference_value, keep_sign=True)
+    if point_num is None or ref_num is None:
+        return ""
+
+    if not (_looks_like_power_value(point_value) and _looks_like_power_value(reference_value)):
+        return ""
+    if re.search(r"\b(?:db|dbm)\b", f"{point_value} {reference_value}", flags=re.IGNORECASE):
+        return _format_delta_value(ref_num - point_num, "dB")
+    return _format_delta_value(ref_num - point_num, "")
 
 
 def _is_point_only_value(value: Any) -> bool:
@@ -1095,6 +1937,61 @@ def _resolve_uncertainty_probe_value(
         return inherited_probe
 
     return measure_val
+
+
+def _is_carrier_frequency_error_capability(selected_kb: Optional[KbCapability]) -> bool:
+    if not selected_kb or selected_kb.capability_target != "frequency_accuracy":
+        return False
+    source = selected_kb.source or {}
+    text = " ".join(
+        part
+        for part in (
+            _coerce_text(getattr(selected_kb, "measured", "")),
+            _coerce_text(source.get("measure_range_text")),
+            _coerce_text(source.get("raw")),
+            _coerce_text(source.get("raw_block")),
+        )
+        if part
+    ).lower()
+    return any(token in text for token in ("载波频率偏差", "carrier frequency deviation", "carrier_frequency_deviation"))
+
+
+def _absolute_probe_text(value: str) -> str:
+    raw = _coerce_text(value)
+    if not raw:
+        return ""
+    parsed, _ = parse_value_with_unit(raw, keep_sign=True)
+    if parsed is None:
+        return raw
+    unit = extract_primary_unit_token(raw)
+    return f"{abs(parsed):.12g} {unit}".strip() if unit else f"{abs(parsed):.12g}"
+
+
+def _resolve_range_probe_value(
+    selected_kb: Optional[KbCapability],
+    measure_val: str,
+    error_val: str,
+) -> str:
+    measure_probe = _coerce_text(measure_val)
+    error_probe = _coerce_text(error_val)
+
+    if not selected_kb:
+        return measure_probe
+    if selected_kb.capability_target == "reference_oscillator":
+        return error_probe or measure_probe
+    if _is_carrier_frequency_error_capability(selected_kb):
+        if _is_plain_hz_error(error_probe):
+            return _absolute_probe_text(error_probe)
+        return error_probe or measure_probe
+    if selected_kb.result_quantity == "power_error":
+        return error_probe or measure_probe
+    source = selected_kb.source or {}
+    measured_text = _coerce_text(source.get("measured")).lower()
+    if selected_kb.capability_target == "dynamic_range" and any(
+        token in measured_text for token in ("伪距分辨力", "pseudorange resolution", "伪距率分辨力", "pseudorange rate resolution")
+    ):
+        return error_probe or measure_probe
+    return measure_probe
 
 
 def _is_input_sensitivity_match_item(match_item: str, range_val: str = "") -> bool:
@@ -1428,6 +2325,23 @@ def _format_candidate_band_summary(candidate: Any) -> str:
     return "N/A"
 
 
+def _audit_axis_labels_for_candidate(candidate: Any) -> Tuple[str, str]:
+    if candidate is None:
+        return "`测量点归一化` ", "`KB范围归一化` "
+
+    capability_target = getattr(candidate, "capability_target", "")
+    result_quantity = getattr(candidate, "result_quantity", "")
+    axis_family = getattr(candidate, "condition_axis", None)
+
+    if capability_target == "power_accuracy" and result_quantity in {"power_value", "power_error"}:
+        if axis_family == "frequency_band":
+            return "`频率轴归一化` ", "`候选频段归一化` "
+        if axis_family == "period_band":
+            return "`时间轴归一化` ", "`候选区间归一化` "
+
+    return "`测量点归一化` ", "`KB范围归一化` "
+
+
 def _format_cert_axis_for_candidate(
     candidate: Any,
     measure_value: str,
@@ -1528,6 +2442,7 @@ def _build_table_row_dict(
     *,
     point_value: str,
     param_name: str,
+    condition_text: str = "",
     kb_code: str,
     kb_item: str,
     match_value: str,
@@ -1542,6 +2457,7 @@ def _build_table_row_dict(
     return {
         "点位": _coerce_text(point_value, "N/A") or "N/A",
         "测量点": _coerce_text(param_name, "unknown") or "unknown",
+        "测试条件": _coerce_text(condition_text, "N/A") or "N/A",
         "KB编号": _coerce_text(kb_code, "无") or "无",
         "KB条目": _coerce_text(kb_item, "N/A") or "N/A",
         "证书匹配项": _coerce_text(match_value, "N/A") or "N/A",
@@ -1560,6 +2476,7 @@ def _row_to_markdown_line(display_index: int, row: ParamCheckRow) -> str:
         str(display_index),
         row.raw_row.get("点位", "N/A"),
         row.raw_row.get("测量点", "unknown"),
+        row.raw_row.get("测试条件", "N/A"),
         row.raw_row.get("KB编号", "无"),
         row.raw_row.get("KB条目", "N/A"),
         row.raw_row.get("证书匹配项", "N/A"),
@@ -1700,6 +2617,7 @@ def _build_error_rows_for_params(
     for row_index, param in enumerate(params, 1):
         param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+        condition_text = _extract_param_condition_text(param) or "N/A"
         match_value = _extract_param_measure_value(param)
         cert_u = _extract_param_cert_u(param) or "N/A"
         cert_error = _extract_param_error_value(param) or "N/A"
@@ -1708,6 +2626,7 @@ def _build_error_rows_for_params(
         row_dict = _build_table_row_dict(
             point_value=point_value,
             param_name=param_name,
+            condition_text=condition_text,
             kb_code="无",
             kb_item="N/A",
             match_value=_coerce_text(match_value, "N/A") or "N/A",
@@ -1763,6 +2682,7 @@ def _build_review_rows_for_params(
     for row_index, param in enumerate(params, 1):
         param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+        condition_text = _extract_param_condition_text(param) or "N/A"
         match_value = _extract_param_measure_value(param)
         cert_u = _extract_param_cert_u(param) or "N/A"
         cert_error = _extract_param_error_value(param) or "N/A"
@@ -1771,6 +2691,7 @@ def _build_review_rows_for_params(
         row_dict = _build_table_row_dict(
             point_value=point_value,
             param_name=param_name,
+            condition_text=condition_text,
             kb_code="无",
             kb_item="N/A",
             match_value=_coerce_text(match_value, "N/A") or "N/A",
@@ -2180,6 +3101,7 @@ def _summarize_table_statuses(table_lines: List[str]) -> Dict[str, int]:
 
 def run_agentic_batch(
     llm_client: Optional[LLMClient],
+    llm_client_error: Optional[Dict[str, str]],
     batch_params: List[Dict],
     kb_items: List[Dict],
     instrument: str,
@@ -2205,11 +3127,13 @@ def run_agentic_batch(
     report.add_section("| " + " | ".join(["---"] * len(PARAM_RESULT_TABLE_HEADER)) + " |")
 
     rows: List[ParamCheckRow] = []
+    planner_traces: List[Dict[str, Any]] = []
 
     for idx, param in enumerate(batch_params, 1):
         param_name = param.get("param_name", "unknown")
         point_text = str(param)
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+        condition_text = _extract_param_condition_text(param) or "N/A"
         measure_val = _extract_param_measure_value(param)
         reference_val = _extract_param_reference_value(param)
         error_val = _extract_param_error_value(param)
@@ -2250,54 +3174,41 @@ def run_agentic_batch(
             selected_kb = None
             selection_result = None
 
-        llm_semantic_note = ""
         normalized_fields = _normalized_fields_for_llm(param)
-        if _should_try_llm_semantic_fallback(selection_result=selection_result, cfg=cfg):
-            suggestion = _request_llm_semantic_suggestion(
-                llm_client=client,
-                criterion=criterion,
-                param_name=param_name,
-                normalized_fields=normalized_fields,
-                basis_candidates=list(getattr(selection_result.audit, "basis_candidates", [])),
-            )
-            accepted, message = _validate_llm_semantic_suggestion(
-                suggestion=suggestion,
-                selection_result=selection_result,
-                normalized_fields=normalized_fields,
-            )
-            if accepted:
-                retry_result = select_basis_with_audit(
-                    param_name=param_name,
-                    point_text=selection_context,
-                    cert_u=cert_u,
-                    kb_entries=kb_items,
-                    basis_code=criterion,
-                    section_label=param_name,
-                    measure_value=measure_val,
-                    reference_value=reference_val,
-                    error_value=error_val,
-                    point_value=point_value if point_value != "N/A" else "",
-                    semantic_target_override=message,
-                    override_note=f"LLM semantic suggestion accepted: {message}",
-                )
-                if retry_result.selected_candidate is not None:
-                    selection_result = retry_result
-                    selected_candidate = retry_result.selected_candidate
-                    selected_kb = retry_result.selected[0] if retry_result.selected else None
-                    llm_semantic_note = f"`LLM语义建议` 采纳 {message}"
-                else:
-                    llm_semantic_note = (
-                        "`LLM语义建议` 已采纳语义标签，但仍无兼容 KB 候选"
-                    )
-            else:
-                llm_semantic_note = f"`LLM语义建议` {message}"
+        parser_meta = _get_parser_meta(param)
+        planner_execution = _run_parameter_planner(
+            llm_client=client,
+            llm_client_error=llm_client_error,
+            cfg=cfg,
+            criterion=criterion,
+            batch_index=batch_index,
+            param=param,
+            param_name=param_name,
+            selection_result=selection_result,
+            kb_items=kb_items,
+            point_blob=point_text,
+            selection_context=selection_context,
+            normalized_fields=normalized_fields,
+            parser_meta=parser_meta,
+            measure_val=measure_val,
+            reference_val=reference_val,
+            error_val=error_val,
+            point_value=point_value,
+        )
+        selection_result = planner_execution.selection_result
+        selected_candidate = planner_execution.selected_candidate
+        selected_kb = planner_execution.selected_kb
+        active_selection_context = planner_execution.selection_context or selection_context
+        planner_note = planner_execution.note
+        if planner_execution.trace:
+            planner_traces.append(planner_execution.trace)
 
         if selected_candidate and reference_point_hz is not None:
-            if not _candidate_matches_frequency_point(selection_context, selected_candidate.source or {}):
+            if not _candidate_matches_frequency_point(active_selection_context, selected_candidate.source or {}):
                 selected_candidate = None
                 selected_kb = None
         elif selected_kb and reference_point_hz is not None:
-            if not _candidate_matches_frequency_point(selection_context, selected_kb.source or {}):
+            if not _candidate_matches_frequency_point(active_selection_context, selected_kb.source or {}):
                 selected_kb = None
 
         allow_fallback = not extract_basis_code(criterion)
@@ -2334,7 +3245,7 @@ def run_agentic_batch(
             )
             display_limit = _extract_param_limit_value(param) or kb_error
             limit_for_check = display_limit
-            range_probe_value = error_val if selected_kb and selected_kb.capability_target == "reference_oscillator" else measure_val
+            range_probe_value = _resolve_range_probe_value(selected_kb, measure_val, error_val)
             uncertainty_probe_value = _resolve_uncertainty_probe_value(param, measure_val, error_val)
 
             # 验证
@@ -2377,8 +3288,9 @@ def run_agentic_batch(
             if selected_candidate is not None:
                 notes.append(f"`selected_candidate_id` {selected_candidate.candidate_id}")
                 notes.append(f"`原始KB范围` {kb_range}")
+                axis_value_label, axis_band_label = _audit_axis_labels_for_candidate(selected_candidate)
                 notes.append(
-                    "`测量点归一化` "
+                    axis_value_label
                     + _format_cert_axis_for_candidate(
                         selected_candidate,
                         measure_val,
@@ -2390,7 +3302,7 @@ def run_agentic_batch(
                 if reference_val and reference_val != measure_val:
                     notes.append(f"`参考值` {_coerce_text(reference_val)}")
                 notes.append(
-                    f"`KB范围归一化` {_format_candidate_band_summary(selected_candidate)}"
+                    f"{axis_band_label}{_format_candidate_band_summary(selected_candidate)}"
                 )
             if range_result.get("reason"):
                 notes.append(f"`范围判定` {range_result.get('reason')}")
@@ -2402,14 +3314,15 @@ def run_agentic_batch(
                 notes.append(f"`不确定度判定` {u_result.get('reason')}")
             if u_result.get("conversion_summary"):
                 notes.append(f"`不确定度换算` {u_result.get('conversion_summary')}")
-            if llm_semantic_note:
-                notes.append(llm_semantic_note)
+            if planner_note:
+                notes.append(planner_note)
 
             match_value = _coerce_text(measure_val, "N/A") or "N/A"
             explanation = _format_explanation_block(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
                 param_name=param_name,
+                condition_text=condition_text,
                 kb_code=kb_code,
                 kb_item=kb_measured,
                 match_value=match_value,
@@ -2447,8 +3360,8 @@ def run_agentic_batch(
                     reason_parts.append(f"`同规程候选` {', '.join(audit.basis_candidates[:5])}")
                 if audit.ranked_candidates:
                     reason_parts.append(f"`排序候选` {', '.join(audit.ranked_candidates[:5])}")
-                if llm_semantic_note:
-                    reason_parts.append(llm_semantic_note)
+                if planner_note:
+                    reason_parts.append(planner_note)
                 if reason_parts:
                     review_reason = _format_explanation_block(reason_parts)
             except Exception:
@@ -2456,6 +3369,7 @@ def run_agentic_batch(
             row_dict = _build_table_row_dict(
                 point_value=point_value,
                 param_name=param_name,
+                condition_text=condition_text,
                 kb_code="无",
                 kb_item="N/A",
                 match_value=_coerce_text(measure_val, "N/A") or "N/A",
@@ -2466,6 +3380,19 @@ def run_agentic_batch(
                 kb_u="N/A",
                 status="REVIEW",
                 reason=_format_explanation_block([review_reason]),
+            )
+
+        planner_summary = dict(getattr(getattr(selection_result, "audit", None), "planner_summary", {}) or {})
+        if planner_summary:
+            row_dict.update(
+                {
+                    "planner_mode": _coerce_text(planner_summary.get("planner_mode"), "shadow") or "shadow",
+                    "planner_action": _coerce_text(planner_summary.get("planner_action"), "abstain") or "abstain",
+                    "planner_semantic_target": _coerce_text(planner_summary.get("planner_semantic_target"), ""),
+                    "planner_candidate_ids": list(planner_summary.get("planner_candidate_ids") or []),
+                    "planner_confidence": planner_summary.get("planner_confidence"),
+                    "planner_reason": _coerce_text(planner_summary.get("planner_reason"), ""),
+                }
             )
 
         rows.append(
@@ -2499,7 +3426,7 @@ def run_agentic_batch(
         )
         report.add_section(_row_to_markdown_line(idx, rows[-1]))
 
-    return BatchExecutionResult(markdown=report.render(), rows=rows)
+    return BatchExecutionResult(markdown=report.render(), rows=rows, planner_traces=planner_traces)
 
 
 def check_parameters(
@@ -2557,8 +3484,22 @@ def check_parameters(
     if client is None:
         try:
             client = LLMClient(config=cfg)
-        except Exception:
+            llm_client_error: Optional[Dict[str, str]] = None
+        except Exception as exc:
+            details = describe_llm_exception(exc, default_stage="client_init")
             client = None
+            llm_client_error = {
+                "error_stage": details["error_stage"],
+                "error_code": details["error_code"],
+                "error_message": f"{details['error_type']}({details['error_message']})",
+            }
+            logger.warning(
+                "LLM client init failed stage=%s code=%s",
+                details["error_stage"],
+                details["error_code"],
+            )
+    else:
+        llm_client_error = None
 
     param_groups: Dict[str, List[Dict[str, Any]]] = {}
     for param in all_cert_params:
@@ -2600,6 +3541,7 @@ def check_parameters(
     basis_preview_sections: List[str] = []
     basis_audit_sections: List[str] = []
     all_basis_rows: List[ParamCheckRow] = []
+    all_planner_traces: List[Dict[str, Any]] = []
 
     def _append_audit_section(section_text: str) -> None:
         basis_audit_sections.append(section_text)
@@ -2883,6 +3825,7 @@ def check_parameters(
                 future = executor.submit(
                     run_agentic_batch,
                     client,
+                    llm_client_error,
                     batch,
                     kb_items,
                     instrument_name,
@@ -2915,6 +3858,8 @@ def check_parameters(
 
                         results_map[idx] = content
                         batch_rows_map[idx] = batch_result.rows
+                        if batch_result.planner_traces:
+                            all_planner_traces.extend(batch_result.planner_traces)
                         print(f"   [完成] Batch {idx}/{total_batches} 完成 ({duration:.1f}s)")
                     except Exception as e:
                         error_msg = f"> 🚨 Batch {idx} 失败：{e}"
@@ -2998,8 +3943,13 @@ def check_parameters(
             if index > 1:
                 report_lines.append("---")
                 report_lines.append("")
-            report_lines.append(section)
-            report_lines.append("")
+                report_lines.append(section)
+                report_lines.append("")
+
+    try:
+        _write_planner_trace_sidecar(json_file=json_file, cfg=cfg, traces=all_planner_traces)
+    except Exception as exc:
+        print(f"[Planner] sidecar trace write failed: {exc}")
 
     return "\n".join(report_lines)
 

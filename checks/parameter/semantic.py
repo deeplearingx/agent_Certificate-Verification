@@ -16,6 +16,8 @@ from .rules import (
     FALLBACK_SCORE_RULES,
     FREQUENCY_UNIT_PATTERN,
     KB_MEASURED_RULES,
+    LENGTH_UNIT_PATTERN,
+    MOTION_UNIT_PATTERN,
     PARAMETER_NAME_RULES,
     PLACEHOLDER_INSTRUMENT_NAMES,
     REFERENCE_OSCILLATOR_METRIC_TOKENS,
@@ -61,6 +63,8 @@ class SelectionAudit:
     ranked_candidates: List[str] = field(default_factory=list)
     candidate_reasons: Dict[str, str] = field(default_factory=dict)
     basis_candidates: List[str] = field(default_factory=list)
+    planner_trace_id: Optional[str] = None
+    planner_summary: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,8 @@ class SelectionResult:
     audit: SelectionAudit
     selected_candidate_id: Optional[str] = None
     selected_candidate: Optional[Any] = None
+    basis_candidates: List[Any] = field(default_factory=list)
+    filtered_candidates: List[Any] = field(default_factory=list)
     ranked_candidates: List[Any] = field(default_factory=list)
     cert_point: Optional[Any] = None
     param_semantic: Optional[ParamSemantic] = None
@@ -83,6 +89,8 @@ FREQ_UNITS = re.compile(FREQUENCY_UNIT_PATTERN, re.IGNORECASE)
 # 支持英文 u 和 Unicode 微符号 μ/µ，两者在证书和 KB 里都常见
 TIME_UNITS = re.compile(TIME_UNIT_PATTERN, re.IGNORECASE)
 VOLT_POWER_UNITS = re.compile(VOLT_POWER_UNIT_PATTERN, re.IGNORECASE)
+MOTION_UNITS = re.compile(MOTION_UNIT_PATTERN, re.IGNORECASE)
+LENGTH_UNITS = re.compile(LENGTH_UNIT_PATTERN, re.IGNORECASE)
 
 
 def _contains_any(text: str, tokens: List[str]) -> bool:
@@ -142,6 +150,7 @@ _SEMANTIC_RULE_PRIORITY = {
     "power_accuracy": 280,
     "phase_noise": 260,
     "modulation_quality": 260,
+    "spectral_purity": 255,
     "dynamic_range": 240,
 }
 
@@ -229,25 +238,54 @@ def _infer_unit_family_from_structured_fields(
     families = set()
     for value in normalized.values():
         lowered = value.lower()
+        is_motion_value = bool(MOTION_UNITS.search(lowered))
+        is_phase_noise_value = "dbc/hz" in lowered or "db/hz" in lowered
+        is_length_value = bool(LENGTH_UNITS.search(lowered)) and not is_motion_value
+        if is_motion_value:
+            families.add("motion")
+        if is_length_value:
+            families.add("length")
+        if is_phase_noise_value:
+            families.add("voltage_power")
+        if "dbc/hz" in lowered or "db/hz" in lowered:
+            families.add("voltage_power")
         if FREQ_UNITS.search(lowered):
             families.add("frequency")
-        if TIME_UNITS.search(lowered):
+        if TIME_UNITS.search(lowered) and not is_motion_value:
             families.add("time")
         if VOLT_POWER_UNITS.search(lowered):
             families.add("voltage_power")
 
-    if "frequency" in families and "time" not in families:
-        return "frequency"
-    if "time" in families and "frequency" not in families:
-        return "time"
+    if families == {"motion"}:
+        return "motion"
+    if families == {"length"}:
+        return "length"
     if families == {"voltage_power"}:
         return "voltage_power"
     if families == {"frequency", "voltage_power"}:
         return "voltage_power"
     if families == {"time", "voltage_power"}:
         return "voltage_power"
+    if families == {"motion", "voltage_power"}:
+        return "motion"
+    if families == {"motion", "frequency"}:
+        return "motion"
+    if families == {"length", "frequency"}:
+        return "length"
+    if families == {"length", "voltage_power"}:
+        return "length"
+    if "frequency" in families and "time" not in families:
+        return "frequency"
+    if "time" in families and "frequency" not in families:
+        return "time"
 
     lowered_text = (text or "").lower()
+    if MOTION_UNITS.search(lowered_text):
+        return "motion"
+    if LENGTH_UNITS.search(lowered_text):
+        return "length"
+    if "dbc/hz" in lowered_text or "db/hz" in lowered_text:
+        return "voltage_power"
     if FREQ_UNITS.search(lowered_text):
         return "frequency"
     if TIME_UNITS.search(lowered_text):
@@ -488,15 +526,7 @@ def infer_param_semantics(
             },
         )
 
-    if _contains_any(
-        text,
-        [
-            "frequency error",
-            "frequency deviation",
-            "频率误差",
-            "频率偏差",
-        ],
-    ):
+    if _contains_any(text, PARAMETER_NAME_RULES["frequency_accuracy"]):
         return ParamSemantic(
             task_intent="accuracy_check",
             primary_quantity="frequency",
@@ -605,7 +635,7 @@ def infer_param_semantics(
         return ParamSemantic(
             task_intent="quality_check",
             primary_quantity="modulation_quality",
-            unit_family="voltage_power",
+            unit_family=unit_family if unit_family != "unknown" else "unknown",
             condition_axis="carrier_frequency" if FREQ_UNITS.search(text) else None,
             uncertainty_kind=infer_uncertainty_kind(cert_u),
             features={
@@ -616,11 +646,29 @@ def infer_param_semantics(
             },
         )
 
+    if _contains_any(text, PARAMETER_NAME_RULES["spectral_purity"]):
+        return ParamSemantic(
+            task_intent="quality_check",
+            primary_quantity="spectral_purity",
+            unit_family=unit_family if unit_family != "unknown" else "unknown",
+            condition_axis=None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
     if _contains_any(text, PARAMETER_NAME_RULES["dynamic_range"]):
+        dynamic_unit_family = unit_family if unit_family in {"motion", "length", "voltage_power"} else "unknown"
+        if dynamic_unit_family == "unknown":
+            dynamic_unit_family = "motion" if MOTION_UNITS.search(text) else "voltage_power"
         return ParamSemantic(
             task_intent="range_check",
             primary_quantity="dynamic_range",
-            unit_family="voltage_power",
+            unit_family=dynamic_unit_family,
             condition_axis=None,
             uncertainty_kind=infer_uncertainty_kind(cert_u),
             features={
@@ -665,7 +713,7 @@ def infer_param_semantics(
         return ParamSemantic(
             task_intent="quality_check",
             primary_quantity="modulation_quality",
-            unit_family="voltage_power",
+            unit_family=unit_family if unit_family != "unknown" else "unknown",
             condition_axis="carrier_frequency" if FREQ_UNITS.search(text) else None,
             uncertainty_kind=infer_uncertainty_kind(cert_u),
             features={
@@ -676,11 +724,29 @@ def infer_param_semantics(
             },
         )
 
+    if _contains_any(text, ["spectral purity", "信号纯度", "谐波抑制", "非谐波抑制", "杂波抑制"]):
+        return ParamSemantic(
+            task_intent="quality_check",
+            primary_quantity="spectral_purity",
+            unit_family=unit_family if unit_family != "unknown" else "unknown",
+            condition_axis=None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
     if _contains_any(text, ["dynamic range", "动态范围", "鍔ㄦ€佽寖鍥?"]):
+        dynamic_unit_family = unit_family if unit_family in {"motion", "length", "voltage_power"} else "unknown"
+        if dynamic_unit_family == "unknown":
+            dynamic_unit_family = "motion" if MOTION_UNITS.search(text) else "voltage_power"
         return ParamSemantic(
             task_intent="range_check",
             primary_quantity="dynamic_range",
-            unit_family="voltage_power",
+            unit_family=dynamic_unit_family,
             condition_axis=None,
             uncertainty_kind=infer_uncertainty_kind(cert_u),
             features={
@@ -988,13 +1054,35 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             source=entry,
         )
 
+    if measured_lower in KB_MEASURED_RULES["spectral_purity"]:
+        return KbCapability(
+            measured=measured,
+            capability_target="spectral_purity",
+            primary_quantity="spectral_purity",
+            result_quantity="spectral_purity_level",
+            condition_axis=None,
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            source=entry,
+        )
+
     if measured_lower in KB_MEASURED_RULES["power_accuracy"]:
+        power_context = " ".join(part for part in [measured_lower, context_text] if part)
+        power_axis = "frequency_band" if _extract_frequency_band_hz(entry) else None
+        if _contains_any(power_context, ["power deviation", "功率偏差", "偏差", "deviation", "accuracy", "准确度", "误差"]):
+            result_quantity = "power_error"
+        elif _contains_any(
+            power_context,
+            ["range", "范围", "power range", "功率范围", "power level", "功率电平", "level", "电平"],
+        ):
+            result_quantity = "power_value"
+        else:
+            result_quantity = "power_value"
         return KbCapability(
             measured=measured,
             capability_target="power_accuracy",
             primary_quantity="power",
-            result_quantity="power_value" if _contains_any(context_text, ["range", "??", "power range", "????"]) else "power_error",
-            condition_axis=None,
+            result_quantity=result_quantity,
+            condition_axis=power_axis,
             uncertainty_kind=infer_uncertainty_kind(u_text),
             source=entry,
         )
@@ -1006,6 +1094,28 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             primary_quantity="frequency",
             result_quantity="frequency_error_or_value",
             condition_axis=None,
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            source=entry,
+        )
+
+    if measured_lower in {"carrier_frequency_deviation", "载波频率偏差"}:
+        return KbCapability(
+            measured=measured,
+            capability_target="frequency_accuracy",
+            primary_quantity="frequency",
+            result_quantity="frequency_error_or_value",
+            condition_axis=None,
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            source=entry,
+        )
+
+    if measured_lower in {"reference_frequency", "参考频率", "time_base_accuracy", "时基准确度"}:
+        return KbCapability(
+            measured=measured,
+            capability_target="frequency_accuracy",
+            primary_quantity="frequency",
+            result_quantity="frequency_error_or_value",
+            condition_axis="frequency_band",
             uncertainty_kind=infer_uncertainty_kind(u_text),
             source=entry,
         )
@@ -1102,7 +1212,7 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             capability_target="power_accuracy",
             primary_quantity="power",
             result_quantity="power_value",
-            condition_axis=None,
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
             source=entry,
         )
@@ -1113,7 +1223,18 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             capability_target="power_accuracy",
             primary_quantity="power",
             result_quantity="power_error",
-            condition_axis=None,
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            source=entry,
+        )
+
+    if measured_lower in {"power_level", "功率电平", "level", "电平"}:
+        return KbCapability(
+            measured=measured,
+            capability_target="power_accuracy",
+            primary_quantity="power",
+            result_quantity="power_value",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
             source=entry,
         )
@@ -1146,6 +1267,27 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             capability_target="dynamic_range",
             primary_quantity="dynamic_range",
             result_quantity="dynamic_range",
+            condition_axis=None,
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            source=entry,
+        )
+
+    if measured_lower in {"速度动态范围", "加速度动态范围", "加加速度动态范围", "谐波抑制", "非谐波抑制", "杂波抑制"}:
+        if "动态范围" in measured_lower:
+            return KbCapability(
+                measured=measured,
+                capability_target="dynamic_range",
+                primary_quantity="dynamic_range",
+                result_quantity="dynamic_range",
+                condition_axis=None,
+                uncertainty_kind=infer_uncertainty_kind(u_text),
+                source=entry,
+            )
+        return KbCapability(
+            measured=measured,
+            capability_target="spectral_purity",
+            primary_quantity="spectral_purity",
+            result_quantity="spectral_purity_level",
             condition_axis=None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
             source=entry,
@@ -1545,6 +1687,8 @@ def select_basis_with_audit(
         audit=audit,
         selected_candidate_id=outcome.selected_candidate.candidate_id if outcome.selected_candidate else None,
         selected_candidate=outcome.selected_candidate,
+        basis_candidates=outcome.basis_candidates,
+        filtered_candidates=outcome.filtered_candidates,
         ranked_candidates=outcome.ranked_candidates,
         cert_point=outcome.cert_point,
         param_semantic=outcome.param_semantic,

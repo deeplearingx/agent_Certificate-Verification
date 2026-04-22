@@ -7,6 +7,7 @@ Parsing services for LangGraph mainline.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -101,6 +102,28 @@ def json_cache_needs_refresh(json_path: Path) -> bool:
     if not rows:
         return True
 
+    props = (
+        data.get("properties", {})
+        .get("证书列表", {})
+        .get("items", {})
+        .get("properties", {})
+    )
+
+    def meta_contains_embedded_label(value: object) -> bool:
+        text = str(value or "").strip()
+        if not text:
+            return False
+        return bool(
+            re.search(
+                r"(?:委托单位|委托方地址|仪器名称|型号规格|制造商|制造厂|机身号|管理号)\s*[：:]",
+                text,
+            )
+        )
+
+    for key in ("委托单位", "委托方地址", "制造商", "制造厂"):
+        if meta_contains_embedded_label(props.get(key)):
+            return True
+
     def row_has_only_channel(details: dict) -> bool:
         if not isinstance(details, dict) or len(details) != 1:
             return False
@@ -113,19 +136,60 @@ def json_cache_needs_refresh(json_path: Path) -> bool:
             key_text = str(key).lower()
             if any(token in key_text for token in candidate_keys):
                 value_text = str(value)
-                if any(unit in value_text for unit in ("kHz", "MHz", "Hz", "ns", "μs", "us", "mV", "V")):
+                if any(
+                    unit in value_text
+                    for unit in ("kHz", "MHz", "Hz", "ns", "μs", "us", "mV", "V", "m/s", "m/s2", "m/s3", "m/s²", "m/s³")
+                ):
                     return True
         return False
+
+    def motion_row_needs_refresh(title: str, details: dict, parser_meta: dict | None) -> bool:
+        lowered_title = str(title or "").lower()
+        if not any(token in lowered_title for token in ("accelerated speed", "stacking velocity", "加速度", "加加速度", "速度")):
+            return False
+        if isinstance(parser_meta, dict) and parser_meta.get("unit_inherited"):
+            return False
+        return not values_include_any_unit(details, ("nominal", "reference", "indicated", "error", "limit", "u"))
+
+    def looks_like_condition_frequency(value: object) -> bool:
+        text = str(value or "").strip().lower()
+        if not text or "dbc/hz" in text or "/hz" in text:
+            return False
+        return bool(re.search(r"[-+]?\d+(?:\.\d+)?\s*(?:g|m|k)?hz\b", text))
+
+    def needs_signal_quality_refresh(title: str, normalized: dict, parser_meta: dict | None) -> bool:
+        section_rule = str((parser_meta or {}).get("section_rule") or "").strip().lower()
+        lowered_title = str(title or "").lower()
+        is_signal_quality = (
+            section_rule in {"modulation_quality", "phase_noise", "spectral_purity"}
+            or any(token in lowered_title for token in ("信号质量", "signal quality", "相位噪声", "phase noise", "信号纯度", "spectral purity"))
+        )
+        if not is_signal_quality:
+            return False
+
+        measure_value = str((normalized or {}).get("measure_value") or "").strip()
+        reference_value = str((normalized or {}).get("reference_value") or "").strip()
+        if not measure_value or not reference_value:
+            return False
+        return looks_like_condition_frequency(measure_value) and not looks_like_condition_frequency(reference_value)
 
     for row in rows:
         if not isinstance(row, dict):
             continue
         title = str(row.get("测量值", row.get("标题", "")))
         details = row.get("数据明细", row.get("详细数据", {}))
+        parser_meta = row.get("__parser_meta", {})
+        normalized = row.get("__normalized_fields", {})
         if not isinstance(details, dict):
             continue
 
         if row_has_only_channel(details):
+            return True
+
+        if motion_row_needs_refresh(title, details, parser_meta):
+            return True
+
+        if isinstance(normalized, dict) and needs_signal_quality_refresh(title, normalized, parser_meta):
             return True
 
         if "Frequency Measurement Error" in title:

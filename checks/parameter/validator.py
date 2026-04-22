@@ -444,7 +444,18 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
 
     axis_family = getattr(selected_candidate, "condition_axis", None)
     band_kind = getattr(selected_candidate, "band_kind", "none")
+    capability_target = getattr(selected_candidate, "capability_target", None)
+    result_quantity = getattr(selected_candidate, "result_quantity", None)
     measure_token = extract_value_token(str(measure_val)) or str(measure_val)
+
+    # 对于“功率范围 + 频率轴”的复合 KB 条目，频率轴只用于筛候选，
+    # 最终范围判定应回退到功率区间本身，而不是把 dBm 值拿去和 Hz 频段比较。
+    if (
+        capability_target == "power_accuracy"
+        and axis_family == "frequency_band"
+        and result_quantity in {"power_value", "power_error"}
+    ):
+        return None
 
     if axis_family == "frequency_band":
         m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)

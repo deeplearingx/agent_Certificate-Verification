@@ -83,6 +83,9 @@ class AppConfig:
     local_json_dir: Path
     final_reports_dir: Path
     reports_dir: Path
+    parameter_planner_mode: str = "live"
+    parameter_planner_confidence_threshold: float = 0.85
+    parameter_planner_candidate_limit: int = 20
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -118,6 +121,9 @@ class AppConfig:
             local_json_dir=Path(_env_str("LOCAL_JSON_DIR", str(root_dir / "local_json"))),
             final_reports_dir=Path(_env_str("FINAL_REPORTS_DIR", str(root_dir / "final_reports"))),
             reports_dir=Path(_env_str("REPORTS_DIR", str(root_dir / "reports"))),
+            parameter_planner_mode=_env_str("PARAMETER_PLANNER_MODE", "live"),
+            parameter_planner_confidence_threshold=_env_float("PARAMETER_PLANNER_CONFIDENCE_THRESHOLD", 0.85),
+            parameter_planner_candidate_limit=_env_int("PARAMETER_PLANNER_CANDIDATE_LIMIT", 20),
         )
 
     @classmethod
@@ -169,6 +175,21 @@ class AppConfig:
             local_json_dir=_path(_get("LOCAL_JSON_DIR", _get("local_json_dir", root_dir / "local_json")), root_dir / "local_json"),
             final_reports_dir=_path(_get("FINAL_REPORTS_DIR", _get("final_reports_dir", root_dir / "final_reports")), root_dir / "final_reports"),
             reports_dir=_path(_get("REPORTS_DIR", _get("reports_dir", root_dir / "reports")), root_dir / "reports"),
+            parameter_planner_mode=str(
+                _get("PARAMETER_PLANNER_MODE", _get("parameter_planner_mode", "live"))
+            ),
+            parameter_planner_confidence_threshold=float(
+                _get(
+                    "PARAMETER_PLANNER_CONFIDENCE_THRESHOLD",
+                    _get("parameter_planner_confidence_threshold", 0.85),
+                )
+            ),
+            parameter_planner_candidate_limit=int(
+                _get(
+                    "PARAMETER_PLANNER_CANDIDATE_LIMIT",
+                    _get("parameter_planner_candidate_limit", 20),
+                )
+            ),
         )
 
     def ensure_directories(self) -> "AppConfig":
@@ -238,6 +259,9 @@ class AppConfig:
             LOCAL_MD_DIR=str_path(self.local_md_dir),
             LOCAL_JSON_DIR=str_path(self.local_json_dir),
             FINAL_REPORTS_DIR=str_path(self.final_reports_dir),
+            PARAMETER_PLANNER_MODE=self.parameter_planner_mode,
+            PARAMETER_PLANNER_CONFIDENCE_THRESHOLD=self.parameter_planner_confidence_threshold,
+            PARAMETER_PLANNER_CANDIDATE_LIMIT=self.parameter_planner_candidate_limit,
         )
 
 
