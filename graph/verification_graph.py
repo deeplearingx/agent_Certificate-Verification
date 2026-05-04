@@ -17,6 +17,15 @@ from langchain_app.graph.nodes.location_check import location_check_node
 from langchain_app.graph.nodes.parameter_check import parameter_check_node
 from langchain_app.graph.nodes.parse_json import parse_json_node
 from langchain_app.graph.nodes.parse_pdf import parse_pdf_node
+from langchain_app.graph.routers import (
+    after_cycle_check,
+    after_environment_check,
+    after_integrity_check,
+    after_location_check,
+    after_parameter_check,
+    after_parse_json,
+    check_should_stop,
+)
 from langchain_app.graph.state import VerificationState, create_initial_state
 
 
@@ -49,20 +58,61 @@ def build_verification_graph():
     graph.add_node("assemble_report", assemble_report_node)
 
     graph.set_entry_point("parse_pdf")
-    graph.add_edge("parse_pdf", "parse_json")
-    graph.add_edge("parse_json", "integrity_check")
+    graph.add_conditional_edges(
+        "parse_pdf",
+        check_should_stop,
+        {
+            "assemble_report": "assemble_report",
+            "parse_json": "parse_json",
+        },
+    )
+    graph.add_conditional_edges(
+        "parse_json",
+        after_parse_json,
+        {
+            "assemble_report": "assemble_report",
+            "integrity_check": "integrity_check",
+        },
+    )
     graph.add_conditional_edges(
         "integrity_check",
-        lambda state: "assemble_report" if state.should_stop else "environment_check",
+        after_integrity_check,
         {
             "assemble_report": "assemble_report",
             "environment_check": "environment_check",
         },
     )
-    graph.add_edge("environment_check", "location_check")
-    graph.add_edge("location_check", "cycle_check")
-    graph.add_edge("cycle_check", "parameter_check")
-    graph.add_edge("parameter_check", "assemble_report")
+    graph.add_conditional_edges(
+        "environment_check",
+        after_environment_check,
+        {
+            "assemble_report": "assemble_report",
+            "location_check": "location_check",
+        },
+    )
+    graph.add_conditional_edges(
+        "location_check",
+        after_location_check,
+        {
+            "assemble_report": "assemble_report",
+            "cycle_check": "cycle_check",
+        },
+    )
+    graph.add_conditional_edges(
+        "cycle_check",
+        after_cycle_check,
+        {
+            "assemble_report": "assemble_report",
+            "parameter_check": "parameter_check",
+        },
+    )
+    graph.add_conditional_edges(
+        "parameter_check",
+        after_parameter_check,
+        {
+            "assemble_report": "assemble_report",
+        },
+    )
     graph.add_edge("assemble_report", END)
     return graph
 

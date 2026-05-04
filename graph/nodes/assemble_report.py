@@ -11,6 +11,14 @@ from langchain_app.core.report_generator import build_verification_report_header
 from langchain_app.graph.state import VerificationState
 
 
+def _select_report_sections(state: VerificationState) -> list[str]:
+    skip_marker = "# [跳过] 非CNAS文件，跳过核验"
+    for section in reversed(state.report_sections):
+        if skip_marker in section:
+            return [section]
+    return list(state.report_sections)
+
+
 def assemble_report_node(state: VerificationState) -> VerificationState:
     state.set_progress(1.0, "报告组装")
     state.add_log("开始报告组装")
@@ -24,7 +32,7 @@ def assemble_report_node(state: VerificationState) -> VerificationState:
             topk=getattr(state.config, "topk", 3),
         )
 
-        for idx, section in enumerate(state.report_sections):
+        for idx, section in enumerate(_select_report_sections(state)):
             report.add_section(section, prepend_divider=idx > 0)
 
         state.final_report = report.render()

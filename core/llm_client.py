@@ -7,6 +7,8 @@ LLM client wrapper for the LangChain-based app.
 from __future__ import annotations
 
 import os
+import json
+import re
 from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, Type
 
@@ -86,11 +88,38 @@ def describe_llm_exception(exc: BaseException, *, default_stage: str = "request_
 
 def _is_official_deepseek_base_url(base_url: str) -> bool:
     text = (base_url or "").strip().lower()
-    return text.startswith("https://api.deepseek.com/")
+    if not text:
+        return False
+    normalized = text.rstrip("/")
+    return normalized == "https://api.deepseek.com" or normalized.startswith("https://api.deepseek.com/")
 
 
 def _is_deepseek_model(model: str) -> bool:
     return (model or "").strip().lower().startswith("deepseek")
+
+
+def _should_fallback_structured_output(exc: BaseException) -> bool:
+    lower = f"{type(exc).__name__} {exc}".lower()
+    return (
+        "response_format type is unavailable" in lower
+        or "does not support this tool_choice" in lower
+        or "tool_choice" in lower and "invalid_request_error" in lower
+    )
+
+
+def _extract_json_payload(text: str) -> str:
+    stripped = (text or "").strip()
+    if stripped.startswith("```"):
+        stripped = re.sub(r"^```(?:json)?\s*", "", stripped, flags=re.IGNORECASE)
+        stripped = re.sub(r"\s*```$", "", stripped)
+        stripped = stripped.strip()
+    if stripped.startswith("{") or stripped.startswith("["):
+        return stripped
+
+    match = re.search(r"(\{.*\}|\[.*\])", stripped, flags=re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    return stripped
 
 
 @contextmanager
@@ -240,6 +269,30 @@ class LLMClient:
             model_with_structure = self.llm.with_structured_output(output_model)
             return model_with_structure.invoke(messages)
         except Exception as exc:
+            if _should_fallback_structured_output(exc):
+                from langchain_core.messages import HumanMessage
+
+                schema = output_model.model_json_schema()
+                fallback_messages = list(messages)
+                fallback_messages.append(
+                    HumanMessage(
+                        content=(
+                            "上一个结构化输出请求失败。"
+                            "现在请直接返回一个 JSON 对象，且必须严格满足下面的 JSON Schema。"
+                            "不要输出解释、不要输出 Markdown 代码块外的额外文本。\n"
+                            f"JSON Schema: {json.dumps(schema, ensure_ascii=False, sort_keys=True)}"
+                        )
+                    )
+                )
+                try:
+                    raw_text = self.invoke_messages(fallback_messages)
+                    payload_text = _extract_json_payload(raw_text)
+                    try:
+                        return output_model.model_validate_json(payload_text)
+                    except Exception:
+                        return output_model.model_validate(json.loads(payload_text))
+                except Exception as fallback_exc:
+                    exc = fallback_exc
             details = describe_llm_exception(exc)
             raise LLMInvocationError(
                 f"Error generating structured response: {details['error_message']}",

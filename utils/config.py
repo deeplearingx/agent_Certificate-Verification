@@ -86,6 +86,13 @@ class AppConfig:
     parameter_planner_mode: str = "live"
     parameter_planner_confidence_threshold: float = 0.85
     parameter_planner_candidate_limit: int = 20
+    parameter_semantic_auditor_mode: str = "live"
+    parameter_semantic_auditor_confidence_threshold: float = 0.90
+    parameter_semantic_auditor_max_calls: int = 3
+    parameter_semantic_auditor_candidate_limit: int = 12
+    kb_capability_auditor_mode: str = "shadow"
+    kb_capability_auditor_max_items: int = 2
+    llm_suspicion_min_signals: int = 2
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -95,7 +102,7 @@ class AppConfig:
             root_dir=root_dir,
             api_key=_env_str("DEEPSEEK_API_KEY", ""),
             api_base=_env_str("DEEPSEEK_API_BASE", "https://api.deepseek.com/v1"),
-            model=_env_str("DEEPSEEK_MODEL", "deepseek-chat"),
+            model=_env_str("DEEPSEEK_MODEL", "deepseek-v4-flash"),
             temperature=_env_float("DEEPSEEK_TEMPERATURE", 0.1),
             max_tokens=_env_int("DEEPSEEK_MAX_TOKENS", 2048),
             topk=_env_int("TOPK", 50),
@@ -124,6 +131,13 @@ class AppConfig:
             parameter_planner_mode=_env_str("PARAMETER_PLANNER_MODE", "live"),
             parameter_planner_confidence_threshold=_env_float("PARAMETER_PLANNER_CONFIDENCE_THRESHOLD", 0.85),
             parameter_planner_candidate_limit=_env_int("PARAMETER_PLANNER_CANDIDATE_LIMIT", 20),
+            parameter_semantic_auditor_mode=_env_str("PARAMETER_SEMANTIC_AUDITOR_MODE", "live"),
+            parameter_semantic_auditor_confidence_threshold=_env_float("PARAMETER_SEMANTIC_AUDITOR_CONFIDENCE_THRESHOLD", 0.90),
+            parameter_semantic_auditor_max_calls=_env_int("PARAMETER_SEMANTIC_AUDITOR_MAX_CALLS", 3),
+            parameter_semantic_auditor_candidate_limit=_env_int("PARAMETER_SEMANTIC_AUDITOR_CANDIDATE_LIMIT", 12),
+            kb_capability_auditor_mode=_env_str("KB_CAPABILITY_AUDITOR_MODE", "shadow"),
+            kb_capability_auditor_max_items=_env_int("KB_CAPABILITY_AUDITOR_MAX_ITEMS", 2),
+            llm_suspicion_min_signals=_env_int("LLM_SUSPICION_MIN_SIGNALS", 2),
         )
 
     @classmethod
@@ -188,6 +202,48 @@ class AppConfig:
                 _get(
                     "PARAMETER_PLANNER_CANDIDATE_LIMIT",
                     _get("parameter_planner_candidate_limit", 20),
+                )
+            ),
+            parameter_semantic_auditor_mode=str(
+                _get(
+                    "PARAMETER_SEMANTIC_AUDITOR_MODE",
+                    _get("parameter_semantic_auditor_mode", "live"),
+                )
+            ),
+            parameter_semantic_auditor_confidence_threshold=float(
+                _get(
+                    "PARAMETER_SEMANTIC_AUDITOR_CONFIDENCE_THRESHOLD",
+                    _get("parameter_semantic_auditor_confidence_threshold", 0.90),
+                )
+            ),
+            parameter_semantic_auditor_max_calls=int(
+                _get(
+                    "PARAMETER_SEMANTIC_AUDITOR_MAX_CALLS",
+                    _get("parameter_semantic_auditor_max_calls", 3),
+                )
+            ),
+            parameter_semantic_auditor_candidate_limit=int(
+                _get(
+                    "PARAMETER_SEMANTIC_AUDITOR_CANDIDATE_LIMIT",
+                    _get("parameter_semantic_auditor_candidate_limit", 12),
+                )
+            ),
+            kb_capability_auditor_mode=str(
+                _get(
+                    "KB_CAPABILITY_AUDITOR_MODE",
+                    _get("kb_capability_auditor_mode", "shadow"),
+                )
+            ),
+            kb_capability_auditor_max_items=int(
+                _get(
+                    "KB_CAPABILITY_AUDITOR_MAX_ITEMS",
+                    _get("kb_capability_auditor_max_items", 2),
+                )
+            ),
+            llm_suspicion_min_signals=int(
+                _get(
+                    "LLM_SUSPICION_MIN_SIGNALS",
+                    _get("llm_suspicion_min_signals", 2),
                 )
             ),
         )
@@ -262,6 +318,13 @@ class AppConfig:
             PARAMETER_PLANNER_MODE=self.parameter_planner_mode,
             PARAMETER_PLANNER_CONFIDENCE_THRESHOLD=self.parameter_planner_confidence_threshold,
             PARAMETER_PLANNER_CANDIDATE_LIMIT=self.parameter_planner_candidate_limit,
+            PARAMETER_SEMANTIC_AUDITOR_MODE=self.parameter_semantic_auditor_mode,
+            PARAMETER_SEMANTIC_AUDITOR_CONFIDENCE_THRESHOLD=self.parameter_semantic_auditor_confidence_threshold,
+            PARAMETER_SEMANTIC_AUDITOR_MAX_CALLS=self.parameter_semantic_auditor_max_calls,
+            PARAMETER_SEMANTIC_AUDITOR_CANDIDATE_LIMIT=self.parameter_semantic_auditor_candidate_limit,
+            KB_CAPABILITY_AUDITOR_MODE=self.kb_capability_auditor_mode,
+            KB_CAPABILITY_AUDITOR_MAX_ITEMS=self.kb_capability_auditor_max_items,
+            LLM_SUSPICION_MIN_SIGNALS=self.llm_suspicion_min_signals,
         )
 
 

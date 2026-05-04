@@ -16,6 +16,11 @@ import os
 from typing import Dict, Any, Optional, List, Tuple
 from pathlib import Path
 
+try:
+    from pydantic import BaseModel
+except ImportError:  # pragma: no cover - pydantic 依赖已由运行时保证
+    BaseModel = object  # type: ignore[assignment]
+
 # 本地导入
 from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
@@ -82,6 +87,26 @@ def is_specific_location(text: str) -> bool:
     return False
 
 
+class LocationSpecificityResult(BaseModel):
+    """Structured output contract for location specificity checks."""
+
+    is_specific: bool = False
+    reason: str = ""
+    signals: List[str] = []
+
+
+def _model_dump_compat(model: Any) -> Dict[str, Any]:
+    if model is None:
+        return {}
+    if hasattr(model, "model_dump"):
+        return dict(model.model_dump())
+    if hasattr(model, "dict"):
+        return dict(model.dict())
+    if isinstance(model, dict):
+        return dict(model)
+    return {}
+
+
 # ========== LLM 调用模块 ==========
 
 def llm_is_specific_location(llm_client: Optional[LLMClient], location_text: str) -> Dict[str, Any]:
@@ -112,21 +137,26 @@ def llm_is_specific_location(llm_client: Optional[LLMClient], location_text: str
         return {"is_specific": False, "reason": "LLM客户端未初始化", "signals": []}
 
     try:
-        resp = client.invoke_text(user_prompt, system_prompt)
-        txt = resp.strip()
-        txt = re.sub(r"^```json\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
+        result = client.invoke_structured(user_prompt, LocationSpecificityResult, system_prompt)
+        payload = _model_dump_compat(result)
+    except Exception:
+        try:
+            resp = client.invoke_text(user_prompt, system_prompt)
+            txt = resp.strip()
+            txt = re.sub(r"^```json\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
+            payload = json.loads(txt)
+        except Exception as e:
+            return {"is_specific": False, "reason": f"LLM调用/解析失败: {e}", "signals": []}
 
-        obj = json.loads(txt)
-        if not isinstance(obj, dict) or "is_specific" not in obj:
-            return {"is_specific": False, "reason": "LLM输出JSON结构异常", "signals": []}
+    if not isinstance(payload, dict) or "is_specific" not in payload:
+        return {"is_specific": False, "reason": "LLM输出JSON结构异常", "signals": []}
 
-        return {
-            "is_specific": bool(obj.get("is_specific")),
-            "reason": str(obj.get("reason", "")).strip(),
-            "signals": obj.get("signals") if isinstance(obj.get("signals"), list) else [],
-        }
-    except Exception as e:
-        return {"is_specific": False, "reason": f"LLM调用/解析失败: {e}", "signals": []}
+    signals = payload.get("signals")
+    return {
+        "is_specific": bool(payload.get("is_specific")),
+        "reason": str(payload.get("reason", "")).strip(),
+        "signals": [str(item).strip() for item in signals if str(item).strip()] if isinstance(signals, list) else [],
+    }
 
 
 # ========== 检索服务调用 ==========

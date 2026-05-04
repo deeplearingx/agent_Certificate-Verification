@@ -47,6 +47,8 @@ CANONICAL_UNIT_MAP = {
     "ua": "uA",
     "a": "A",
     "ms": "ms",
+    "s/d": "s/d",
+    "s/m": "s/m",
     "us": "us",
     "min": "min",
     "h": "h",
@@ -87,6 +89,8 @@ EXACT_UNIT_MULTIPLIERS = {
     "mA": 1e-3,
     "uA": 1e-6,
     "s": 1.0,
+    "s/d": 1.0 / 86400.0,
+    "s/m": 1.0 / (30.0 * 86400.0),
     "h": 3600.0,
     "ms": 1e-3,
     "us": 1e-6,
@@ -117,23 +121,23 @@ VALUE_TOKEN_PATTERN = re.compile(
     r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*"
     r"(dBc/Hz|dBc|dBmV|dBm|dB|%|°|deg|THz|GHz|MHz|kHz|Hz|"
     r"kV|mV|uV|μV|µV|V|mA|uA|μA|µA|A|"
-    r"m/s(?:\^?[23]|[²³虏鲁])?|pm|nm|um|μm|µm|mm|cm|ms|min|us|μs|µs|ns|ps|h|s|"
+    r"m/s(?:\^?[23]|[²³虏鲁])?|pm|nm|um|μm|µm|mm|cm|ms|min|us|μs|µs|ns|ps|h|s/d|s/m|s|"
     r"m(?:\^?[23]|[²³虏鲁])?)?",
     flags=re.IGNORECASE,
 )
 
 PREFERRED_RANGE_VALUE_PATTERNS = [
-    r"标准值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s|pm|nm|um|mm|cm|m)",
+    r"标准值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s/d|s/m|s|pm|nm|um|mm|cm|m)",
     r"标准值[:：]\s*([^,，;；<\n]+)",
-    r"Reference\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s|pm|nm|um|mm|cm|m)",
+    r"Reference\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s/d|s/m|s|pm|nm|um|mm|cm|m)",
     r"Reference[:：]\s*([^,，;；<\n]+)",
-    r"测量值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s|pm|nm|um|mm|cm|m)",
+    r"测量值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s/d|s/m|s|pm|nm|um|mm|cm|m)",
     r"测量值[:：]\s*([^,，;；<\n]+)",
-    r"指示值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s|pm|nm|um|mm|cm|m)",
+    r"指示值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s/d|s/m|s|pm|nm|um|mm|cm|m)",
     r"指示值[:：]\s*([^,，;；<\n]+)",
-    r"示值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s|pm|nm|um|mm|cm|m)",
+    r"示值\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s/d|s/m|s|pm|nm|um|mm|cm|m)",
     r"示值[:：]\s*([^,，;；<\n]+)",
-    r"读数(?:\s*\([^)]*\))?\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s|pm|nm|um|mm|cm|m)",
+    r"读数(?:\s*\([^)]*\))?\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s/d|s/m|s|pm|nm|um|mm|cm|m)",
     r"读数(?:\s*\([^)]*\))?\s*[:：]\s*([^,，;；<\n]+)",
     r"\bEVM\b\s*(\d+\.?\d*)\s*(mV|V|Hz|kHz|MHz|GHz|ms|min|μs|us|h|s|pm|nm|um|mm|cm|m)",
     r"\bEVM\b\s*[:：]\s*([^,，;；<\n]+)",
@@ -558,8 +562,29 @@ def parse_range_limit(limit_str: str):
     if len(parts) < 2:
         return None
 
-    a, _ = parse_value_with_unit(parts[0], keep_sign=True)
-    b, _ = parse_value_with_unit(parts[1], keep_sign=True)
+    def _extract_explicit_unit(part: str) -> Optional[str]:
+        normalized = str(part or "").strip()
+        if not normalized:
+            return None
+        for match in reversed(list(VALUE_TOKEN_PATTERN.finditer(normalized))):
+            unit = _normalize_unit_text(match.group(2) or "")
+            if unit and not normalized[match.end():].strip():
+                return unit
+        return None
+
+    left_part = parts[0]
+    right_part = parts[1]
+    left_unit = _extract_explicit_unit(left_part)
+    right_unit = _extract_explicit_unit(right_part)
+    shared_unit = left_unit or right_unit or _extract_explicit_unit(s)
+
+    if shared_unit and not left_unit:
+        left_part = f"{left_part} {shared_unit}"
+    if shared_unit and not right_unit:
+        right_part = f"{right_part} {shared_unit}"
+
+    a, _ = parse_value_with_unit(left_part, keep_sign=True)
+    b, _ = parse_value_with_unit(right_part, keep_sign=True)
     if a is None or b is None:
         return None
 

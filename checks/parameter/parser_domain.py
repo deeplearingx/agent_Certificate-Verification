@@ -156,7 +156,7 @@ def _parse_frequency_point_list(range_str: str) -> List[float]:
         return []
 
     values: List[float] = []
-    for part in re.split(r"[，,；;]\s*", range_str):
+    for part in re.split(r"[，,；;、]\s*", range_str):
         freq_hz = _parse_frequency_to_hz(part.strip())
         if freq_hz is not None:
             values.append(freq_hz)
@@ -478,8 +478,8 @@ def _parse_range_to_base_units(range_str: str, unit_type: str) -> Optional[Tuple
             },
         },
         'time': {
-            'pattern': r'([<>]?)\s*([\d.]+)\s*(ns|μs|us|ms|s|min|h|d|天|小时|分钟)\s*[~～]\s*([<>]?)\s*([\d.]+)\s*(ns|μs|us|ms|s|min|h|d|天|小时|分钟)',
-            'single_pattern': r'([<>]?)\s*([\d.]+)\s*(ns|μs|us|ms|s|min|h|d|天|小时|分钟)',
+            'pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(ps|ns|μs|us|ms|s/d|s/m|s|min|h|d|天|小时|分钟)\s*[~～]\s*([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(ps|ns|μs|us|ms|s/d|s/m|s|min|h|d|天|小时|分钟)',
+            'single_pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(ps|ns|μs|us|ms|s/d|s/m|s|min|h|d|天|小时|分钟)',
             'multipliers': {
                 'ps': 1e-12,      # 皮秒
                 'ns': 1e-9,       # 纳秒
@@ -487,6 +487,8 @@ def _parse_range_to_base_units(range_str: str, unit_type: str) -> Optional[Tuple
                 'us': 1e-6,       # 微秒
                 'ms': 1e-3,       # 毫秒
                 's': 1.0,         # 秒
+                's/d': 1.0 / 86400.0,
+                's/m': 1.0 / (30.0 * 86400.0),
                 'min': 60.0,      # 分钟
                 'h': 3600.0,      # 小时
                 'd': 86400.0,     # 天
@@ -516,6 +518,30 @@ def _parse_range_to_base_units(range_str: str, unit_type: str) -> Optional[Tuple
         return None
 
     # 尝试匹配范围模式
+    if unit_type == 'time':
+        shared_suffix_pattern = (
+            r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*[~～]\s*'
+            r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*'
+            r'(ps|ns|μs|us|ms|s/d|s/m|s|min|h|d|天|小时|分钟)\b'
+        )
+        match = re.search(shared_suffix_pattern, clean_str)
+        if not match:
+            match = re.search(shared_suffix_pattern, clean_str, re.IGNORECASE)
+        if match:
+            try:
+                lower_num = float(match.group(2))
+                upper_num = float(match.group(4))
+                suffix_unit = match.group(5)
+                multiplier = _get_multiplier(suffix_unit, config['multipliers'])
+                if multiplier is None:
+                    return None
+
+                lower_val = lower_num * multiplier
+                upper_val = upper_num * multiplier
+                return (min(lower_val, upper_val), max(lower_val, upper_val))
+            except (ValueError, KeyError):
+                return None
+
     match = re.search(config['pattern'], clean_str)
     if not match:
         match = re.search(config['pattern'], clean_str, re.IGNORECASE)
@@ -537,7 +563,13 @@ def _parse_range_to_base_units(range_str: str, unit_type: str) -> Optional[Tuple
             lower_val = lower_num * lower_multiplier
             upper_val = upper_num * upper_multiplier
 
-            # 处理边界符号
+            # 双边范围优先按真实端点排序。
+            # 对于时间段这类表述，形如 "<10 μs～50 ns" 实际表示
+            # 50 ns 到 10 μs 的闭区间，不应把左端符号误解释成“只剩右端上界”。
+            if unit_type == 'time':
+                return (min(lower_val, upper_val), max(lower_val, upper_val))
+
+            # 其他类型保持原有开闭边界处理。
             if lower_op == '>':
                 lower_val = lower_val * (1 + 1e-12)
             elif lower_op == '<':

@@ -20,14 +20,14 @@ import chromadb
 from chromadb.config import Settings
 from langchain_core.documents import Document
 
+from langchain_app.core.embedding_loader import load_sentence_transformer
+
 
 class _SentenceTransformerEmbeddings:
     """Minimal embedding adapter used when LangChain embedding packages are absent."""
 
     def __init__(self, model_name: str):
-        from sentence_transformers import SentenceTransformer
-
-        self.model = SentenceTransformer(model_name)
+        self.model = load_sentence_transformer(model_name)
 
     def embed_documents(self, texts):
         return self.model.encode(list(texts), convert_to_numpy=True).tolist()

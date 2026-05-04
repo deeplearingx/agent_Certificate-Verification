@@ -15,7 +15,8 @@ import importlib
 import logging
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from threading import Lock
 
@@ -53,6 +54,18 @@ from .parser_core import (
 from .parser_domain import (
     _parse_frequency_range,
     _parse_frequency_point_list,
+    _is_power_unit,
+    _is_voltage_unit,
+)
+from .contracts import (
+    contract_source_header,
+    contract_source_value,
+    infer_semantic_subtype,
+    normalize_parameter_contract,
+    subtype_agent_eligible,
+    subtype_text_option,
+    subtype_comparison_mode,
+    subtype_probe_role,
 )
 from .retrieval import (
     search_calibration_data,
@@ -68,15 +81,23 @@ from .semantic import (
     _extract_frequency_hz_from_text,
 )
 from .planner import (
+    SemanticAuditorRequestResult,
+    assess_replay_improvement,
+    parameter_semantic_auditor_candidate_limit,
+    parameter_semantic_auditor_confidence_threshold,
+    parameter_semantic_auditor_max_calls,
+    parameter_semantic_auditor_mode,
     build_candidate_summaries,
     build_raw_field_summary,
     live_mode_allows_takeover,
     model_dump_compat,
     planner_candidate_limit,
     planner_mode,
+    request_semantic_auditor_decision,
     PlannerRequestResult,
     request_planner_decision,
     should_trigger_planner,
+    validate_semantic_auditor_decision,
     validate_planner_decision,
 )
 from .rules import FALLBACK_SCORE_RULES
@@ -153,14 +174,21 @@ _RUNTIME_BINDING_SYMBOLS = {
         "SEMANTIC_TARGET_WHITELIST",
     ),
     "planner": (
+        "SemanticAuditorRequestResult",
         "build_candidate_summaries",
         "build_raw_field_summary",
         "live_mode_allows_takeover",
         "model_dump_compat",
+        "parameter_semantic_auditor_candidate_limit",
+        "parameter_semantic_auditor_confidence_threshold",
+        "parameter_semantic_auditor_max_calls",
+        "parameter_semantic_auditor_mode",
         "planner_candidate_limit",
         "planner_mode",
+        "request_semantic_auditor_decision",
         "request_planner_decision",
         "should_trigger_planner",
+        "validate_semantic_auditor_decision",
         "validate_planner_decision",
     ),
     "validator": (
@@ -210,6 +238,37 @@ STANDARD_PARAMETER_PARSE_SOURCES = frozenset({"html_table", "html_table_inline"}
 
 
 @dataclass
+class EvaluationRecord:
+    basis_code: str
+    batch_label: str
+    batch_index: int
+    row_index: int
+    cert_index: int
+    param_name: str
+    point_key: str
+    match_value: str
+    point_value: str
+    status: str
+    reason: str
+    semantic_target: str = ""
+    semantic_subtype: str = ""
+    axis_family: str = ""
+    axis_value: str = ""
+    selected_candidate_id: str = ""
+    candidate_target: str = ""
+    candidate_primary_quantity: str = ""
+    selected_target_relation: str = ""
+    range_result: Dict[str, Any] = field(default_factory=dict)
+    error_result: Dict[str, Any] = field(default_factory=dict)
+    u_result: Dict[str, Any] = field(default_factory=dict)
+    anomaly_flags: Tuple[str, ...] = field(default_factory=tuple)
+    review_reason_type: str = ""
+    planner_summary: Dict[str, Any] = field(default_factory=dict)
+    semantic_auditor_summary: Dict[str, Any] = field(default_factory=dict)
+    display_fields: Dict[str, str] = field(default_factory=dict)
+
+
+@dataclass
 class ParamCheckRow:
     basis_code: str
     batch_label: str
@@ -230,6 +289,8 @@ class ParamCheckRow:
     cert_u: str
     kb_u: str
     raw_row: Dict[str, str]
+    review_reason_type: str = ""
+    evaluation_record: Optional[EvaluationRecord] = None
 
 
 @dataclass
@@ -247,6 +308,30 @@ class PlannerExecutionResult:
     selection_context: str
     note: str = ""
     trace: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class SemanticAuditorExecutionResult:
+    selection_result: Any
+    selected_candidate: Optional[Any] = None
+    selected_kb: Optional[KbCapability] = None
+    applied: bool = False
+    note: str = ""
+    trace: Optional[Dict[str, Any]] = None
+
+
+@dataclass
+class LLMAuditorBudget:
+    max_calls: int
+    used_calls: int = 0
+    lock: Lock = field(default_factory=Lock)
+
+    def try_consume(self) -> bool:
+        with self.lock:
+            if self.used_calls >= self.max_calls:
+                return False
+            self.used_calls += 1
+            return True
 
 
 def _runtime_dependency_paths() -> List[Path]:
@@ -347,6 +432,13 @@ def _normalize_key_for_match(text: Any) -> str:
 
 def _normalized_fields_for_llm(param: Dict[str, Any]) -> Dict[str, str]:
     normalized = {}
+    contract = _get_parameter_contract(param)
+    for key, value in contract.items():
+        if key in {"schema_version", "source_headers", "needs_disambiguation"}:
+            continue
+        text = _coerce_text(value)
+        if text:
+            normalized[key] = text
     for key, value in _get_normalized_mapping(param).items():
         text = _coerce_text(value)
         if text:
@@ -357,6 +449,7 @@ def _normalized_fields_for_llm(param: Dict[str, Any]) -> Dict[str, str]:
         "reference_value": _extract_param_reference_value(param),
         "error_value": _extract_param_error_value(param),
         "point_value": _extract_param_point_value(param),
+        "limit_value": _extract_param_limit_value(param),
         "cert_u": _extract_param_cert_u(param),
     }
     for key, value in extracted_fields.items():
@@ -453,6 +546,26 @@ def _validate_planner_bound_value(target: str, value: str) -> bool:
     return _extract_frequency_hz_from_text(text) is not None
 
 
+def _is_missing_like_planner_binding_value(value: Any) -> bool:
+    text = _coerce_text(value).strip()
+    if not text:
+        return True
+    normalized = re.sub(r"\s+", "", text).lower()
+    return normalized in {
+        "n/a",
+        "na",
+        "n\\a",
+        "none",
+        "null",
+        "nil",
+        "未知",
+        "未提供",
+        "无",
+        "--",
+        "—",
+    }
+
+
 def _apply_planner_field_bindings(
     *,
     decision: Any,
@@ -468,8 +581,12 @@ def _apply_planner_field_bindings(
 
     bound_values: Dict[str, str] = {}
     condition_parts: List[str] = []
+    skipped_headers: List[str] = []
     for target, source_header in bindings.items():
         value = _coerce_text(raw_source.get(source_header))
+        if _is_missing_like_planner_binding_value(value):
+            skipped_headers.append(f"{target} <- {source_header}")
+            continue
         if not _validate_planner_bound_value(target, value):
             return False, f"planner field binding invalid: {target} <- {source_header}", {}, ""
         bound_values[target] = value
@@ -484,6 +601,8 @@ def _apply_planner_field_bindings(
         elif target == "modulation_condition":
             condition_parts.append(f"调制: {value}")
 
+    if skipped_headers:
+        return True, f"planner field bindings accepted (skipped empty: {', '.join(skipped_headers)})", bound_values, "; ".join(condition_parts)
     return True, "planner field bindings accepted", bound_values, "; ".join(condition_parts)
 
 
@@ -607,6 +726,24 @@ def _planner_same_basis_candidate_pool(
     return pool
 
 
+def _planner_candidate_summaries_with_same_basis_pool(
+    *,
+    selection_result: Any,
+    same_basis_pool: List[Tuple[Any, Dict[str, Any]]],
+    limit: int,
+) -> List[Dict[str, str]]:
+    base_summaries = build_candidate_summaries(selection_result, limit=limit)
+    same_basis_candidates = [candidate for candidate, _ in same_basis_pool]
+    if not same_basis_candidates:
+        return base_summaries
+
+    merged_source = SimpleNamespace(
+        ranked_candidates=list(getattr(selection_result, "ranked_candidates", []) or []),
+        basis_candidates=same_basis_candidates,
+    )
+    return build_candidate_summaries(merged_source, limit=max(limit, len(base_summaries)))
+
+
 def _planner_prior_entries(
     *,
     same_basis_pool: List[Tuple[Any, Dict[str, Any]]],
@@ -638,6 +775,23 @@ def _planner_prior_entries(
     return [entry for _, entry in active_pairs], metadata
 
 
+def _planner_candidate_target_preference(
+    *,
+    same_basis_pool: List[Tuple[Any, Dict[str, Any]]],
+    candidate_ids: List[str],
+) -> str:
+    ordered_ids = [_coerce_text(candidate_id) for candidate_id in candidate_ids if _coerce_text(candidate_id)]
+    if not ordered_ids:
+        return ""
+    candidate_map = {candidate.candidate_id: candidate for candidate, _ in same_basis_pool}
+    matched_targets = {
+        _coerce_text(getattr(candidate_map[candidate_id], "capability_target", ""))
+        for candidate_id in ordered_ids
+        if candidate_id in candidate_map and _coerce_text(getattr(candidate_map[candidate_id], "capability_target", ""))
+    }
+    return matched_targets.pop() if len(matched_targets) == 1 else ""
+
+
 def _planner_replay_result_summary(selection_result: Any) -> Dict[str, Any]:
     if selection_result is None:
         return {
@@ -650,6 +804,7 @@ def _planner_replay_result_summary(selection_result: Any) -> Dict[str, Any]:
         "selected_candidate_id": _coerce_text(getattr(selection_result, "selected_candidate_id", "")),
         "rationale": _coerce_text(getattr(selection_result.audit, "rationale", "")),
         "semantic_target": _coerce_text(getattr(selection_result.cert_point, "semantic_target", "")),
+        "semantic_subtype": _coerce_text(getattr(selection_result.cert_point, "semantic_subtype", "")),
         "ranked_candidate_ids": [
             _coerce_text(getattr(candidate, "candidate_id", "")) for candidate in (getattr(selection_result, "ranked_candidates", []) or [])
         ],
@@ -665,13 +820,26 @@ def _planner_note_lines(summary: Dict[str, Any]) -> List[str]:
     confidence_text = "N/A"
     if isinstance(confidence, (int, float)):
         confidence_text = f"{float(confidence):.2f}"
+    takeover_score = summary.get("planner_takeover_score")
+    takeover_threshold = summary.get("planner_takeover_threshold")
+    takeover_score_text = "N/A"
+    if isinstance(takeover_score, (int, float)):
+        takeover_score_text = str(int(takeover_score))
+        if isinstance(takeover_threshold, (int, float)):
+            takeover_score_text = f"{takeover_score_text}/{int(takeover_threshold)}"
     return [
         f"`planner_mode` {_coerce_text(summary.get('planner_mode'), 'shadow')}",
         f"`planner_action` {_coerce_text(summary.get('planner_action'), 'abstain')}",
         f"`planner_semantic_target` {_coerce_text(summary.get('planner_semantic_target'), 'N/A') or 'N/A'}",
+        f"`planner_semantic_subtype` {_coerce_text(summary.get('planner_semantic_subtype'), 'N/A') or 'N/A'}",
         f"`planner_candidate_ids` {candidate_text}",
         f"`planner_confidence` {confidence_text}",
+        f"`contract_confidence` {_coerce_text(summary.get('contract_confidence'), 'N/A') or 'N/A'}",
+        f"`disambiguation_used` {_coerce_text(summary.get('disambiguation_used'), 'False') or 'False'}",
         f"`planner_reason` {_coerce_text(summary.get('planner_reason'), 'N/A') or 'N/A'}",
+        f"`planner_takeover_score` {takeover_score_text}",
+        f"`planner_parser_risk` {_coerce_text(summary.get('planner_parser_risk'), 'N/A') or 'N/A'}",
+        f"`planner_takeover_basis` {_coerce_text(summary.get('planner_takeover_basis'), 'deterministic_retained') or 'deterministic_retained'}",
     ]
 
 
@@ -763,6 +931,481 @@ def _attach_planner_summary(
     )
 
 
+def _semantic_auditor_note_lines(summary: Dict[str, Any]) -> List[str]:
+    return [
+        f"`semantic_auditor_mode` {_coerce_text(summary.get('semantic_auditor_mode'), 'shadow')}",
+        f"`semantic_auditor_action` {_coerce_text(summary.get('semantic_auditor_action'), 'abstain')}",
+        f"`semantic_auditor_issue_type` {_coerce_text(summary.get('semantic_auditor_issue_type'), 'N/A') or 'N/A'}",
+        f"`semantic_auditor_suggested_target` {_coerce_text(summary.get('semantic_auditor_suggested_target'), 'N/A') or 'N/A'}",
+        f"`semantic_auditor_target_preference` {_coerce_text(summary.get('semantic_auditor_target_preference'), 'N/A') or 'N/A'}",
+        f"`semantic_auditor_confidence` {_coerce_text(summary.get('semantic_auditor_confidence'), '0') or '0'}",
+        f"`semantic_auditor_takeover_basis` {_coerce_text(summary.get('semantic_auditor_takeover_basis'), 'shadow_retained') or 'shadow_retained'}",
+        f"`semantic_auditor_replay_selected_candidate_id` {_coerce_text(summary.get('semantic_auditor_replay_selected_candidate_id'), 'N/A') or 'N/A'}",
+        f"`semantic_auditor_replay_rationale` {_coerce_text(summary.get('semantic_auditor_replay_rationale'), 'N/A') or 'N/A'}",
+        f"`semantic_auditor_signals` {', '.join(summary.get('semantic_auditor_signals') or []) or 'N/A'}",
+        f"`semantic_auditor_reason` {_coerce_text(summary.get('semantic_auditor_reason'), 'N/A') or 'N/A'}",
+    ]
+
+
+def _semantic_auditor_summary_reason(
+    *,
+    request_result: SemanticAuditorRequestResult,
+    validation_reason: str,
+    client_state: Dict[str, Any],
+) -> str:
+    init_error = dict(client_state.get("init_error") or {})
+    if init_error:
+        stage = _coerce_text(init_error.get("error_stage"))
+        code = _coerce_text(init_error.get("error_code"))
+        message = _coerce_text(init_error.get("error_message"))
+        if stage == "client_missing":
+            if code == "LLMDisabled":
+                return "semantic auditor client unavailable: llm disabled"
+            if code == "MissingAPIKey":
+                return "semantic auditor client unavailable: api key missing"
+            return f"semantic auditor client unavailable: {message or code or 'unknown'}"
+        if stage == "client_init":
+            detail = message or code or "unknown"
+            return f"semantic auditor init failed: {detail}"
+    if not request_result.request_ok:
+        stage = _coerce_text(request_result.error_stage)
+        code = _coerce_text(request_result.error_code)
+        if stage == "structured_parse":
+            return f"semantic auditor structured parse failed: {code or 'unknown'}"
+        if stage == "client_init":
+            return f"semantic auditor init failed: {code or 'unknown'}"
+        if stage == "client_missing":
+            return f"semantic auditor client unavailable: {code or 'unknown'}"
+        return f"semantic auditor request failed: {code or 'unknown'}"
+    if validation_reason.startswith("semantic auditor "):
+        return f"semantic auditor decision rejected: {validation_reason.removeprefix('semantic auditor ')}"
+    return validation_reason
+
+
+def _attach_semantic_auditor_summary(
+    selection_result: Any,
+    *,
+    trace_id: str,
+    summary: Dict[str, Any],
+) -> Any:
+    if selection_result is None:
+        return None
+    audit = getattr(selection_result, "audit", None)
+    if audit is None:
+        return selection_result
+    return replace(
+        selection_result,
+        audit=replace(
+            audit,
+            semantic_auditor_trace_id=trace_id,
+            semantic_auditor_summary=dict(summary),
+        ),
+    )
+
+
+def _build_semantic_auditor_trace_id(
+    *,
+    criterion: str,
+    batch_index: int,
+    cert_index: int,
+    param_name: str,
+) -> str:
+    raw = "|".join(
+        [
+            "semantic_auditor",
+            _coerce_text(extract_basis_code(criterion) or criterion or "N/A"),
+            str(batch_index),
+            str(cert_index),
+            _coerce_text(param_name) or "unknown",
+        ]
+    )
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _semantic_auditor_replay_subtype(
+    *,
+    selection_result: Any,
+    suggested_subtype: str,
+) -> str:
+    current_subtype = _coerce_text(getattr(getattr(selection_result, "cert_point", None), "semantic_subtype", ""))
+    hint = _coerce_text(suggested_subtype)
+    if current_subtype and hint and current_subtype != hint:
+        return current_subtype
+    return current_subtype or hint
+
+
+def _semantic_auditor_has_substantive_improvement(
+    *,
+    selection_result: Any,
+    retry_result: Any,
+    suspicion_signals: Sequence[str],
+) -> Tuple[bool, str]:
+    if retry_result is None or getattr(retry_result, "selected_candidate", None) is None:
+        return False, "semantic replay produced no candidate"
+
+    original_candidate = getattr(selection_result, "selected_candidate", None)
+    retry_candidate = getattr(retry_result, "selected_candidate", None)
+    original_relation = _coerce_text(getattr(getattr(selection_result, "audit", None), "selected_target_relation", ""))
+    retry_relation = _coerce_text(getattr(getattr(retry_result, "audit", None), "selected_target_relation", ""))
+    original_rationale = _coerce_text(getattr(getattr(selection_result, "audit", None), "rationale", "")).lower()
+    retry_rationale = _coerce_text(getattr(getattr(retry_result, "audit", None), "rationale", ""))
+
+    if original_candidate is None and retry_candidate is not None:
+        if (
+            "unknown semantic" in original_rationale
+            or "same basis but no compatible candidate" in original_rationale
+        ):
+            return True, "semantic replay resolved missing candidate"
+
+    if original_relation == "fallback_cross_target" and retry_relation == "exact":
+        return True, "semantic replay promoted fallback target to exact target"
+
+    if "uncertainty_only_incompatibility" in set(suspicion_signals) and retry_relation == "exact":
+        return True, "semantic replay resolved uncertainty-only incompatibility with exact target"
+
+    return False, retry_rationale or "semantic replay did not materially improve selection"
+
+
+def _semantic_auditor_signal_list(
+    *,
+    selection_result: Any,
+    parser_meta: Dict[str, Any],
+    selected_kb: Optional[KbCapability],
+    range_result: Optional[Dict[str, Any]],
+    error_result: Optional[Dict[str, Any]],
+    u_result: Optional[Dict[str, Any]],
+) -> List[str]:
+    if selection_result is None:
+        return []
+    signals: List[str] = []
+    audit = getattr(selection_result, "audit", None)
+    cert_point = getattr(selection_result, "cert_point", None)
+    rationale = _coerce_text(getattr(audit, "rationale", "")).lower()
+    section_rule = _coerce_text(parser_meta.get("section_hint_rule") or parser_meta.get("section_rule")).lower()
+    semantic_target = _coerce_text(getattr(cert_point, "semantic_target", "")).lower()
+    unit_family = _coerce_text(getattr(cert_point, "unit_family", "")).lower()
+    if _coerce_text(getattr(audit, "selected_target_relation", "")) == "fallback_cross_target":
+        signals.append("fallback_cross_target")
+    if section_rule and section_rule != "unknown" and semantic_target and semantic_target != "unknown" and section_rule != semantic_target:
+        signals.append("semantic_section_conflict")
+    if selected_kb is not None:
+        candidate_target = _coerce_text(getattr(selected_kb, "capability_target", "")).lower()
+        if candidate_target and semantic_target and candidate_target != semantic_target:
+            signals.append("candidate_target_mismatch")
+    notes = tuple(getattr(cert_point, "normalization_notes", ()) or ())
+    if any("unit family mismatch" in _coerce_text(note).lower() for note in notes) or "unit family mismatch" in rationale:
+        signals.append("unit_family_mismatch")
+    if rationale.startswith("same basis but no compatible candidate") or rationale.startswith("same basis missing kb subtype"):
+        signals.append("candidate_gap")
+    if (
+        range_result is not None
+        and error_result is not None
+        and u_result is not None
+        and _coerce_text(range_result.get("status")) == "PASS"
+        and _coerce_text(error_result.get("status")) == "PASS"
+        and _coerce_text(u_result.get("status")) in {"REVIEW", "FAIL"}
+    ):
+        signals.append("uncertainty_only_incompatibility")
+    if unit_family == "unknown":
+        signals.append("unknown_unit_family")
+    return list(dict.fromkeys(signal for signal in signals if signal))
+
+
+_SEMANTIC_AUDITOR_REPLAYABLE_SIGNALS = frozenset(
+    {
+        "candidate_gap",
+        "fallback_cross_target",
+        "semantic_section_conflict",
+        "candidate_target_mismatch",
+        "unit_family_mismatch",
+        "unknown_unit_family",
+    }
+)
+
+
+def _semantic_auditor_review_is_replayable(
+    *,
+    signals: Sequence[str],
+    source_anomaly: Optional[Dict[str, Any]] = None,
+    semantic_ambiguity: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if dict(source_anomaly or {}).get("detected"):
+        return False
+
+    signal_set = {signal for signal in signals if _coerce_text(signal)}
+    replayable_signals = signal_set & _SEMANTIC_AUDITOR_REPLAYABLE_SIGNALS
+
+    if dict(semantic_ambiguity or {}).get("detected") and not replayable_signals:
+        return False
+
+    return bool(replayable_signals)
+
+
+def _should_trigger_semantic_auditor(
+    *,
+    selection_result: Any,
+    parser_meta: Dict[str, Any],
+    cfg: AppConfig,
+    selected_kb: Optional[KbCapability],
+    range_result: Optional[Dict[str, Any]],
+    error_result: Optional[Dict[str, Any]],
+    u_result: Optional[Dict[str, Any]],
+    source_anomaly: Optional[Dict[str, Any]] = None,
+    semantic_ambiguity: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, List[str]]:
+    if parameter_semantic_auditor_mode(cfg) == "off":
+        return False, []
+    if selection_result is None:
+        return False, []
+    if str(parser_meta.get("llm_fallback_applied") or "").strip():
+        return False, []
+    if _coerce_text(parser_meta.get("section_hint_rule") or parser_meta.get("section_rule")).lower() == "unknown":
+        return False, []
+    cert_point = getattr(selection_result, "cert_point", None)
+    if _coerce_text(getattr(cert_point, "semantic_target", "")).lower() == "unknown":
+        return False, []
+    signals = _semantic_auditor_signal_list(
+        selection_result=selection_result,
+        parser_meta=parser_meta,
+        selected_kb=selected_kb,
+        range_result=range_result,
+        error_result=error_result,
+        u_result=u_result,
+    )
+    if not _semantic_auditor_review_is_replayable(
+        signals=signals,
+        source_anomaly=source_anomaly,
+        semantic_ambiguity=semantic_ambiguity,
+    ):
+        return False, signals
+    try:
+        min_signals = int(getattr(cfg, "llm_suspicion_min_signals", 2) or 2)
+    except (TypeError, ValueError):
+        min_signals = 2
+    replayable_count = len(set(signals) & _SEMANTIC_AUDITOR_REPLAYABLE_SIGNALS)
+    return replayable_count >= max(1, min_signals), signals
+
+
+def _run_parameter_semantic_auditor(
+    *,
+    llm_client: Optional[LLMClient],
+    llm_client_error: Optional[Dict[str, str]],
+    cfg: AppConfig,
+    criterion: str,
+    batch_index: int,
+    param: Dict[str, Any],
+    param_name: str,
+    selection_result: Any,
+    parser_meta: Dict[str, Any],
+    normalized_fields: Dict[str, str],
+    point_blob: str,
+    selection_context: str,
+    selected_kb: Optional[KbCapability],
+    kb_items: List[Dict[str, Any]],
+    measure_val: str,
+    reference_val: str,
+    error_val: str,
+    point_value: str,
+    range_result: Optional[Dict[str, Any]],
+    error_result: Optional[Dict[str, Any]],
+    u_result: Optional[Dict[str, Any]],
+    source_anomaly: Optional[Dict[str, Any]] = None,
+    semantic_ambiguity: Optional[Dict[str, Any]] = None,
+    budget: Optional[LLMAuditorBudget] = None,
+) -> SemanticAuditorExecutionResult:
+    should_run, signals = _should_trigger_semantic_auditor(
+        selection_result=selection_result,
+        parser_meta=parser_meta,
+        cfg=cfg,
+        selected_kb=selected_kb,
+        range_result=range_result,
+        error_result=error_result,
+        u_result=u_result,
+        source_anomaly=source_anomaly,
+        semantic_ambiguity=semantic_ambiguity,
+    )
+    if not should_run:
+        return SemanticAuditorExecutionResult(
+            selection_result=selection_result,
+            selected_candidate=getattr(selection_result, "selected_candidate", None),
+            selected_kb=selected_kb,
+        )
+
+    if budget is not None and not budget.try_consume():
+        return SemanticAuditorExecutionResult(
+            selection_result=selection_result,
+            selected_candidate=getattr(selection_result, "selected_candidate", None),
+            selected_kb=selected_kb,
+        )
+
+    trace_id = _build_semantic_auditor_trace_id(
+        criterion=criterion,
+        batch_index=batch_index,
+        cert_index=int(param.get("__cert_index", 0) or 0),
+        param_name=param_name,
+    )
+    mode = parameter_semantic_auditor_mode(cfg)
+    client_state = _planner_client_state(cfg=cfg, llm_client=llm_client, llm_client_error=llm_client_error)
+    candidate_summaries = build_candidate_summaries(
+        selection_result,
+        limit=parameter_semantic_auditor_candidate_limit(cfg),
+    )
+    request_result = request_semantic_auditor_decision(
+        llm_client=llm_client,
+        criterion=criterion,
+        param_name=param_name,
+        section_label=param_name,
+        point_text=point_blob,
+        parser_meta=parser_meta,
+        normalized_fields=normalized_fields,
+        parameter_contract=_get_parameter_contract(param),
+        selection_audit=dict(vars(getattr(selection_result, "audit", None))) if getattr(selection_result, "audit", None) is not None else {},
+        candidate_summaries=candidate_summaries,
+        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+        suspicion_signals=signals,
+    )
+    validation_ok, validation_reason, sanitized = validate_semantic_auditor_decision(
+        request_result=request_result,
+        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+        candidate_summaries=candidate_summaries,
+    )
+    decision_payload = sanitized or request_result.decision
+    summary = {
+        "semantic_auditor_mode": mode,
+        "semantic_auditor_action": _coerce_text(getattr(decision_payload, "action", "")) or ("invalid" if not validation_ok else "abstain"),
+        "semantic_auditor_suggested_target": _coerce_text(getattr(decision_payload, "suggested_semantic_target", "")),
+        "semantic_auditor_target_preference": _coerce_text(getattr(decision_payload, "suggested_candidate_target_preference", "")),
+        "semantic_auditor_issue_type": _coerce_text(getattr(decision_payload, "suspected_issue_type", "")),
+        "semantic_auditor_confidence": float(getattr(decision_payload, "confidence", 0.0) or 0.0),
+        "semantic_auditor_reason": _coerce_text(getattr(decision_payload, "reason", "") or getattr(decision_payload, "abstain_reason", "")),
+        "semantic_auditor_signals": list(signals),
+        "semantic_auditor_applied": False,
+        "semantic_auditor_takeover_basis": "shadow_retained",
+        "semantic_auditor_replay_selected_candidate_id": "",
+        "semantic_auditor_replay_rationale": "",
+    }
+    if not summary["semantic_auditor_reason"]:
+        summary["semantic_auditor_reason"] = _semantic_auditor_summary_reason(
+            request_result=request_result,
+            validation_reason=validation_reason,
+            client_state=client_state,
+        )
+
+    trace = {
+        "trace_kind": "semantic_auditor",
+        "trace_id": trace_id,
+        "planner_mode": planner_mode(cfg),
+        "semantic_auditor_mode": mode,
+        "basis_code": criterion,
+        "batch_index": batch_index,
+        "cert_index": int(param.get("__cert_index", 0) or 0),
+        "param_name": param_name,
+        "suspicion_signals": list(signals),
+        "deterministic": {
+            "selected_candidate_id": _coerce_text(getattr(selection_result, "selected_candidate_id", "")),
+            "semantic_target": _coerce_text(getattr(getattr(selection_result, "cert_point", None), "semantic_target", "")),
+            "selected_target_relation": _coerce_text(getattr(getattr(selection_result, "audit", None), "selected_target_relation", "")),
+        },
+        "parser_meta": parser_meta,
+        "normalized_fields": normalized_fields,
+        "candidate_summaries": candidate_summaries,
+        "client": client_state,
+        "request": {
+            "ok": request_result.request_ok,
+            "error_stage": _coerce_text(request_result.error_stage),
+            "error_code": _coerce_text(request_result.error_code),
+            "error_message": _coerce_text(request_result.error_message),
+        },
+        "decision": model_dump_compat(request_result.decision),
+        "validation": {
+            "accepted": validation_ok,
+            "reason": validation_reason,
+        },
+        "summary": summary,
+    }
+    selected_candidate = getattr(selection_result, "selected_candidate", None)
+    replay_result = None
+    replay_selected_kb = selected_kb
+    if (
+        mode == "live"
+        and sanitized is not None
+        and sanitized.action == "suggest"
+        and float(sanitized.confidence or 0.0) >= parameter_semantic_auditor_confidence_threshold(cfg)
+    ):
+        replay_result = select_basis_with_audit(
+            param_name=param_name,
+            point_text=selection_context,
+            cert_u=_extract_param_cert_u(param),
+            kb_entries=kb_items,
+            basis_code=criterion,
+            section_label=param_name,
+            measure_value=measure_val,
+            reference_value=reference_val,
+            error_value=error_val,
+            point_value=point_value if point_value != "N/A" else "",
+            parameter_contract=_get_parameter_contract(param),
+            parser_meta=_get_parser_meta(param),
+            semantic_target_override=sanitized.suggested_semantic_target,
+            semantic_subtype_hint=_semantic_auditor_replay_subtype(
+                selection_result=selection_result,
+                suggested_subtype=sanitized.suggested_semantic_subtype,
+            ),
+            candidate_target_preference=_coerce_text(sanitized.suggested_candidate_target_preference),
+            override_note=f"Semantic auditor suggestion accepted: {sanitized.suggested_semantic_target}",
+        )
+        replay_selected_kb = replay_result.selected[0] if getattr(replay_result, "selected", None) else None
+        summary["semantic_auditor_replay_selected_candidate_id"] = _coerce_text(
+            getattr(replay_result, "selected_candidate_id", "")
+        )
+        summary["semantic_auditor_replay_rationale"] = _coerce_text(
+            getattr(getattr(replay_result, "audit", None), "rationale", "")
+        )
+        accepted, gate_reason = _semantic_auditor_has_substantive_improvement(
+            selection_result=selection_result,
+            retry_result=replay_result,
+            suspicion_signals=signals,
+        )
+        trace["replay"] = {
+            "selected_candidate_id": _coerce_text(getattr(replay_result, "selected_candidate_id", "")),
+            "rationale": _coerce_text(getattr(getattr(replay_result, "audit", None), "rationale", "")),
+            "semantic_target": _coerce_text(getattr(getattr(replay_result, "cert_point", None), "semantic_target", "")),
+            "selected_target_relation": _coerce_text(getattr(getattr(replay_result, "audit", None), "selected_target_relation", "")),
+            "candidate_target_preference": _coerce_text(sanitized.suggested_candidate_target_preference),
+        }
+        trace["live"] = {
+            "allowed": bool(accepted),
+            "reason": gate_reason,
+        }
+        if accepted:
+            summary["semantic_auditor_applied"] = True
+            summary["semantic_auditor_takeover_basis"] = "live_replay_takeover"
+            if not summary["semantic_auditor_reason"]:
+                summary["semantic_auditor_reason"] = gate_reason
+            trace["summary"] = summary
+            attached_result = _attach_semantic_auditor_summary(replay_result, trace_id=trace_id, summary=summary)
+            return SemanticAuditorExecutionResult(
+                selection_result=attached_result,
+                selected_candidate=getattr(replay_result, "selected_candidate", None),
+                selected_kb=replay_selected_kb,
+                applied=True,
+                note=_format_explanation_block(_semantic_auditor_note_lines(summary)),
+                trace=trace,
+            )
+        summary["semantic_auditor_takeover_basis"] = "live_replay_rejected"
+        if not summary["semantic_auditor_reason"]:
+            summary["semantic_auditor_reason"] = gate_reason
+
+    attached_result = _attach_semantic_auditor_summary(selection_result, trace_id=trace_id, summary=summary)
+    return SemanticAuditorExecutionResult(
+        selection_result=attached_result,
+        selected_candidate=selected_candidate,
+        selected_kb=selected_kb,
+        applied=False,
+        note=_format_explanation_block(_semantic_auditor_note_lines(summary)),
+        trace=trace,
+    )
+
+
 def _run_parameter_planner(
     *,
     llm_client: Optional[LLMClient],
@@ -803,9 +1446,12 @@ def _run_parameter_planner(
     mode = planner_mode(cfg)
     client_state = _planner_client_state(cfg=cfg, llm_client=llm_client, llm_client_error=llm_client_error)
     raw_field_summary = build_raw_field_summary(_planner_raw_field_source(param))
-    candidate_summaries = build_candidate_summaries(
-        selection_result,
-        limit=planner_candidate_limit(cfg),
+    same_basis_pool = _planner_same_basis_candidate_pool(kb_items=kb_items, criterion=criterion)
+    candidate_limit = planner_candidate_limit(cfg)
+    candidate_summaries = _planner_candidate_summaries_with_same_basis_pool(
+        selection_result=selection_result,
+        same_basis_pool=same_basis_pool,
+        limit=max(candidate_limit, min(len(same_basis_pool), 50)),
     )
     request_result = request_planner_decision(
         llm_client=llm_client,
@@ -836,6 +1482,9 @@ def _run_parameter_planner(
         "deterministic": {
             "rationale": _coerce_text(getattr(selection_result.audit, "rationale", "")),
             "semantic_target": _coerce_text(getattr(selection_result.cert_point, "semantic_target", "")),
+            "semantic_subtype": _coerce_text(getattr(selection_result.cert_point, "semantic_subtype", "")),
+            "contract_confidence": float(getattr(selection_result.cert_point, "contract_confidence", 0.0) or 0.0),
+            "disambiguation_used": bool(getattr(selection_result.cert_point, "needs_disambiguation", False)),
             "selected_candidate_id": _coerce_text(getattr(selection_result, "selected_candidate_id", "")),
         },
         "parser_meta": parser_meta,
@@ -861,12 +1510,19 @@ def _run_parameter_planner(
         "planner_mode": mode,
         "planner_action": _coerce_text(getattr(decision_payload, "action", "")) or ("invalid" if not validation_ok else "abstain"),
         "planner_semantic_target": _coerce_text(getattr(decision_payload, "semantic_target", "")),
+        "planner_semantic_subtype": _coerce_text(getattr(selection_result.cert_point, "semantic_subtype", "")),
         "planner_candidate_ids": list(getattr(decision_payload, "candidate_ids", []) or []),
         "planner_confidence": float(getattr(decision_payload, "confidence", 0.0) or 0.0),
+        "contract_confidence": float(getattr(selection_result.cert_point, "contract_confidence", 0.0) or 0.0),
+        "disambiguation_used": bool(getattr(selection_result.cert_point, "needs_disambiguation", False)),
         "planner_reason": _coerce_text(
             getattr(decision_payload, "reason", "")
             or getattr(decision_payload, "abstain_reason", "")
         ),
+        "planner_takeover_score": None,
+        "planner_takeover_threshold": None,
+        "planner_parser_risk": "",
+        "planner_takeover_basis": "deterministic_retained",
     }
     if not summary["planner_reason"]:
         summary["planner_reason"] = _planner_summary_reason(
@@ -952,7 +1608,6 @@ def _run_parameter_planner(
         error_value=planned_error_val,
         point_value=planned_point_val,
     )
-    same_basis_pool = _planner_same_basis_candidate_pool(kb_items=kb_items, criterion=criterion)
     same_basis_entries = [entry for _, entry in same_basis_pool]
     formal_replay_trace: Dict[str, Any] = {
         "semantic_target": sanitized_decision.semantic_target,
@@ -961,6 +1616,12 @@ def _run_parameter_planner(
         "fallback_reason": "",
         "same_basis_candidate_count": len(same_basis_entries),
     }
+    replay_target_preference = _planner_candidate_target_preference(
+        same_basis_pool=same_basis_pool,
+        candidate_ids=list(getattr(sanitized_decision, "candidate_ids", []) or []),
+    )
+    if replay_target_preference:
+        formal_replay_trace["candidate_target_preference"] = replay_target_preference
 
     retry_result = None
     if sanitized_decision.candidate_ids:
@@ -983,7 +1644,10 @@ def _run_parameter_planner(
                 reference_value=planned_reference_val,
                 error_value=planned_error_val,
                 point_value=planned_point_val,
+                parameter_contract=_get_parameter_contract(param),
+                parser_meta=_get_parser_meta(param),
                 semantic_target_override=sanitized_decision.semantic_target,
+                candidate_target_preference=replay_target_preference,
                 override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
             )
             formal_replay_trace["planner_candidate_replay"] = _planner_replay_result_summary(planner_prior_result)
@@ -1009,7 +1673,10 @@ def _run_parameter_planner(
             reference_value=planned_reference_val,
             error_value=planned_error_val,
             point_value=planned_point_val,
+            parameter_contract=_get_parameter_contract(param),
+            parser_meta=_get_parser_meta(param),
             semantic_target_override=sanitized_decision.semantic_target,
+            candidate_target_preference=replay_target_preference,
             override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
         )
         formal_replay_trace["same_basis_replay"] = _planner_replay_result_summary(retry_result)
@@ -1024,19 +1691,40 @@ def _run_parameter_planner(
         "semantic_target": formal_replay_trace["semantic_target"],
     }
 
-    live_allowed, live_reason = live_mode_allows_takeover(
-        cfg=cfg,
-        decision=sanitized_decision,
+    assessment = assess_replay_improvement(
+        selection_result=selection_result,
         retry_result=retry_result,
+        decision=sanitized_decision,
+        parser_meta=parser_meta,
         validation_ok=validation_ok and binding_ok,
         replay_used_planner_candidates=bool(formal_replay_trace.get("used_planner_candidates")),
         fallback_reason=_coerce_text(formal_replay_trace.get("fallback_reason")),
-        replay_subtype=_coerce_text(formal_replay_trace.get("replay_subtype")),
+        cfg=cfg,
+    )
+    trace["assessment"] = model_dump_compat(assessment)
+
+    live_allowed, live_reason, assessment = live_mode_allows_takeover(
+        cfg=cfg,
+        assessment=assessment,
     )
     trace["live"] = {
         "allowed": live_allowed,
         "reason": live_reason,
     }
+    summary.update(
+        {
+            "planner_takeover_score": assessment.score,
+            "planner_takeover_threshold": assessment.threshold,
+            "planner_parser_risk": assessment.parser_risk,
+            "planner_takeover_basis": "deterministic_retained",
+        }
+    )
+    if live_allowed:
+        summary["planner_takeover_basis"] = (
+            "nominated_replay"
+            if assessment.nominated_match and bool(formal_replay_trace.get("used_planner_candidates"))
+            else "same_basis_fallback"
+        )
 
     if mode == "shadow":
         summary["planner_reason"] = (
@@ -1138,6 +1826,42 @@ def _get_normalized_mapping(param: Dict[str, Any]) -> Dict[str, Any]:
     return {}
 
 
+def _sanitize_cert_u_text(value: Any) -> str:
+    text = _coerce_text(value)
+    if not text:
+        return ""
+    stripped = re.sub(r"^\s*(?:P|F|PASS|FAIL|--)\b[:：]?\s*", "", text, flags=re.IGNORECASE).strip()
+    return stripped or text
+
+
+def _repair_legacy_reference_oscillator_contract(contract: Dict[str, Any]) -> Dict[str, Any]:
+    normalized = normalize_parameter_contract(contract)
+    semantic_target = _coerce_text(normalized.get("semantic_target")).lower()
+    semantic_subtype = _coerce_text(normalized.get("semantic_subtype")).lower()
+    unit_family = _coerce_text(normalized.get("unit_family")).lower()
+    if (
+        semantic_target == "reference_oscillator"
+        and semantic_subtype == "frequency_stability"
+        and unit_family == "time"
+        and _coerce_text(normalized.get("error_value"))
+    ):
+        normalized["unit_family"] = "frequency"
+    cert_u = _sanitize_cert_u_text(normalized.get("cert_u"))
+    if cert_u:
+        normalized["cert_u"] = cert_u
+    return normalized
+
+
+def _get_parameter_contract(param: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(param, dict):
+        return {}
+    for key in ("__parameter_contract", "parameter_contract"):
+        value = param.get(key)
+        if isinstance(value, dict):
+            return _repair_legacy_reference_oscillator_contract(value)
+    return {}
+
+
 def _get_parser_meta(param: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(param, dict):
         return {}
@@ -1157,12 +1881,60 @@ def _is_nonstandard_parameter_parse_source(parse_source: Any) -> bool:
     return bool(source and source not in STANDARD_PARAMETER_PARSE_SOURCES)
 
 
+def _is_structured_flat_reference_oscillator_param(param: Dict[str, Any]) -> bool:
+    parser_meta = _get_parser_meta(param)
+    if _coerce_text(parser_meta.get("parse_source")) != "flat_text_reference_oscillator":
+        return False
+    if _coerce_text(parser_meta.get("section_rule")).lower() != "reference_oscillator":
+        return False
+
+    normalized = param.get("__normalized_fields")
+    if not isinstance(normalized, dict):
+        return False
+
+    error_value = _coerce_text(normalized.get("error_value"))
+    if not error_value:
+        return False
+
+    support_value = any(
+        _coerce_text(normalized.get(field_name))
+        for field_name in ("limit_value", "cert_u", "result_flag")
+    )
+    if not support_value:
+        return False
+
+    nominal_like = any(
+        _coerce_text(normalized.get(field_name))
+        for field_name in ("measure_value", "reference_value", "nominal_value")
+    )
+    point_like = _coerce_text(normalized.get("point_value"))
+    param_name = _normalize_key_for_match(param.get("测量值") or param.get("项目名称") or "")
+
+    if "开机特性" in param_name or "warmup" in param_name:
+        return nominal_like
+    if "相对频率偏差" in param_name or "relativefrequencydeviation" in param_name:
+        return nominal_like
+    if "短期频率稳定度" in param_name or "shortterm" in param_name or "stability" in param_name:
+        return bool(point_like or nominal_like)
+    return bool(point_like or nominal_like)
+
+
+def _row_uses_standard_parameter_layout(param: Dict[str, Any]) -> bool:
+    parse_source = _coerce_text(_get_parser_meta(param).get("parse_source"), "")
+    if parse_source in STANDARD_PARAMETER_PARSE_SOURCES:
+        return True
+    return _is_structured_flat_reference_oscillator_param(param)
+
+
 def _resolve_document_parameter_review_reason(
     cert_root: Dict[str, Any],
     params: List[Dict[str, Any]],
 ) -> str:
     document_meta = _get_document_parser_meta(cert_root)
     nonstandard_sources: List[str] = []
+
+    if params and all(_row_uses_standard_parameter_layout(param) for param in params):
+        return ""
 
     if document_meta.get("has_nonstandard_parameter_layout"):
         raw_sources = document_meta.get("nonstandard_parameter_parse_sources") or document_meta.get(
@@ -1187,7 +1959,8 @@ def _resolve_document_parameter_review_reason(
             {
                 _coerce_text(_get_parser_meta(param).get("parse_source"), "")
                 for param in params
-                if _is_nonstandard_parameter_parse_source(_get_parser_meta(param).get("parse_source"))
+                if not _row_uses_standard_parameter_layout(param)
+                and _is_nonstandard_parameter_parse_source(_get_parser_meta(param).get("parse_source"))
             }
         )
 
@@ -1250,6 +2023,13 @@ def _build_measure_context_from_detail(detail: Dict[str, Any], param_name: str =
 
 
 def _extract_param_condition_text(param: Dict[str, Any]) -> str:
+    contract = _get_parameter_contract(param)
+    contract_condition_value = contract_source_value(contract, "condition_value")
+    if contract_condition_value:
+        header = contract_source_header(contract, "condition_value")
+        label = header or contract_source_value(contract, "condition_axis") or "条件"
+        return f"{label}: {contract_condition_value}"
+
     source = _get_detail_mapping(param) or param
     if not isinstance(source, dict) or not source:
         return ""
@@ -1328,6 +2108,11 @@ def _extract_param_condition_text(param: Dict[str, Any]) -> str:
 
 
 def _extract_param_measure_value(param: Dict[str, Any]) -> str:
+    contract = _get_parameter_contract(param)
+    contract_measure = contract_source_value(contract, "measure_value")
+    if contract_measure:
+        return contract_measure
+
     normalized = _get_normalized_mapping(param)
     parser_meta = _get_parser_meta(param)
     section_rule = _coerce_text(parser_meta.get("section_rule"))
@@ -1362,13 +2147,25 @@ def _extract_param_measure_value(param: Dict[str, Any]) -> str:
     ):
         return normalized_reference
     if is_power_like:
+        if (
+            normalized_measure
+            and normalized_reference
+            and _looks_like_condition_frequency_value(normalized_measure)
+            and _looks_like_power_value(normalized_reference)
+        ):
+            return normalized_reference
         if _looks_like_power_value(normalized_reference):
             return normalized_reference
         if _looks_like_power_value(normalized_point):
             return normalized_point
     if normalized_measure:
         return normalized_measure
-    if normalized_point:
+    if _point_value_can_serve_as_measure(
+        param,
+        normalized_point,
+        reference_value=normalized_reference,
+        error_value=_coerce_text(normalized.get("error_value")),
+    ):
         return normalized_point
 
     source = _get_detail_mapping(param) or param
@@ -1418,7 +2215,94 @@ def _extract_param_measure_value(param: Dict[str, Any]) -> str:
     )
 
 
+def _header_looks_like_condition_axis(header_text: Any) -> bool:
+    normalized = _normalize_key_for_match(header_text)
+    if not normalized:
+        return False
+    condition_tokens = (
+        "range",
+        "量程",
+        "频率",
+        "frequency",
+        "band",
+        "channel",
+        "通道",
+        "point",
+        "点位",
+        "档位",
+        "port",
+        "gate time",
+        "gatetime",
+        "时间",
+        "time interval",
+        "condition",
+        "signal",
+        "system",
+        "mode",
+        "item",
+        "项目",
+    )
+    return any(token in normalized for token in condition_tokens)
+
+
+def _value_looks_like_condition_axis(text: str) -> bool:
+    value = _coerce_text(text)
+    if not value:
+        return False
+    lowered = value.lower()
+    if any(marker in value for marker in ("~", "～", "至", "—", "–")):
+        return True
+    if any(marker in lowered for marker in (">=", "<=", ">", "<", " to ")):
+        return True
+    if re.search(r"\b(?:ch|channel|band|port)\s*\d+\b", lowered):
+        return True
+    if any(token in lowered for token in ("gate time", "rbw", "vbw")):
+        return True
+    if _parse_frequency_range(value) is not None:
+        return True
+    if re.search(r"\d", value) and any(unit in lowered for unit in ("ps", "ns", "us", "μs", "ms", "min", "h", "hr", "hour")):
+        return True
+    if len(_parse_frequency_point_list(value)) > 1:
+        return True
+    return False
+
+
+def _point_value_can_serve_as_measure(
+    param: Dict[str, Any],
+    point_value: str,
+    *,
+    reference_value: str = "",
+    error_value: str = "",
+) -> bool:
+    point_text = _coerce_text(point_value)
+    if not point_text or _is_point_only_value(point_text):
+        return False
+    if _value_looks_like_condition_axis(point_text):
+        return False
+
+    parser_meta = _get_parser_meta(param)
+    header_rules = parser_meta.get("header_rules") if isinstance(parser_meta, dict) else {}
+    point_header = header_rules.get("point_value") if isinstance(header_rules, dict) else ""
+    if _header_looks_like_condition_axis(point_header):
+        return False
+
+    contract = _get_parameter_contract(param)
+    row_shape = _coerce_text(contract.get("row_shape"))
+    if (
+        row_shape in {"nominal_reference_error_u", "item_nominal_reference_error_u"}
+        and _coerce_text(reference_value)
+        and _coerce_text(error_value)
+    ):
+        return False
+    return True
+
+
 def _extract_param_reference_value(param: Dict[str, Any]) -> str:
+    contract = _get_parameter_contract(param)
+    contract_reference = contract_source_value(contract, "reference_value")
+    if contract_reference:
+        return contract_reference
+
     normalized = _get_normalized_mapping(param)
     normalized_reference = _coerce_text(normalized.get("reference_value"))
     if normalized_reference:
@@ -1484,6 +2368,8 @@ def _is_reference_oscillator_param_name(param_name: str) -> bool:
         "频率稳定度",
         "短期频率稳定度",
         "日老化率",
+        "日频率波动",
+        "日频率漂移率",
         "频率复现性",
         "内时基",
         "晶振",
@@ -1578,6 +2464,11 @@ def _extract_reference_oscillator_frequency_value(source: Dict[str, Any]) -> str
 
 
 def _extract_param_error_value(param: Dict[str, Any]) -> str:
+    contract = _get_parameter_contract(param)
+    contract_error = contract_source_value(contract, "error_value")
+    if contract_error:
+        return contract_error
+
     normalized = _get_normalized_mapping(param)
     normalized_error = _coerce_text(normalized.get("error_value"))
     if normalized_error:
@@ -1637,6 +2528,11 @@ def _normalize_point_value(value: Any) -> str:
 
 
 def _extract_param_point_value(param: Dict[str, Any]) -> str:
+    contract = _get_parameter_contract(param)
+    contract_item = contract_source_value(contract, "item_label")
+    if contract_item:
+        return _normalize_point_value(contract_item)
+
     normalized = _get_normalized_mapping(param)
     normalized_point = _coerce_text(normalized.get("point_value"))
     if normalized_point:
@@ -1746,6 +2642,11 @@ def _is_point_only_value(value: Any) -> bool:
 
 
 def _extract_param_limit_value(param: Dict[str, Any]) -> str:
+    contract = _get_parameter_contract(param)
+    contract_limit = contract_source_value(contract, "limit_value")
+    if contract_limit:
+        return contract_limit
+
     normalized = _get_normalized_mapping(param)
     normalized_limit = _coerce_text(normalized.get("limit_value"))
     if normalized_limit:
@@ -1861,8 +2762,13 @@ def _format_kb_measured_display(kb_measured: str, kb_range: str, capability_targ
 
 
 def _extract_param_cert_u(param: Dict[str, Any]) -> str:
+    contract = _get_parameter_contract(param)
+    contract_u = contract_source_value(contract, "cert_u")
+    if contract_u:
+        return _sanitize_cert_u_text(contract_u)
+
     normalized = _get_normalized_mapping(param)
-    normalized_u = _coerce_text(normalized.get("cert_u"))
+    normalized_u = _sanitize_cert_u_text(normalized.get("cert_u"))
     if normalized_u:
         return normalized_u
 
@@ -1871,7 +2777,7 @@ def _extract_param_cert_u(param: Dict[str, Any]) -> str:
         return ""
 
     def _prefix_uncertainty_text(raw: str, prefix: str) -> str:
-        text = _coerce_text(raw)
+        text = _sanitize_cert_u_text(raw)
         if not text:
             return ""
         lower = text.lower()
@@ -1903,15 +2809,93 @@ def _is_plain_cert_u_header(header_text: Any) -> bool:
     return normalized == "u" or re.fullmatch(r"u\([^)]*\)", normalized) is not None
 
 
+def _resolve_effective_probe_subtype(
+    selected_kb: KbCapability,
+    *,
+    param: Optional[Dict[str, Any]],
+    measure_val: str = "",
+    error_val: str = "",
+    reference_val: str = "",
+) -> str:
+    current = _coerce_text(getattr(selected_kb, "semantic_subtype", ""))
+    if current and current != "__default__":
+        return current
+
+    contract = _get_parameter_contract(param) if param is not None else {}
+    contract_subtype = _coerce_text(contract.get("semantic_subtype"))
+    if contract_subtype and contract_subtype != "__default__":
+        return contract_subtype
+
+    source = getattr(selected_kb, "source", None) or {}
+    param_name = ""
+    if isinstance(param, dict):
+        param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值"))
+    measured_text = _coerce_text(getattr(selected_kb, "measured", "")) or _coerce_text(source.get("measured"))
+    candidate_text = " ".join(
+        part
+        for part in (
+            measured_text,
+            _coerce_text(source.get("measure_range_text") or source.get("measure_range")),
+            _coerce_text(source.get("raw") or source.get("raw_block")),
+        )
+        if part
+    )
+    inferred, _, _ = infer_semantic_subtype(
+        _coerce_text(getattr(selected_kb, "capability_target", "")),
+        section_label=param_name,
+        item_label=contract_source_value(contract, "item_label") or measured_text,
+        condition_axis=contract_source_value(contract, "condition_axis"),
+        condition_value=contract_source_value(contract, "condition_value"),
+        nominal_value=contract_source_value(contract, "nominal_value"),
+        reference_value=contract_source_value(contract, "reference_value") or _coerce_text(reference_val),
+        measure_value=contract_source_value(contract, "measure_value") or _coerce_text(measure_val),
+        error_value=contract_source_value(contract, "error_value") or _coerce_text(error_val),
+        limit_value=contract_source_value(contract, "limit_value"),
+        unit_family=_coerce_text(getattr(selected_kb, "unit_family", ""))
+        or contract_source_value(contract, "unit_family")
+        or "unknown",
+        candidate_text=candidate_text,
+    )
+    return inferred or current or contract_subtype
+
+
 def _resolve_uncertainty_probe_value(
     param: Dict[str, Any],
     measure_val: str,
     error_val: str,
+    *,
+    selected_kb: Optional[KbCapability] = None,
+    reference_val: str = "",
 ) -> str:
     """
     证书列头是 plain U 且解析器标记 unit_inherited=true 时，
     U 的量纲应继承结果列，而不是标称/参考值列。
     """
+    if selected_kb is not None:
+        effective_subtype = _resolve_effective_probe_subtype(
+            selected_kb,
+            param=param,
+            measure_val=measure_val,
+            error_val=error_val,
+            reference_val=reference_val,
+        )
+        role = subtype_probe_role(
+            selected_kb.capability_target,
+            effective_subtype,
+            "uncertainty_probe_role",
+            "measure_value",
+        )
+        contract = _get_parameter_contract(param)
+        role_map = {
+            "measure_value": contract_source_value(contract, "measure_value") or _coerce_text(measure_val),
+            "error_value": contract_source_value(contract, "error_value") or _coerce_text(error_val),
+            "reference_value": contract_source_value(contract, "reference_value") or _coerce_text(reference_val),
+            "condition_value": contract_source_value(contract, "condition_value"),
+        }
+        role_value = _coerce_text(role_map.get(role))
+        if role_value:
+            return role_value
+
     parser_meta = _get_parser_meta(param)
     if not parser_meta:
         return measure_val
@@ -1937,6 +2921,452 @@ def _resolve_uncertainty_probe_value(
         return inherited_probe
 
     return measure_val
+
+
+def _uncertainty_representation_kind(text: str) -> str:
+    raw = _coerce_text(text)
+    if not raw:
+        return "unknown"
+
+    lowered = raw.lower()
+    if "urel" in lowered or "%" in raw:
+        return "relative"
+
+    unit = extract_primary_unit_token(raw)
+    if _is_power_unit(unit):
+        return "power_db"
+    if _is_voltage_unit(unit):
+        return "voltage_linear"
+    if unit.lower() in {"a", "ma", "ua", "μa"}:
+        return "current_linear"
+    if unit.lower() in {"hz", "khz", "mhz", "ghz", "thz"}:
+        return "frequency_linear"
+    if unit.lower() in {"s", "ms", "us", "μs", "ns", "ps", "s/d", "s/m"}:
+        return "time_linear"
+    return "unknown"
+
+
+def _evaluate_reference_measure_error_consistency(
+    reference_value: str,
+    measure_value: str,
+    error_value: str,
+) -> Dict[str, Any]:
+    reference_text = _coerce_text(reference_value)
+    measure_text = _coerce_text(measure_value)
+    error_text = _coerce_text(error_value)
+    if not reference_text or not measure_text or not error_text:
+        return {"detected": False, "reason": ""}
+
+    reference_kind = _uncertainty_representation_kind(reference_text)
+    measure_kind = _uncertainty_representation_kind(measure_text)
+    error_kind = _uncertainty_representation_kind(error_text)
+    comparable_kinds = {
+        "frequency_linear",
+        "time_linear",
+        "voltage_linear",
+        "current_linear",
+    }
+    if (
+        reference_kind not in comparable_kinds
+        or measure_kind not in comparable_kinds
+        or error_kind not in comparable_kinds
+        or reference_kind != measure_kind
+        or reference_kind != error_kind
+    ):
+        return {"detected": False, "reason": ""}
+
+    reference_num, _ = parse_value_with_unit(reference_text, keep_sign=True)
+    measure_num, _ = parse_value_with_unit(measure_text, keep_sign=True)
+    error_num, _ = parse_value_with_unit(error_text, keep_sign=True)
+    if reference_num is None or measure_num is None or error_num is None:
+        return {"detected": False, "reason": ""}
+
+    expected_error = measure_num - reference_num
+    observed_error = error_num
+    tolerance = max(
+        1e-12,
+        abs(expected_error) * 5e-3,
+        abs(observed_error) * 5e-3,
+    )
+    if math.isclose(expected_error, observed_error, rel_tol=0.0, abs_tol=tolerance):
+        return {"detected": False, "reason": ""}
+
+    reason = (
+        "parser/source anomaly: normalized reference/measure/error are inconsistent "
+        f"(measure-reference={expected_error:.12g}, error={observed_error:.12g})"
+    )
+    return {
+        "detected": True,
+        "reason": reason,
+        "expected_error": expected_error,
+        "observed_error": observed_error,
+        "tolerance": tolerance,
+    }
+
+
+def _resolve_uncertainty_comparability(
+    selection_result: Any,
+    selected_kb: Optional[KbCapability],
+    *,
+    cert_u: str,
+    kb_u: str,
+    probe_value: str,
+) -> Dict[str, Any]:
+    if selection_result is None or selected_kb is None:
+        return {"comparable": True, "decision": "compare", "reason": ""}
+
+    cert_point = getattr(selection_result, "cert_point", None)
+    audit = getattr(selection_result, "audit", None)
+    cert_target = _coerce_text(getattr(cert_point, "semantic_target", ""))
+    cert_subtype = _coerce_text(getattr(cert_point, "semantic_subtype", ""))
+    candidate_target = _coerce_text(getattr(selected_kb, "capability_target", ""))
+    candidate_subtype = _coerce_text(getattr(selected_kb, "semantic_subtype", ""))
+    selected_target_relation = _coerce_text(getattr(audit, "selected_target_relation", ""))
+    used_fallback = bool(getattr(audit, "used_fallback_candidate_target", False))
+
+    cert_mode = subtype_comparison_mode(cert_target, cert_subtype, "")
+    candidate_mode = subtype_comparison_mode(candidate_target, candidate_subtype, "")
+    cert_u_policy = subtype_text_option(cert_target, cert_subtype, "uncertainty_policy", "")
+
+    if (
+        used_fallback
+        and selected_target_relation == "fallback_cross_target"
+        and cert_target == "period_accuracy"
+        and candidate_target == "period_range"
+        and cert_mode == "limit_error"
+        and candidate_mode == "range_measure"
+        and _coerce_text(cert_u)
+        and _coerce_text(kb_u)
+        and _coerce_text(probe_value)
+    ):
+        reason = (
+            "period_accuracy fallback to period_range candidate; "
+            "candidate uncertainty belongs to range capability and is not directly comparable"
+        )
+        return {
+            "comparable": False,
+            "decision": "review_skip",
+            "reason": reason,
+            "selected_target_relation": selected_target_relation,
+            "cert_mode": cert_mode,
+            "candidate_mode": candidate_mode,
+        }
+
+    if (
+        cert_u_policy == "representation_sensitive_skip"
+        and cert_target == candidate_target
+        and _coerce_text(cert_u)
+        and _coerce_text(kb_u)
+    ):
+        cert_repr = _uncertainty_representation_kind(cert_u)
+        kb_repr = _uncertainty_representation_kind(kb_u)
+        if (
+            cert_repr != "unknown"
+            and kb_repr != "unknown"
+            and cert_repr != kb_repr
+        ):
+            reason = (
+                "candidate uncertainty uses a different representation from certificate uncertainty; "
+                "skip direct uncertainty comparison"
+            )
+            return {
+                "comparable": False,
+                "decision": "skip_compare",
+                "reason": reason,
+                "selected_target_relation": selected_target_relation,
+                "cert_mode": cert_mode,
+                "candidate_mode": candidate_mode,
+                "cert_repr": cert_repr,
+                "kb_repr": kb_repr,
+            }
+
+    return {
+        "comparable": True,
+        "decision": "compare",
+        "reason": "",
+        "selected_target_relation": selected_target_relation,
+        "cert_mode": cert_mode,
+        "candidate_mode": candidate_mode,
+    }
+
+
+def _evaluate_selected_kb_results(
+    *,
+    selection_result: Any,
+    selected_candidate: Optional[Any],
+    selected_kb: KbCapability,
+    param: Dict[str, Any],
+    measure_val: str,
+    reference_val: str,
+    error_val: str,
+    cert_u: str,
+) -> Dict[str, Any]:
+    kb_source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
+    kb_range = _coerce_text(kb_source.get("measure_range_text")) or "N/A"
+    kb_error = _extract_kb_error_limit(
+        kb_source,
+        strict_keys_only=bool(selected_kb and selected_kb.capability_target == "reference_oscillator"),
+    )
+    kb_u = _format_uncertainty_text(kb_source.get("uncertainty"))
+    kb_code = _coerce_text(kb_source.get("file_code"), "N/A") or "N/A"
+    kb_measured = _format_kb_measured_display(
+        kb_source.get("measured"),
+        kb_range,
+        selected_kb.capability_target if selected_kb else "",
+    )
+    explicit_limit_text = _extract_param_limit_value(param)
+    display_limit = explicit_limit_text or "N/A"
+    contract = _get_parameter_contract(param)
+    explicit_limit = bool(
+        contract_source_value(contract, "limit_value")
+        or _coerce_text(_get_normalized_mapping(param).get("limit_value"))
+    )
+    if (
+        selected_kb.capability_target == "reference_oscillator"
+        and not explicit_limit
+        and _is_plausible_reference_oscillator_frequency(display_limit)
+    ):
+        display_limit = "N/A"
+    limit_for_check = explicit_limit_text
+    range_probe_value = _resolve_range_probe_value(
+        selected_kb,
+        measure_val,
+        error_val,
+        param=param,
+        reference_val=reference_val,
+    )
+    semantic_ambiguity = _evaluate_reference_oscillator_probe_ambiguity(
+        param=param,
+        selected_kb=selected_kb,
+        selected_candidate=selected_candidate,
+        range_probe_value=range_probe_value,
+        reference_val=reference_val,
+        measure_val=measure_val,
+    )
+    uncertainty_probe_value = _resolve_uncertainty_probe_value(
+        param,
+        measure_val,
+        error_val,
+        selected_kb=selected_kb,
+        reference_val=reference_val,
+    )
+    uncertainty_gate = _resolve_uncertainty_comparability(
+        selection_result,
+        selected_kb,
+        cert_u=cert_u,
+        kb_u=kb_u,
+        probe_value=uncertainty_probe_value,
+    )
+    source_anomaly = _evaluate_reference_measure_error_consistency(
+        reference_val,
+        measure_val,
+        error_val,
+    )
+
+    if _is_input_sensitivity_match_item(kb_measured, kb_range):
+        range_result = _verify_input_sensitivity_composite_range(
+            measure_val,
+            error_val,
+            kb_range,
+        )
+    else:
+        range_result = json.loads(
+            verify_range_logic(range_probe_value, kb_range, selected_candidate=selected_candidate)
+        )
+    range_result = _maybe_override_reference_oscillator_range_result(
+        param=param,
+        selected_kb=selected_kb,
+        selected_candidate=selected_candidate,
+        range_probe_value=range_probe_value,
+        range_result=range_result,
+        semantic_ambiguity=semantic_ambiguity,
+        reference_val=reference_val,
+        measure_val=measure_val,
+    )
+    error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
+    if uncertainty_gate.get("decision") == "review_skip":
+        if (
+            not source_anomaly.get("detected")
+            and range_result.get("status") == "PASS"
+            and error_result.get("status") == "PASS"
+        ):
+            u_result = {
+                "status": "PASS",
+                "reason": (
+                    "period_accuracy fallback_cross_target accepted by policy; "
+                    + _coerce_text(uncertainty_gate.get("reason"))
+                    + ", so uncertainty comparison was skipped"
+                ),
+                "comparison_mode": "skip_compare_by_policy",
+                "calc_type": "uncertainty",
+            }
+        else:
+            u_result = {
+                "status": "REVIEW",
+                "reason": uncertainty_gate.get("reason"),
+                "comparison_mode": "review_skip",
+                "calc_type": "uncertainty",
+            }
+    elif uncertainty_gate.get("decision") == "skip_compare":
+        u_result = {
+            "status": "PASS",
+            "reason": uncertainty_gate.get("reason"),
+            "comparison_mode": "skip_compare",
+            "calc_type": "uncertainty",
+        }
+    else:
+        u_result = json.loads(verify_uncertainty_logic(uncertainty_probe_value, cert_u, kb_u))
+
+    return {
+        "kb_source": kb_source,
+        "kb_range": kb_range,
+        "kb_error": kb_error,
+        "kb_u": kb_u,
+        "kb_code": kb_code,
+        "kb_measured": kb_measured,
+        "display_limit": display_limit,
+        "limit_for_check": limit_for_check,
+        "range_probe_value": range_probe_value,
+        "uncertainty_probe_value": uncertainty_probe_value,
+        "uncertainty_gate": uncertainty_gate,
+        "source_anomaly": source_anomaly,
+        "semantic_ambiguity": semantic_ambiguity,
+        "range_result": range_result,
+        "error_result": error_result,
+        "u_result": u_result,
+    }
+
+
+def _resolve_selected_kb_status(
+    range_result: Dict[str, Any],
+    error_result: Dict[str, Any],
+    u_result: Dict[str, Any],
+    source_anomaly: Dict[str, Any],
+    semantic_ambiguity: Optional[Dict[str, Any]] = None,
+) -> str:
+    statuses = {
+        range_result.get("status"),
+        error_result.get("status"),
+        u_result.get("status"),
+    }
+    if "FAIL" in statuses:
+        return "FAIL"
+    if "REVIEW" in statuses:
+        return "REVIEW"
+    if source_anomaly.get("detected"):
+        return "REVIEW"
+    if dict(semantic_ambiguity or {}).get("detected"):
+        return "REVIEW"
+    return "PASS"
+
+
+def _reference_oscillator_explicit_frequency_probes(
+    *,
+    param: Dict[str, Any],
+    reference_val: str,
+    measure_val: str,
+) -> List[str]:
+    contract = _get_parameter_contract(param)
+    detail_source = _get_detail_mapping(param) or param
+    probes = [
+        _coerce_text(contract_source_value(contract, "condition_value")),
+        _coerce_text(contract_source_value(contract, "nominal_value")),
+        _coerce_text(contract_source_value(contract, "reference_value")) or _coerce_text(reference_val),
+        _coerce_text(contract_source_value(contract, "measure_value")) or _coerce_text(measure_val),
+        _extract_reference_oscillator_frequency_value(detail_source if isinstance(detail_source, dict) else {}),
+    ]
+    normalized: List[str] = []
+    for probe in probes:
+        text = _coerce_text(probe)
+        if text and text not in normalized:
+            normalized.append(text)
+    return normalized
+
+
+def _evaluate_reference_oscillator_probe_ambiguity(
+    *,
+    param: Dict[str, Any],
+    selected_kb: Optional[KbCapability],
+    selected_candidate: Optional[Any],
+    range_probe_value: str,
+    reference_val: str,
+    measure_val: str,
+) -> Dict[str, Any]:
+    if not selected_kb or selected_kb.capability_target != "reference_oscillator":
+        return {"detected": False, "reason": ""}
+
+    source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
+    candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))
+    if not candidate_range or _coerce_text(range_probe_value) != candidate_range:
+        return {"detected": False, "reason": ""}
+
+    explicit_probes = _reference_oscillator_explicit_frequency_probes(
+        param=param,
+        reference_val=reference_val,
+        measure_val=measure_val,
+    )
+    if any(_is_plausible_reference_oscillator_frequency(probe) for probe in explicit_probes if probe):
+        return {"detected": False, "reason": ""}
+
+    return {
+        "detected": True,
+        "reason": (
+            "reference oscillator frequency point is ambiguous: certificate lacks a plausible MHz/GHz probe, "
+            "so range verification cannot safely fall back to KB applicability points"
+        ),
+    }
+
+
+def _maybe_override_reference_oscillator_range_result(
+    *,
+    param: Dict[str, Any],
+    selected_kb: Optional[KbCapability],
+    selected_candidate: Optional[Any],
+    range_probe_value: str,
+    range_result: Dict[str, Any],
+    semantic_ambiguity: Dict[str, Any],
+    reference_val: str,
+    measure_val: str,
+) -> Dict[str, Any]:
+    if not selected_kb or selected_kb.capability_target != "reference_oscillator":
+        return range_result
+    if not dict(semantic_ambiguity or {}).get("detected"):
+        return range_result
+    if _coerce_text(range_result.get("status")) != "PASS":
+        return range_result
+
+    source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
+    candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))
+    if not candidate_range or _coerce_text(range_probe_value) != candidate_range:
+        return range_result
+
+    explicit_probes = _reference_oscillator_explicit_frequency_probes(
+        param=param,
+        reference_val=reference_val,
+        measure_val=measure_val,
+    )
+    low_freq_probe = next(
+        (
+            probe
+            for probe in explicit_probes
+            if probe
+            and _extract_frequency_hz_from_text(probe) is not None
+            and not _is_plausible_reference_oscillator_frequency(probe)
+        ),
+        "",
+    )
+    if not low_freq_probe:
+        return range_result
+
+    return {
+        "status": "REVIEW",
+        "reason": (
+            "范围核验:REVIEW("
+            f"证书仅给出低频显示/输出 {low_freq_probe}，无法确认其对应的认可晶振输出频点；"
+            f"KB适用频点={candidate_range})"
+        ),
+        "calc_type": "range",
+    }
 
 
 def _is_carrier_frequency_error_capability(selected_kb: Optional[KbCapability]) -> bool:
@@ -1971,14 +3401,102 @@ def _resolve_range_probe_value(
     selected_kb: Optional[KbCapability],
     measure_val: str,
     error_val: str,
+    *,
+    param: Optional[Dict[str, Any]] = None,
+    reference_val: str = "",
 ) -> str:
     measure_probe = _coerce_text(measure_val)
     error_probe = _coerce_text(error_val)
+    reference_probe = _coerce_text(reference_val)
 
     if not selected_kb:
         return measure_probe
+    if selected_kb.capability_target == "period_range":
+        return reference_probe or measure_probe
+    if param is not None:
+        contract = _get_parameter_contract(param)
+        effective_subtype = _resolve_effective_probe_subtype(
+            selected_kb,
+            param=param,
+            measure_val=measure_val,
+            error_val=error_val,
+            reference_val=reference_val,
+        )
+        if (
+            selected_kb.capability_target == "frequency_accuracy"
+            and effective_subtype == "timebase_accuracy"
+        ):
+            for probe in _reference_oscillator_explicit_frequency_probes(
+                param=param,
+                reference_val=reference_val,
+                measure_val=measure_val,
+            ):
+                if _is_plausible_reference_oscillator_frequency(probe):
+                    return probe
+        if (
+            selected_kb.capability_target == "frequency_accuracy"
+            and effective_subtype == "carrier_frequency_error"
+        ):
+            absolute_error_probe = _absolute_probe_text(
+                contract_source_value(contract, "error_value") or error_probe
+            )
+            if absolute_error_probe:
+                return absolute_error_probe
+        if selected_kb.capability_target == "reference_oscillator":
+            source = selected_kb.source or {}
+            candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))
+            candidate_frequency_probe = _extract_frequency_token_from_text(candidate_range)
+            if candidate_frequency_probe:
+                condition_probe = _coerce_text(contract_source_value(contract, "condition_value"))
+                if condition_probe:
+                    return condition_probe
+                return candidate_range
+            if not candidate_range:
+                condition_probe = _coerce_text(contract_source_value(contract, "condition_value"))
+                if condition_probe:
+                    return condition_probe
+                for probe in (reference_probe, measure_probe):
+                    if _is_plausible_reference_oscillator_frequency(probe):
+                        return probe
+        role_name = "range_probe_role"
+        if (
+            selected_kb.capability_target == "reference_oscillator"
+            and subtype_comparison_mode(selected_kb.capability_target, effective_subtype, "") == "reference_metric"
+        ):
+            source = selected_kb.source or {}
+            candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))
+            if not _extract_frequency_token_from_text(candidate_range):
+                role_name = "error_probe_role"
+        role = subtype_probe_role(
+            selected_kb.capability_target,
+            effective_subtype,
+            role_name,
+            "measure_value",
+        )
+        role_map = {
+            "measure_value": contract_source_value(contract, "measure_value") or measure_probe,
+            "error_value": contract_source_value(contract, "error_value") or error_probe,
+            "reference_value": contract_source_value(contract, "reference_value") or reference_probe,
+            "condition_value": (
+                contract_source_value(contract, "condition_value")
+                or contract_source_value(contract, "item_label")
+                or reference_probe
+                or measure_probe
+            ),
+        }
+        role_value = _coerce_text(role_map.get(role))
+        if role_value:
+            return role_value
     if selected_kb.capability_target == "reference_oscillator":
-        return error_probe or measure_probe
+        source = selected_kb.source or {}
+        candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))
+        candidate_frequency_probe = _extract_frequency_token_from_text(candidate_range)
+        if candidate_frequency_probe:
+            return candidate_frequency_probe
+        for probe in (reference_probe, measure_probe):
+            if _is_plausible_reference_oscillator_frequency(probe):
+                return probe
+        return error_probe or reference_probe or measure_probe
     if _is_carrier_frequency_error_capability(selected_kb):
         if _is_plain_hz_error(error_probe):
             return _absolute_probe_text(error_probe)
@@ -2007,6 +3525,121 @@ def _is_input_sensitivity_match_item(match_item: str, range_val: str = "") -> bo
         "sensitivity",
     ]
     return any(keyword.lower() in semantic_text for keyword in keywords)
+
+
+def _looks_like_garbled_text(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return True
+
+    mojibake_markers = [
+        "锝", "鍔", "鏍", "涓", "鐢", "鍙", "绗", "浠", "鑼", "寮", "璇", "璁", "鏃", "鈿", "馃",
+        "鐏", "垫", "晱", "�",
+    ]
+    if any(marker in s for marker in mojibake_markers):
+        return True
+    if "?" in s and re.search(r"[^\x00-\x7F]", s):
+        return True
+    weird_count = sum(s.count(ch) for ch in ["?", "□", "�"])
+    return weird_count >= 2
+
+
+def _is_input_sensitivity_check_param_name(param_name: str) -> bool:
+    text = _coerce_text(param_name).lower()
+    if not text:
+        return False
+    return any(
+        token in text
+        for token in (
+            "input sensitivity",
+            "trigger sensitivity",
+            "frequency measurement and sensitivity",
+            "frequency measurement range and sensitivity",
+            "frequency measurement range and input sensitivity",
+            "period measurement and sensitivity",
+            "period measurement range and sensitivity",
+            "period measurement range and input sensitivity",
+            "输入灵敏度",
+            "触发灵敏度",
+            "灵敏度",
+            "频率测量范围及输入灵敏度",
+            "频率测量范围及灵敏度",
+            "周期测量范围及输入灵敏度",
+            "周期测量范围及灵敏度",
+        )
+    )
+
+
+def _should_auto_pass_input_sensitivity_row(
+    param_name: str,
+    measure_val: str,
+    *,
+    cert_u: str = "",
+    error_val: str = "",
+    limit_val: str = "",
+) -> bool:
+    if not _is_input_sensitivity_check_param_name(param_name):
+        return False
+    measure_text = str(measure_val or "").strip()
+    if not measure_text:
+        return False
+    return not _looks_like_garbled_text(measure_text)
+
+
+def _should_fail_input_sensitivity_row_for_garble(
+    param_name: str,
+    measure_val: str,
+    *,
+    cert_u: str = "",
+    error_val: str = "",
+    limit_val: str = "",
+) -> bool:
+    if not _is_input_sensitivity_check_param_name(param_name):
+        return False
+    measure_text = str(measure_val or "").strip()
+    if not measure_text:
+        return True
+    return _looks_like_garbled_text(measure_text)
+
+
+def _resolve_input_sensitivity_business_override(
+    *,
+    param_name: str,
+    selection_result: Any,
+    measure_val: str,
+    cert_u: str,
+    error_val: str,
+    limit_val: str,
+) -> Optional[Tuple[str, str]]:
+    cert_point = getattr(selection_result, "cert_point", None) if selection_result is not None else None
+    semantic_target = _coerce_text(getattr(cert_point, "semantic_target", ""))
+    if semantic_target != "input_sensitivity" and not _is_input_sensitivity_check_param_name(param_name):
+        return None
+
+    if _should_fail_input_sensitivity_row_for_garble(
+        param_name,
+        measure_val,
+        cert_u=cert_u,
+        error_val=error_val,
+        limit_val=limit_val,
+    ):
+        return (
+            "FAIL",
+            "按业务规则：输入灵敏度类参数仅检查文本是否存在乱码；当前检测到乱码或异常文本，跳过依据核验并判定FAIL",
+        )
+
+    if _should_auto_pass_input_sensitivity_row(
+        param_name,
+        measure_val,
+        cert_u=cert_u,
+        error_val=error_val,
+        limit_val=limit_val,
+    ):
+        return (
+            "PASS",
+            "按业务规则：输入灵敏度类参数仅检查文本是否存在乱码；当前文本正常，跳过依据核验并判定PASS",
+        )
+    return None
 
 
 def _extract_sensitivity_token(text: str) -> str:
@@ -2209,7 +3842,7 @@ def _fallback_select_kb_entry(
     return best_item if best_score > 0 else None
 
 
-def _extract_kb_error_limit(source: Dict[str, Any]) -> str:
+def _extract_kb_error_limit(source: Dict[str, Any], *, strict_keys_only: bool = False) -> str:
     if not isinstance(source, dict):
         return "N/A"
 
@@ -2244,6 +3877,9 @@ def _extract_kb_error_limit(source: Dict[str, Any]) -> str:
             text = _coerce_text(meta.get(key))
             if text:
                 return text
+
+    if strict_keys_only:
+        return "N/A"
 
     raw = _coerce_text(source.get("raw"))
     if raw:
@@ -2354,7 +3990,7 @@ def _format_cert_axis_for_candidate(
     axis_family = getattr(candidate, "condition_axis", None)
     capability_target = getattr(candidate, "capability_target", "")
     raw_inputs = (measure_value, reference_value, point_value, point_text)
-    if capability_target == "reference_oscillator":
+    if capability_target in {"reference_oscillator", "period_range"}:
         raw_inputs = (reference_value, measure_value, point_value, point_text)
     for raw in raw_inputs:
         text = _coerce_text(raw)
@@ -2365,10 +4001,9 @@ def _format_cert_axis_for_candidate(
             if parsed is not None:
                 return _format_normalized_axis_value(parsed, axis_family)
         elif axis_family == "period_band":
-            if re.search(r"(?:ps|ns|us|µs|μs|ms|h|s)", text, flags=re.IGNORECASE):
-                parsed, _ = parse_value_with_unit(text, keep_sign=True)
-                if parsed is not None:
-                    return _format_normalized_axis_value(parsed, axis_family)
+            parsed = _selector_module._extract_time_axis_from_text(text)
+            if parsed is not None:
+                return _format_normalized_axis_value(parsed, axis_family)
     return "N/A"
 
 
@@ -2383,6 +4018,216 @@ def _format_explanation_block(lines: List[str], max_len: int = 1200) -> str:
     if not truncated.endswith("..."):
         truncated += "..."
     return truncated
+
+
+def _format_reason_summary(lines: List[str], max_len: int = 320) -> str:
+    cleaned = [_coerce_text(line) for line in lines if _coerce_text(line)]
+    if not cleaned:
+        return ""
+    text = "；".join(cleaned)
+    if len(text) <= max_len:
+        return text
+    truncated = text[:max_len].rstrip()
+    if not truncated.endswith("..."):
+        truncated += "..."
+    return truncated
+
+
+def _simplify_review_reason_text(reason: str) -> str:
+    text = _normalize_review_reason_text(reason)
+    lowered = text.lower()
+    if not text:
+        return ""
+    if any(
+        token in lowered
+        for token in (
+            "same basis but no compatible candidate",
+            "same basis missing kb subtype",
+            "no candidate directly matches",
+            "no compatible candidate",
+            "kb无对应参数",
+        )
+    ):
+        return "同规程下没有可直接匹配的KB条目，需人工核验"
+    if "missing required fields" in lowered:
+        return "证书缺少关键字段，需人工核验"
+    if "unknown semantic" in lowered:
+        return "参数语义不明确，需人工核验"
+    if "unit family mismatch" in lowered:
+        return "参数单位类型不匹配，需人工核验"
+    if "fallback_cross_target" in lowered or "candidate uncertainty not directly comparable" in lowered:
+        return "候选能力项可回退，但不确定度暂时无法直接比较，需人工核验"
+    if "parser/source anomaly" in lowered or "source anomaly" in lowered:
+        return "证书源数据前后不一致，需人工核验"
+    return text
+
+
+def _extract_comparison_from_reason(reason: str) -> Tuple[str, str]:
+    text = _coerce_text(reason)
+    if not text:
+        return "", ""
+    body_match = re.search(r":[A-Z]+\((.*)\)$", text)
+    body = body_match.group(1) if body_match else text
+    body = body.split("；", 1)[0].strip()
+
+    discrete_pairs = (
+        " 命中 KB 离散点 ",
+        " 未命中 KB 离散点 ",
+        " 在 ",
+        " 不在 ",
+        " <= ",
+        " >= ",
+        " < ",
+        " > ",
+        " 不满足 ",
+    )
+    for token in discrete_pairs:
+        if token in body:
+            left, right = body.split(token, 1)
+            return left.strip(), right.strip()
+    return "", ""
+
+
+def _format_scalar_or_interval(value: Any) -> str:
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        return f"[{value[0]}, {value[1]}]"
+    text = _coerce_text(value)
+    return text
+
+
+def _summarize_range_check(result: Dict[str, Any]) -> str:
+    payload = dict(result or {})
+    status = _coerce_text(payload.get("status")).upper()
+    reason = _coerce_text(payload.get("reason"))
+    lowered = reason.lower()
+    if not status:
+        return ""
+    if "skip" in lowered:
+        return "范围信息不足，已跳过"
+
+    compared_value, compared_target = _extract_comparison_from_reason(reason)
+    if "对称范围核验" in reason or "对称限值核验" in reason:
+        prefix = {
+            "PASS": "指标值在允许区间内",
+            "FAIL": "指标值超出允许区间",
+            "REVIEW": "指标值需人工确认",
+            "ERROR": "指标值解析失败",
+        }.get(status, "")
+        if compared_value and compared_target:
+            return f"{prefix}（指标值: {compared_value}；允许区间: {compared_target}）"
+        return prefix
+
+    if "离散点" in reason:
+        prefix = {
+            "PASS": "频点符合",
+            "FAIL": "频点未命中KB点集",
+            "REVIEW": "频点需人工确认",
+            "ERROR": "频点解析失败",
+        }.get(status, "")
+        if compared_value and compared_target:
+            return f"{prefix}（频点: {compared_value}；点集: {compared_target}）"
+        return prefix
+
+    prefix = {
+        "PASS": "范围符合",
+        "FAIL": "范围不符合",
+        "REVIEW": "范围需人工确认",
+        "ERROR": "范围解析失败",
+    }.get(status, "")
+    if compared_value and compared_target:
+        target_label = "允许区间" if compared_target.startswith("[") else "要求"
+        return f"{prefix}（对比值: {compared_value}；{target_label}: {compared_target}）"
+    return prefix
+
+
+def _summarize_error_check(result: Dict[str, Any]) -> str:
+    payload = dict(result or {})
+    status = _coerce_text(payload.get("status")).upper()
+    reason = _coerce_text(payload.get("reason")).lower()
+    if not status:
+        return ""
+    if "skip" in reason:
+        return "误差项缺少证书允许误差，已跳过"
+
+    err_display = _format_scalar_or_interval(payload.get("error_value"))
+    limit_display = _format_scalar_or_interval(payload.get("limit_value"))
+    prefix = {
+        "PASS": "误差符合",
+        "FAIL": "误差超出允许误差",
+        "REVIEW": "误差需人工确认",
+        "ERROR": "误差解析失败",
+    }.get(status, "")
+    if err_display and limit_display:
+        label = "允许区间" if limit_display.startswith("[") else "允许误差"
+        return f"{prefix}（对比值: {err_display}；{label}: {limit_display}）"
+    return prefix
+
+
+def _summarize_uncertainty_check(result: Dict[str, Any]) -> str:
+    payload = dict(result or {})
+    status = _coerce_text(payload.get("status")).upper()
+    reason = _coerce_text(payload.get("reason")).lower()
+    if not status:
+        return ""
+    if "skip compare" in reason or "skipped" in reason:
+        return "不确定度按规则跳过比较"
+    if "not directly comparable" in reason or "需人工核验" in reason:
+        return "不确定度暂时无法直接比较，需人工确认"
+
+    cert_display = _coerce_text(payload.get("cert_u_display")) or _coerce_text(payload.get("cert_u"))
+    kb_display = _coerce_text(payload.get("kb_u_display")) or _coerce_text(payload.get("kb_u"))
+    prefix = {
+        "PASS": "不确定度符合",
+        "FAIL": "不确定度不满足要求",
+        "REVIEW": "不确定度需人工确认",
+        "ERROR": "不确定度解析失败",
+    }.get(status, "")
+    if cert_display and kb_display:
+        return f"{prefix}（证书U: {cert_display}；要求: {kb_display}）"
+    return prefix
+
+
+def _summarize_check_result(label: str, result: Optional[Dict[str, Any]]) -> str:
+    payload = dict(result or {})
+    status = _coerce_text(payload.get("status")).upper()
+    reason = _coerce_text(payload.get("reason")).lower()
+    if not status:
+        return ""
+
+    if label == "范围":
+        return _summarize_range_check(payload)
+
+    if label == "误差":
+        return _summarize_error_check(payload)
+
+    if label == "不确定度":
+        return _summarize_uncertainty_check(payload)
+
+    return ""
+
+
+def _summarize_source_anomaly(source_anomaly: Dict[str, Any]) -> str:
+    if not dict(source_anomaly or {}).get("detected"):
+        return ""
+    return "证书源数据前后不一致，需人工确认"
+
+
+def _summarize_semantic_ambiguity(semantic_ambiguity: Dict[str, Any]) -> str:
+    if not dict(semantic_ambiguity or {}).get("detected"):
+        return ""
+    return "证书条件不够明确，需人工确认"
+
+
+def _resolve_match_display_value(
+    selected_kb: Optional[KbCapability],
+    measure_value: str,
+    range_probe_value: str,
+) -> str:
+    probe_text = _coerce_text(range_probe_value)
+    measure_text = _coerce_text(measure_value)
+    if selected_kb and selected_kb.capability_target == "period_range" and probe_text:
+        return probe_text
+    return measure_text or probe_text
 
 
 def _normalize_merge_token(value: Any) -> str:
@@ -2471,6 +4316,152 @@ def _build_table_row_dict(
     }
 
 
+def _normalize_record_anomaly_flags(flags: Sequence[str]) -> Tuple[str, ...]:
+    normalized: List[str] = []
+    for flag in flags:
+        text = _coerce_text(flag)
+        if text and text not in normalized:
+            normalized.append(text)
+    return tuple(normalized)
+
+
+def _resolve_structured_review_reason_type(
+    *,
+    status: str,
+    anomaly_flags: Sequence[str],
+    reason: str,
+) -> str:
+    if _coerce_text(status).upper() != "REVIEW":
+        return ""
+    flags = set(_normalize_record_anomaly_flags(anomaly_flags))
+    if "kb_missing" in flags:
+        return "kb_coverage_gap"
+    if "source_anomaly" in flags:
+        return "source_field_gap"
+    if "reference_probe_ambiguity" in flags:
+        return "semantic_ambiguity"
+    if "fallback_cross_target" in flags:
+        return "semantic_ambiguity"
+    return _classify_review_reason(reason)
+
+
+def _build_evaluation_record(
+    *,
+    basis_code: str,
+    batch_label: str,
+    batch_index: int,
+    row_index: int,
+    cert_index: int,
+    param_name: str,
+    point_key: str,
+    match_value: str,
+    point_value: str,
+    status: str,
+    reason: str,
+    semantic_target: str = "",
+    semantic_subtype: str = "",
+    axis_family: str = "",
+    axis_value: str = "",
+    selected_candidate_id: str = "",
+    candidate_target: str = "",
+    candidate_primary_quantity: str = "",
+    selected_target_relation: str = "",
+    range_result: Optional[Dict[str, Any]] = None,
+    error_result: Optional[Dict[str, Any]] = None,
+    u_result: Optional[Dict[str, Any]] = None,
+    anomaly_flags: Sequence[str] = (),
+    planner_summary: Optional[Dict[str, Any]] = None,
+    semantic_auditor_summary: Optional[Dict[str, Any]] = None,
+    display_fields: Optional[Dict[str, str]] = None,
+    review_reason_type: str = "",
+) -> EvaluationRecord:
+    normalized_status = _coerce_text(status, "REVIEW") or "REVIEW"
+    normalized_reason = _coerce_text(reason)
+    normalized_flags = _normalize_record_anomaly_flags(anomaly_flags)
+    resolved_review_reason_type = review_reason_type or _resolve_structured_review_reason_type(
+        status=normalized_status,
+        anomaly_flags=normalized_flags,
+        reason=normalized_reason,
+    )
+    rendered_fields = dict(display_fields or {})
+    rendered_fields["判定"] = normalized_status
+    rendered_fields["说明"] = normalized_reason
+    return EvaluationRecord(
+        basis_code=basis_code,
+        batch_label=batch_label,
+        batch_index=batch_index,
+        row_index=row_index,
+        cert_index=cert_index,
+        param_name=param_name,
+        point_key=point_key,
+        match_value=match_value,
+        point_value=point_value,
+        status=normalized_status,
+        reason=normalized_reason,
+        semantic_target=_coerce_text(semantic_target),
+        semantic_subtype=_coerce_text(semantic_subtype),
+        axis_family=_coerce_text(axis_family),
+        axis_value=_coerce_text(axis_value),
+        selected_candidate_id=_coerce_text(selected_candidate_id),
+        candidate_target=_coerce_text(candidate_target),
+        candidate_primary_quantity=_coerce_text(candidate_primary_quantity),
+        selected_target_relation=_coerce_text(selected_target_relation),
+        range_result=dict(range_result or {}),
+        error_result=dict(error_result or {}),
+        u_result=dict(u_result or {}),
+        anomaly_flags=normalized_flags,
+        review_reason_type=resolved_review_reason_type,
+        planner_summary=dict(planner_summary or {}),
+        semantic_auditor_summary=dict(semantic_auditor_summary or {}),
+        display_fields=rendered_fields,
+    )
+
+
+def _record_to_param_check_row(record: EvaluationRecord) -> ParamCheckRow:
+    row_dict = dict(record.display_fields)
+    return ParamCheckRow(
+        basis_code=record.basis_code,
+        batch_label=record.batch_label,
+        batch_index=record.batch_index,
+        row_index=record.row_index,
+        cert_index=record.cert_index,
+        param_name=record.param_name,
+        point_key=record.point_key,
+        match_value=record.match_value,
+        point_value=record.point_value,
+        status=record.status,
+        reason=record.reason,
+        kb_code=row_dict.get("KB编号", "无"),
+        kb_item=row_dict.get("KB条目", "N/A"),
+        range_text=row_dict.get("范围", "N/A"),
+        cert_error=row_dict.get("证书误差", "N/A"),
+        limit_text=row_dict.get("允许误差", "N/A"),
+        cert_u=row_dict.get("证书U", "N/A"),
+        kb_u=row_dict.get("KB_U", "N/A"),
+        raw_row=row_dict,
+        review_reason_type=record.review_reason_type,
+        evaluation_record=record,
+    )
+
+
+def _row_evaluation_record(row: ParamCheckRow) -> Optional[EvaluationRecord]:
+    return getattr(row, "evaluation_record", None)
+
+
+def _row_review_reason_type(row: ParamCheckRow) -> str:
+    record = _row_evaluation_record(row)
+    if record is not None and record.review_reason_type:
+        return record.review_reason_type
+    return row.review_reason_type or _classify_review_reason(row.reason)
+
+
+def _row_anomaly_flags(row: ParamCheckRow) -> Tuple[str, ...]:
+    record = _row_evaluation_record(row)
+    if record is not None:
+        return record.anomaly_flags
+    return ()
+
+
 def _row_to_markdown_line(display_index: int, row: ParamCheckRow) -> str:
     values = [
         str(display_index),
@@ -2502,6 +4493,63 @@ def _render_param_rows_table(rows: List[ParamCheckRow]) -> List[str]:
     return lines
 
 
+REVIEW_REASON_LABELS = {
+    "kb_coverage_gap": "KB覆盖缺口",
+    "source_field_gap": "源字段缺口",
+    "semantic_ambiguity": "语义/选择歧义",
+    "other_review": "其他待核验",
+}
+
+
+def _normalize_review_reason_text(reason: str) -> str:
+    text = _coerce_text(reason)
+    if not text:
+        return ""
+    text = text.replace("<br>", " | ")
+    return re.sub(r"^`[^`]+`\s*", "", text).strip()
+
+
+def _classify_review_reason(reason: str) -> str:
+    text = _normalize_review_reason_text(reason).lower()
+    if not text:
+        return "other_review"
+    if any(
+        token in text
+        for token in (
+            "kb无对应参数",
+            "kb未覆盖",
+            "same basis missing kb subtype",
+            "no candidates for basis code",
+        )
+    ):
+        return "kb_coverage_gap"
+    if "missing required fields" in text:
+        return "source_field_gap"
+    if "source anomaly" in text or "parser/source anomaly" in text:
+        return "source_field_gap"
+    if any(
+        token in text
+        for token in (
+            "unknown semantic",
+            "axis extraction ambiguous",
+            "unit family mismatch",
+            "same basis but no compatible candidate",
+            "fallback period_range candidate for period_accuracy",
+            "candidate uncertainty not directly comparable",
+            "fallback cross target uncertainty comparison blocked",
+            "period_accuracy fallback to period_range candidate",
+        )
+    ):
+        return "semantic_ambiguity"
+    return "other_review"
+
+
+def _resolve_review_reason_type(status: str, reason: str) -> str:
+    if _coerce_text(status).upper() != "REVIEW":
+        return ""
+    return _classify_review_reason(reason)
+
+
 def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
     summary = {
         "pass": 0,
@@ -2510,6 +4558,9 @@ def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
         "error": 0,
         "total": len(rows),
         "kb_missing_review": 0,
+        "field_gap_review": 0,
+        "semantic_review": 0,
+        "other_review": 0,
         "real_fail": 0,
     }
     for row in rows:
@@ -2524,8 +4575,15 @@ def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
             summary["error"] += 1
         else:
             summary["review"] += 1
-            if "KB无对应参数" in note or "KB未覆盖" in note:
+            reason_type = _row_review_reason_type(row)
+            if reason_type == "kb_coverage_gap":
                 summary["kb_missing_review"] += 1
+            elif reason_type == "source_field_gap":
+                summary["field_gap_review"] += 1
+            elif reason_type == "semantic_ambiguity":
+                summary["semantic_review"] += 1
+            else:
+                summary["other_review"] += 1
     return summary
 
 
@@ -2546,6 +4604,9 @@ def _render_summary_lines(
         lines.append(f"- **错误(ERROR)**: {summary['error']} 个测量点")
     lines.append(f"- **总数**: {summary['total']} 个测量点")
     lines.append(f"- **KB未覆盖型待人工核验**: {summary['kb_missing_review']} 个测量点")
+    lines.append(f"- **源字段缺口型待人工核验**: {summary['field_gap_review']} 个测量点")
+    lines.append(f"- **语义/选择歧义型待人工核验**: {summary['semantic_review']} 个测量点")
+    lines.append(f"- **其他待人工核验**: {summary['other_review']} 个测量点")
     lines.append(f"- **真实核验失败**: {summary['real_fail']} 个测量点")
     pending = max(total_expected - summary["total"], 0)
     if pending > 0:
@@ -2638,35 +4699,28 @@ def _build_error_rows_for_params(
             status="ERROR",
             reason=row_reason,
         )
-        rows.append(
-            ParamCheckRow(
-                basis_code=basis_code,
-                batch_label=batch_label,
-                batch_index=batch_index,
-                row_index=row_index,
-                cert_index=int(param.get("__cert_index", row_index) or row_index),
-                param_name=param_name,
-                point_key=_build_point_key(
-                    param=param,
-                    param_name=param_name,
-                    match_value=row_dict["证书匹配项"],
-                    point_value=point_value,
-                    measure_value=match_value,
-                ),
-                match_value=row_dict["证书匹配项"],
-                point_value=point_value,
-                status="ERROR",
-                reason=row_reason,
-                kb_code="无",
-                kb_item="N/A",
-                range_text="N/A",
-                cert_error=cert_error,
-                limit_text=limit_text,
-                cert_u=cert_u,
-                kb_u="N/A",
-                raw_row=row_dict,
-            )
+        point_key = _build_point_key(
+            param=param,
+            param_name=param_name,
+            match_value=row_dict["证书匹配项"],
+            point_value=point_value,
+            measure_value=match_value,
         )
+        record = _build_evaluation_record(
+            basis_code=basis_code,
+            batch_label=batch_label,
+            batch_index=batch_index,
+            row_index=row_index,
+            cert_index=int(param.get("__cert_index", row_index) or row_index),
+            param_name=param_name,
+            point_key=point_key,
+            match_value=row_dict["证书匹配项"],
+            point_value=point_value,
+            status="ERROR",
+            reason=row_reason,
+            display_fields=row_dict,
+        )
+        rows.append(_record_to_param_check_row(record))
     return rows
 
 
@@ -2703,35 +4757,29 @@ def _build_review_rows_for_params(
             status="REVIEW",
             reason=row_reason,
         )
-        rows.append(
-            ParamCheckRow(
-                basis_code=basis_code,
-                batch_label=batch_label,
-                batch_index=batch_index,
-                row_index=row_index,
-                cert_index=int(param.get("__cert_index", row_index) or row_index),
-                param_name=param_name,
-                point_key=_build_point_key(
-                    param=param,
-                    param_name=param_name,
-                    match_value=row_dict["证书匹配项"],
-                    point_value=point_value,
-                    measure_value=match_value,
-                ),
-                match_value=row_dict["证书匹配项"],
-                point_value=point_value,
-                status="REVIEW",
-                reason=row_reason,
-                kb_code="无",
-                kb_item="N/A",
-                range_text="N/A",
-                cert_error=cert_error,
-                limit_text=limit_text,
-                cert_u=cert_u,
-                kb_u="N/A",
-                raw_row=row_dict,
-            )
+        point_key = _build_point_key(
+            param=param,
+            param_name=param_name,
+            match_value=row_dict["证书匹配项"],
+            point_value=point_value,
+            measure_value=match_value,
         )
+        record = _build_evaluation_record(
+            basis_code=basis_code,
+            batch_label=batch_label,
+            batch_index=batch_index,
+            row_index=row_index,
+            cert_index=int(param.get("__cert_index", row_index) or row_index),
+            param_name=param_name,
+            point_key=point_key,
+            match_value=row_dict["证书匹配项"],
+            point_value=point_value,
+            status="REVIEW",
+            reason=row_reason,
+            anomaly_flags=("kb_missing",),
+            display_fields=row_dict,
+        )
+        rows.append(_record_to_param_check_row(record))
     return rows
 
 
@@ -2741,18 +4789,24 @@ def _build_merged_reason(rows: List[ParamCheckRow], final_status: str, final_rat
 
     if final_status == "REVIEW":
         review_notes: List[str] = []
+        review_types: Dict[str, int] = {}
 
         for row in rows:
             if _coerce_text(row.status).upper() != "REVIEW":
                 continue
-            reason_text = _coerce_text(row.reason)
+            reason_text = _simplify_review_reason_text(row.reason)
             if not reason_text:
                 continue
-            reason_text = reason_text.replace("<br>", " | ")
-            reason_text = re.sub(r"^`[^`]+`\s*", "", reason_text).strip()
-            if len(reason_text) > 240:
-                reason_text = reason_text[:240].rstrip() + "..."
+            reason_type = _row_review_reason_type(row)
+            review_types[reason_type] = review_types.get(reason_type, 0) + 1
             review_notes.append(f"{row.basis_code}:{reason_text}")
+
+        if review_types:
+            type_summary = "；".join(
+                f"{REVIEW_REASON_LABELS.get(reason_type, reason_type)}:{count}"
+                for reason_type, count in sorted(review_types.items(), key=lambda item: item[0])
+            )
+            lines.append(f"`REVIEW分类` {type_summary}")
 
         if review_notes:
             # 只在 REVIEW 场景展开原始原因，便于人工复核时直接定位根因。
@@ -2797,30 +4851,53 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
         merged_row_dict = dict(representative.raw_row)
         merged_row_dict["判定"] = final_status
         merged_row_dict["说明"] = merged_reason
-
-        merged_rows.append(
-            ParamCheckRow(
-                basis_code="MERGED",
-                batch_label=representative.param_name,
-                batch_index=representative.batch_index,
-                row_index=representative.row_index,
-                cert_index=representative.cert_index,
-                param_name=representative.param_name,
-                point_key=point_key,
-                match_value=representative.match_value,
-                point_value=representative.point_value,
-                status=final_status,
-                reason=merged_reason,
-                kb_code=representative.kb_code,
-                kb_item=representative.kb_item,
-                range_text=representative.range_text,
-                cert_error=representative.cert_error,
-                limit_text=representative.limit_text,
-                cert_u=representative.cert_u,
-                kb_u=representative.kb_u,
-                raw_row=merged_row_dict,
-            )
+        merged_review_reason_type = ""
+        if final_status == "REVIEW":
+            review_types = {
+                _row_review_reason_type(row)
+                for row in ordered_rows
+                if _coerce_text(row.status).upper() == "REVIEW"
+            }
+            review_types.discard("")
+            if len(review_types) == 1:
+                merged_review_reason_type = next(iter(review_types))
+            elif len(review_types) > 1:
+                merged_review_reason_type = "other_review"
+        representative_record = _row_evaluation_record(representative)
+        anomaly_flags = sorted(
+            {
+                flag
+                for row in ordered_rows
+                for flag in _row_anomaly_flags(row)
+            }
         )
+        merged_record = _build_evaluation_record(
+            basis_code="MERGED",
+            batch_label=representative.param_name,
+            batch_index=representative.batch_index,
+            row_index=representative.row_index,
+            cert_index=representative.cert_index,
+            param_name=representative.param_name,
+            point_key=point_key,
+            match_value=representative.match_value,
+            point_value=representative.point_value,
+            status=final_status,
+            reason=merged_reason,
+            semantic_target=getattr(representative_record, "semantic_target", ""),
+            semantic_subtype=getattr(representative_record, "semantic_subtype", ""),
+            axis_family=getattr(representative_record, "axis_family", ""),
+            axis_value=getattr(representative_record, "axis_value", ""),
+            selected_candidate_id=getattr(representative_record, "selected_candidate_id", ""),
+            candidate_target=getattr(representative_record, "candidate_target", ""),
+            candidate_primary_quantity=getattr(representative_record, "candidate_primary_quantity", ""),
+            selected_target_relation=getattr(representative_record, "selected_target_relation", ""),
+            anomaly_flags=anomaly_flags,
+            planner_summary=getattr(representative_record, "planner_summary", {}),
+            semantic_auditor_summary=getattr(representative_record, "semantic_auditor_summary", {}),
+            display_fields=merged_row_dict,
+            review_reason_type=merged_review_reason_type,
+        )
+        merged_rows.append(_record_to_param_check_row(merged_record))
 
     return sorted(merged_rows, key=lambda item: (item.cert_index, item.param_name, item.point_key))
 
@@ -2893,7 +4970,9 @@ def collect_certificate_params(cert_root: Dict[str, Any]) -> List[Dict[str, Any]
                 point = {
                     "param_name": param_name,
                     "项目名称": project_name,
+                    "schema_version": row.get("schema_version"),
                     "__normalized_fields": row.get("__normalized_fields", {}) if isinstance(row.get("__normalized_fields"), dict) else {},
+                    "__parameter_contract": row.get("__parameter_contract", {}) if isinstance(row.get("__parameter_contract"), dict) else {},
                     "__parser_meta": row.get("__parser_meta", {}) if isinstance(row.get("__parser_meta"), dict) else {},
                 }
                 point.update(detail)
@@ -3039,6 +5118,9 @@ def _summarize_table_statuses(table_lines: List[str]) -> Dict[str, int]:
         "total": 0,
         "kb_missing_fail": 0,
         "kb_missing_review": 0,
+        "field_gap_review": 0,
+        "semantic_review": 0,
+        "other_review": 0,
         "real_fail": 0,
         "review": 0,
     }
@@ -3083,16 +5165,25 @@ def _summarize_table_statuses(table_lines: List[str]) -> Dict[str, int]:
             if "PASS" in judge:
                 result["pass"] += 1
             elif "FAIL" in judge:
-                if "KB无对应参数" in note or "KB未覆盖" in note:
+                reason_type = _classify_review_reason(note)
+                if reason_type == "kb_coverage_gap":
                     result["review"] += 1
+                    result["kb_missing_fail"] += 1
                     result["kb_missing_review"] += 1
                 else:
                     result["fail"] += 1
                     result["real_fail"] += 1
             elif "REVIEW" in judge:
                 result["review"] += 1
-                if "KB无对应参数" in note or "KB未覆盖" in note:
+                reason_type = _classify_review_reason(note)
+                if reason_type == "kb_coverage_gap":
                     result["kb_missing_review"] += 1
+                elif reason_type == "source_field_gap":
+                    result["field_gap_review"] += 1
+                elif reason_type == "semantic_ambiguity":
+                    result["semantic_review"] += 1
+                else:
+                    result["other_review"] += 1
             continue
         if in_table and not line.strip().startswith("|"):
             in_table = False
@@ -3108,6 +5199,7 @@ def run_agentic_batch(
     criterion: str,
     cfg: Any,
     batch_index: int,
+    semantic_auditor_budget: Optional[LLMAuditorBudget] = None,
 ) -> BatchExecutionResult:
     """
     运行单个批次的 Agentic 核验
@@ -3151,6 +5243,10 @@ def run_agentic_batch(
             if part
         ).strip()
         reference_point_hz = _extract_frequency_hz_from_text(selection_context) if _is_reference_frequency_param(param_name, selection_context, cert_u) else None
+        range_result: Dict[str, Any] = {}
+        error_result: Dict[str, Any] = {}
+        u_result: Dict[str, Any] = {}
+        anomaly_flags: List[str] = []
 
         # 选择依据
         selection_result = None
@@ -3166,6 +5262,8 @@ def run_agentic_batch(
                 reference_value=reference_val,
                 error_value=error_val,
                 point_value=point_value if point_value != "N/A" else "",
+                parameter_contract=_get_parameter_contract(param),
+                parser_meta=_get_parser_meta(param),
             )
             selected_candidate = selection_result.selected_candidate
             selected_kb = selection_result.selected[0] if selection_result.selected else None
@@ -3232,49 +5330,19 @@ def run_agentic_batch(
                 )
                 selected_candidate = None
 
-        if selected_kb:
-            kb_source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
-            kb_range = _coerce_text(kb_source.get("measure_range_text")) or "N/A"
-            kb_error = _extract_kb_error_limit(kb_source)
-            kb_u = _format_uncertainty_text(kb_source.get("uncertainty"))
-            kb_code = _coerce_text(kb_source.get("file_code"), "N/A") or "N/A"
-            kb_measured = _format_kb_measured_display(
-                kb_source.get("measured"),
-                kb_range,
-                selected_kb.capability_target if selected_kb else "",
-            )
-            display_limit = _extract_param_limit_value(param) or kb_error
-            limit_for_check = display_limit
-            range_probe_value = _resolve_range_probe_value(selected_kb, measure_val, error_val)
-            uncertainty_probe_value = _resolve_uncertainty_probe_value(param, measure_val, error_val)
+        input_sensitivity_override = _resolve_input_sensitivity_business_override(
+            param_name=param_name,
+            selection_result=selection_result,
+            measure_val=measure_val or condition_text or point_text,
+            cert_u=cert_u,
+            error_val=error_val,
+            limit_val=_extract_param_limit_value(param),
+        )
 
-            # 验证
-            if _is_input_sensitivity_match_item(kb_measured, kb_range):
-                range_result = _verify_input_sensitivity_composite_range(
-                    measure_val,
-                    error_val,
-                    kb_range,
-                )
-            else:
-                range_result = json.loads(verify_range_logic(range_probe_value, kb_range, selected_candidate=selected_candidate))
-            error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
-            u_result = json.loads(verify_uncertainty_logic(uncertainty_probe_value, cert_u, kb_u))
-
-            # 综合判定
-            statuses = {
-                range_result.get("status"),
-                error_result.get("status"),
-                u_result.get("status"),
-            }
-            if "FAIL" in statuses:
-                status = "FAIL"
-            elif "REVIEW" in statuses:
-                status = "REVIEW"
-            else:
-                status = "PASS"
-
+        if input_sensitivity_override is not None:
+            override_status, override_reason = input_sensitivity_override
             notes = []
-            cert_point = selection_result.cert_point if selection_result is not None else None
+            cert_point = getattr(selection_result, "cert_point", None) if selection_result is not None else None
             if cert_point is not None:
                 notes.append(f"`semantic_target` {getattr(cert_point, 'semantic_target', 'unknown') or 'unknown'}")
                 notes.append(f"`axis_family` {getattr(cert_point, 'axis_family', 'N/A') or 'N/A'}")
@@ -3285,40 +5353,138 @@ def run_agentic_batch(
                         getattr(cert_point, "axis_family", None),
                     )
                 )
-            if selected_candidate is not None:
-                notes.append(f"`selected_candidate_id` {selected_candidate.candidate_id}")
-                notes.append(f"`原始KB范围` {kb_range}")
-                axis_value_label, axis_band_label = _audit_axis_labels_for_candidate(selected_candidate)
-                notes.append(
-                    axis_value_label
-                    + _format_cert_axis_for_candidate(
-                        selected_candidate,
-                        measure_val,
-                        reference_val,
-                        point_value,
-                        selection_context,
-                    )
-                )
-                if reference_val and reference_val != measure_val:
-                    notes.append(f"`参考值` {_coerce_text(reference_val)}")
-                notes.append(
-                    f"{axis_band_label}{_format_candidate_band_summary(selected_candidate)}"
-                )
-            if range_result.get("reason"):
-                notes.append(f"`范围判定` {range_result.get('reason')}")
-            if error_result.get("reason"):
-                notes.append(f"`误差判定` {error_result.get('reason')}")
-            if uncertainty_probe_value and uncertainty_probe_value != measure_val:
-                notes.append(f"`不确定度基准` 解析器标记 unit_inherited，按结果列 {uncertainty_probe_value} 核验")
-            if u_result.get("reason"):
-                notes.append(f"`不确定度判定` {u_result.get('reason')}")
-            if u_result.get("conversion_summary"):
-                notes.append(f"`不确定度换算` {u_result.get('conversion_summary')}")
+            notes.append(f"`业务规则` {override_reason}")
             if planner_note:
                 notes.append(planner_note)
+            row_dict = _build_table_row_dict(
+                point_value=point_value,
+                param_name=param_name,
+                condition_text=condition_text,
+                kb_code="无",
+                kb_item="N/A",
+                match_value=_coerce_text(measure_val or condition_text, "N/A") or "N/A",
+                range_text="N/A",
+                cert_error=_coerce_text(error_val, "N/A") or "N/A",
+                limit_text=_extract_param_limit_value(param) or "N/A",
+                cert_u=cert_u or "N/A",
+                kb_u="N/A",
+                status=override_status,
+                reason=_format_explanation_block(notes),
+            )
+        elif selected_kb:
+            evaluation = _evaluate_selected_kb_results(
+                selection_result=selection_result,
+                selected_candidate=selected_candidate,
+                selected_kb=selected_kb,
+                param=param,
+                measure_val=measure_val,
+                reference_val=reference_val,
+                error_val=error_val,
+                cert_u=cert_u,
+            )
+            kb_source = evaluation["kb_source"]
+            kb_range = evaluation["kb_range"]
+            kb_u = evaluation["kb_u"]
+            kb_code = evaluation["kb_code"]
+            kb_measured = evaluation["kb_measured"]
+            display_limit = evaluation["display_limit"]
+            range_probe_value = evaluation["range_probe_value"]
+            uncertainty_probe_value = evaluation["uncertainty_probe_value"]
+            uncertainty_gate = evaluation["uncertainty_gate"]
+            source_anomaly = evaluation["source_anomaly"]
+            semantic_ambiguity = evaluation["semantic_ambiguity"]
+            range_result = evaluation["range_result"]
+            error_result = evaluation["error_result"]
+            u_result = evaluation["u_result"]
 
-            match_value = _coerce_text(measure_val, "N/A") or "N/A"
-            explanation = _format_explanation_block(notes)
+            semantic_auditor_execution = _run_parameter_semantic_auditor(
+                llm_client=client,
+                llm_client_error=llm_client_error,
+                cfg=cfg,
+                criterion=criterion,
+                batch_index=batch_index,
+                param=param,
+                param_name=param_name,
+                selection_result=selection_result,
+                parser_meta=parser_meta,
+                normalized_fields=normalized_fields,
+                point_blob=point_text,
+                selection_context=active_selection_context,
+                selected_kb=selected_kb,
+                kb_items=kb_items,
+                measure_val=measure_val,
+                reference_val=reference_val,
+                error_val=error_val,
+                point_value=point_value,
+                range_result=range_result,
+                error_result=error_result,
+                u_result=u_result,
+                source_anomaly=source_anomaly,
+                semantic_ambiguity=semantic_ambiguity,
+                budget=semantic_auditor_budget,
+            )
+            selection_result = semantic_auditor_execution.selection_result
+            if semantic_auditor_execution.applied:
+                selected_candidate = semantic_auditor_execution.selected_candidate
+                selected_kb = semantic_auditor_execution.selected_kb
+                evaluation = _evaluate_selected_kb_results(
+                    selection_result=selection_result,
+                    selected_candidate=selected_candidate,
+                    selected_kb=selected_kb,
+                    param=param,
+                    measure_val=measure_val,
+                    reference_val=reference_val,
+                    error_val=error_val,
+                    cert_u=cert_u,
+                )
+                kb_source = evaluation["kb_source"]
+                kb_range = evaluation["kb_range"]
+                kb_u = evaluation["kb_u"]
+                kb_code = evaluation["kb_code"]
+                kb_measured = evaluation["kb_measured"]
+                display_limit = evaluation["display_limit"]
+                range_probe_value = evaluation["range_probe_value"]
+                uncertainty_probe_value = evaluation["uncertainty_probe_value"]
+                uncertainty_gate = evaluation["uncertainty_gate"]
+                source_anomaly = evaluation["source_anomaly"]
+                semantic_ambiguity = evaluation["semantic_ambiguity"]
+                range_result = evaluation["range_result"]
+                error_result = evaluation["error_result"]
+                u_result = evaluation["u_result"]
+            semantic_auditor_note = semantic_auditor_execution.note
+            if semantic_auditor_execution.trace:
+                planner_traces.append(semantic_auditor_execution.trace)
+
+            # 综合判定
+            status = _resolve_selected_kb_status(
+                range_result,
+                error_result,
+                u_result,
+                source_anomaly,
+                semantic_ambiguity,
+            )
+            selected_target_relation = _coerce_text(
+                getattr(getattr(selection_result, "audit", None), "selected_target_relation", "")
+            )
+            if source_anomaly.get("detected"):
+                anomaly_flags.append("source_anomaly")
+            if semantic_ambiguity.get("detected"):
+                anomaly_flags.append("reference_probe_ambiguity")
+            if not _coerce_text(_extract_param_limit_value(param)):
+                anomaly_flags.append("missing_limit")
+            if selected_target_relation == "fallback_cross_target":
+                anomaly_flags.append("fallback_cross_target")
+
+            notes = [
+                _summarize_source_anomaly(source_anomaly),
+                _summarize_semantic_ambiguity(semantic_ambiguity),
+                _summarize_check_result("范围", range_result),
+                _summarize_check_result("误差", error_result),
+                _summarize_check_result("不确定度", u_result),
+            ]
+
+            match_value = _resolve_match_display_value(selected_kb, measure_val, range_probe_value) or "N/A"
+            explanation = _format_reason_summary(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
                 param_name=param_name,
@@ -3335,37 +5501,50 @@ def run_agentic_batch(
                 reason=explanation,
             )
         else:
-            review_reason = "KB无对应参数 -> 待人工核验"
+            review_reason = "KB无对应参数，需人工核验"
+            semantic_auditor_execution = _run_parameter_semantic_auditor(
+                llm_client=client,
+                llm_client_error=llm_client_error,
+                cfg=cfg,
+                criterion=criterion,
+                batch_index=batch_index,
+                param=param,
+                param_name=param_name,
+                selection_result=selection_result,
+                parser_meta=parser_meta,
+                normalized_fields=normalized_fields,
+                point_blob=point_text,
+                selection_context=active_selection_context,
+                selected_kb=selected_kb,
+                kb_items=kb_items,
+                measure_val=measure_val,
+                reference_val=reference_val,
+                error_val=error_val,
+                point_value=point_value,
+                range_result=None,
+                error_result=None,
+                u_result=None,
+                source_anomaly=None,
+                semantic_ambiguity=None,
+                budget=semantic_auditor_budget,
+            )
+            selection_result = semantic_auditor_execution.selection_result
+            semantic_auditor_note = semantic_auditor_execution.note
+            if semantic_auditor_execution.trace:
+                planner_traces.append(semantic_auditor_execution.trace)
             try:
                 audit = selection_result.audit
                 cert_point = selection_result.cert_point if selection_result is not None else None
                 reason_parts = []
-                if cert_point is not None:
-                    reason_parts.append(f"`semantic_target` {getattr(cert_point, 'semantic_target', 'unknown') or 'unknown'}")
-                    reason_parts.append(f"`axis_family` {getattr(cert_point, 'axis_family', 'N/A') or 'N/A'}")
-                    reason_parts.append(
-                        "`axis_value` "
-                        + _format_normalized_axis_value(
-                            getattr(cert_point, "axis_value", None),
-                            getattr(cert_point, "axis_family", None),
-                        )
-                    )
-                    if getattr(cert_point, "normalization_notes", None):
-                        reason_parts.append(
-                            "`归一化诊断` " + "; ".join(getattr(cert_point, "normalization_notes"))
-                        )
                 if audit.rationale:
-                    reason_parts.append(f"`待人工核验` {audit.rationale}")
-                if audit.basis_candidates:
-                    reason_parts.append(f"`同规程候选` {', '.join(audit.basis_candidates[:5])}")
-                if audit.ranked_candidates:
-                    reason_parts.append(f"`排序候选` {', '.join(audit.ranked_candidates[:5])}")
-                if planner_note:
-                    reason_parts.append(planner_note)
+                    reason_parts.append(_simplify_review_reason_text(audit.rationale))
+                elif cert_point is not None and getattr(cert_point, "normalization_notes", None):
+                    reason_parts.append("参数归一化后仍无法稳定匹配，需人工核验")
                 if reason_parts:
-                    review_reason = _format_explanation_block(reason_parts)
+                    review_reason = _format_reason_summary(reason_parts)
             except Exception:
                 pass
+            anomaly_flags.append("kb_missing")
             row_dict = _build_table_row_dict(
                 point_value=point_value,
                 param_name=param_name,
@@ -3379,7 +5558,7 @@ def run_agentic_batch(
                 cert_u=cert_u or "N/A",
                 kb_u="N/A",
                 status="REVIEW",
-                reason=_format_explanation_block([review_reason]),
+                reason=_format_reason_summary([review_reason]),
             )
 
         planner_summary = dict(getattr(getattr(selection_result, "audit", None), "planner_summary", {}) or {})
@@ -3392,38 +5571,84 @@ def run_agentic_batch(
                     "planner_candidate_ids": list(planner_summary.get("planner_candidate_ids") or []),
                     "planner_confidence": planner_summary.get("planner_confidence"),
                     "planner_reason": _coerce_text(planner_summary.get("planner_reason"), ""),
+                    "planner_takeover_score": planner_summary.get("planner_takeover_score"),
+                    "planner_takeover_threshold": planner_summary.get("planner_takeover_threshold"),
+                    "planner_parser_risk": _coerce_text(planner_summary.get("planner_parser_risk"), ""),
+                    "planner_takeover_basis": _coerce_text(
+                        planner_summary.get("planner_takeover_basis"),
+                        "deterministic_retained",
+                    ),
                 }
             )
 
-        rows.append(
-            ParamCheckRow(
-                basis_code=criterion,
-                batch_label=f"Batch {batch_index}",
-                batch_index=batch_index,
-                row_index=idx,
-                cert_index=int(param.get("__cert_index", idx) or idx),
-                param_name=param_name,
-                point_key=_build_point_key(
-                    param=param,
-                    param_name=param_name,
-                    match_value=row_dict["证书匹配项"],
-                    point_value=point_value,
-                    measure_value=measure_val,
-                ),
-                match_value=row_dict["证书匹配项"],
-                point_value=point_value,
-                status=row_dict["判定"],
-                reason=row_dict["说明"],
-                kb_code=row_dict["KB编号"],
-                kb_item=row_dict["KB条目"],
-                range_text=row_dict["范围"],
-                cert_error=row_dict["证书误差"],
-                limit_text=row_dict["允许误差"],
-                cert_u=row_dict["证书U"],
-                kb_u=row_dict["KB_U"],
-                raw_row=row_dict,
+        semantic_auditor_summary = dict(getattr(getattr(selection_result, "audit", None), "semantic_auditor_summary", {}) or {})
+        if semantic_auditor_summary:
+            row_dict.update(
+                {
+                    "semantic_auditor_mode": _coerce_text(semantic_auditor_summary.get("semantic_auditor_mode"), "shadow") or "shadow",
+                    "semantic_auditor_triggered": True,
+                    "semantic_auditor_reason": _coerce_text(semantic_auditor_summary.get("semantic_auditor_reason"), ""),
+                    "semantic_auditor_confidence": semantic_auditor_summary.get("semantic_auditor_confidence"),
+                    "semantic_auditor_suggested_target": _coerce_text(semantic_auditor_summary.get("semantic_auditor_suggested_target"), ""),
+                    "semantic_auditor_issue_type": _coerce_text(semantic_auditor_summary.get("semantic_auditor_issue_type"), ""),
+                    "semantic_auditor_takeover_basis": _coerce_text(semantic_auditor_summary.get("semantic_auditor_takeover_basis"), "shadow_retained") or "shadow_retained",
+                    "semantic_auditor_replay_selected_candidate_id": _coerce_text(semantic_auditor_summary.get("semantic_auditor_replay_selected_candidate_id"), ""),
+                    "semantic_auditor_replay_rationale": _coerce_text(semantic_auditor_summary.get("semantic_auditor_replay_rationale"), ""),
+                }
             )
+
+        cert_point = getattr(selection_result, "cert_point", None) if selection_result is not None else None
+        point_key = _build_point_key(
+            param=param,
+            param_name=param_name,
+            match_value=row_dict["证书匹配项"],
+            point_value=point_value,
+            measure_value=measure_val,
         )
+        evaluation_record = _build_evaluation_record(
+            basis_code=criterion,
+            batch_label=f"Batch {batch_index}",
+            batch_index=batch_index,
+            row_index=idx,
+            cert_index=int(param.get("__cert_index", idx) or idx),
+            param_name=param_name,
+            point_key=point_key,
+            match_value=row_dict["证书匹配项"],
+            point_value=point_value,
+            status=row_dict["判定"],
+            reason=row_dict["说明"],
+            semantic_target=_coerce_text(getattr(cert_point, "semantic_target", "")),
+            semantic_subtype=_coerce_text(getattr(cert_point, "semantic_subtype", "")),
+            axis_family=_coerce_text(getattr(cert_point, "axis_family", "")),
+            axis_value=(
+                _format_normalized_axis_value(
+                    getattr(cert_point, "axis_value", None),
+                    getattr(cert_point, "axis_family", None),
+                )
+                if cert_point is not None
+                else ""
+            ),
+            selected_candidate_id=_coerce_text(getattr(selected_candidate, "candidate_id", "")),
+            candidate_target=_coerce_text(
+                getattr(selected_candidate, "capability_target", "")
+                or getattr(selected_kb, "capability_target", "")
+            ),
+            candidate_primary_quantity=_coerce_text(
+                getattr(selected_candidate, "primary_quantity", "")
+                or getattr(selected_kb, "primary_quantity", "")
+            ),
+            selected_target_relation=_coerce_text(
+                getattr(getattr(selection_result, "audit", None), "selected_target_relation", "")
+            ),
+            range_result=range_result,
+            error_result=error_result,
+            u_result=u_result,
+            anomaly_flags=anomaly_flags,
+            planner_summary=planner_summary,
+            semantic_auditor_summary=semantic_auditor_summary,
+            display_fields=row_dict,
+        )
+        rows.append(_record_to_param_check_row(evaluation_record))
         report.add_section(_row_to_markdown_line(idx, rows[-1]))
 
     return BatchExecutionResult(markdown=report.render(), rows=rows, planner_traces=planner_traces)
@@ -3542,6 +5767,9 @@ def check_parameters(
     basis_audit_sections: List[str] = []
     all_basis_rows: List[ParamCheckRow] = []
     all_planner_traces: List[Dict[str, Any]] = []
+    semantic_auditor_budget = LLMAuditorBudget(
+        max_calls=parameter_semantic_auditor_max_calls(cfg)
+    )
 
     def _append_audit_section(section_text: str) -> None:
         basis_audit_sections.append(section_text)
@@ -3832,6 +6060,7 @@ def check_parameters(
                     criterion,
                     cfg,
                     idx + 1,
+                    semantic_auditor_budget,
                 )
                 future_to_context[future] = (idx + 1, batch)
 

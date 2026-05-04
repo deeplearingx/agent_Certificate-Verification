@@ -7,8 +7,9 @@ PDF -> Markdown graph node.
 from pathlib import Path
 from typing import Optional
 
+from langchain_app.checks.integrity import build_non_cnas_skip_report, normalize, normalize_cnas_flag
 from langchain_app.graph.state import VerificationState
-from langchain_app.services.parsing import pdf_to_md_first_step
+from langchain_app.services.parsing import pdf_to_md_first_step, probe_pdf_header_meta
 
 
 def parse_pdf_node(state: VerificationState) -> VerificationState:
@@ -23,6 +24,25 @@ def parse_pdf_node(state: VerificationState) -> VerificationState:
 
     try:
         pdf_path = Path(state.source_pdf_path)
+        preflight_meta = probe_pdf_header_meta(pdf_path, state.config, hooks=state.hooks, lang="ch")
+        if preflight_meta:
+            preflight_is_cnas = normalize_cnas_flag(preflight_meta)
+            if preflight_is_cnas not in ["是", "Yes", "TRUE"]:
+                cert_no = normalize(preflight_meta.get("证书编号"))
+                state.add_report_section(
+                    build_non_cnas_skip_report(
+                        source_name=pdf_path.name,
+                        cert_no=cert_no,
+                        is_cnas=preflight_is_cnas,
+                    )
+                )
+                state.emit_status("Processing [0/7]: PDF -> MD (非CNAS跳过)")
+                state.emit_warning("从 PDF 页眉识别为非 CNAS，跳过当前文件后续核验")
+                state.should_stop = True
+                state.set_progress(0.1, "非CNAS跳过")
+                state.add_log("PDF页眉预判为非CNAS，直接跳过")
+                return state
+
         md_path = pdf_to_md_first_step(
             pdf_path=pdf_path,
             config=state.config,

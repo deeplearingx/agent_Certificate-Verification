@@ -75,8 +75,8 @@ config = config.with_overrides(temperature=0.2)
 # 确保目录存在
 config = config.ensure_directories()
 
-# 转换为运行时命名空间
-runtime_cfg = config.to_runtime_namespace()
+# 兼容旧入口时才转换为运行时命名空间
+legacy_runtime_cfg = config.to_runtime_namespace()
 ```
 
 ### 2. LLM 客户端 (`core/llm_client.py`)
@@ -301,11 +301,11 @@ cp .env.example .env
 无需修改原始项目文件，只需使用 langchain_app/ 中的代码即可。
 
 ```python
-# 原始代码：
+# 兼容旧导入（仍可用，但只是兼容层）：
 from config.settings import get_app_config
 from core.pipeline import run_verification
 
-# LangChain 重构代码：
+# 推荐的 canonical 导入：
 from langchain_app.utils import get_app_config
 from langchain_app.core import run_verification
 

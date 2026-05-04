@@ -8,8 +8,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+import time
 from typing import Any, Callable, Optional
 
+from langchain_app.core.embedding_loader import load_sentence_transformer
+from langchain_app.core.report_generator import build_verification_report_header
 from langchain_app.graph import create_initial_state, run_verification_graph
 from langchain_app.services.parsing import (
     json_cache_needs_refresh as json_cache_needs_refresh_service,
@@ -67,23 +70,21 @@ class SentenceTransformerAdapter:
 
 def load_shared_embedder(model_path: str) -> Any:
     try:
-        from sentence_transformers import SentenceTransformer as _SentenceTransformer
+        import sentence_transformers  # noqa: F401
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError("sentence_transformers is required to load the shared embedder") from exc
 
     model_path_obj = Path(model_path)
     if model_path_obj.exists():
-        return SentenceTransformerAdapter(_SentenceTransformer(str(model_path_obj)))
+        return SentenceTransformerAdapter(load_sentence_transformer(str(model_path_obj)))
 
     local_models = Path(__file__).resolve().parents[2] / "models"
     if local_models.exists():
-        import os
+        return SentenceTransformerAdapter(
+            load_sentence_transformer(str(local_models), offline=True)
+        )
 
-        os.environ.setdefault("HF_HUB_OFFLINE", "1")
-        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-        return SentenceTransformerAdapter(_SentenceTransformer(str(local_models)))
-
-    return SentenceTransformerAdapter(_SentenceTransformer(model_path))
+    return SentenceTransformerAdapter(load_sentence_transformer(model_path))
 
 
 def pdf_to_md_first_step(
@@ -98,6 +99,40 @@ def pdf_to_md_first_step(
 
 def json_cache_needs_refresh(json_path: Path) -> bool:
     return json_cache_needs_refresh_service(json_path)
+
+
+def _build_fallback_report(final_state, config: AppConfig) -> Optional[str]:
+    sections = list(final_state.report_sections or [])
+    if not sections:
+        for result in (
+            final_state.integrity_result,
+            final_state.environment_result,
+            final_state.location_result,
+            final_state.cycle_result,
+            final_state.parameter_result,
+        ):
+            if result:
+                sections.append(str(result).strip())
+
+    if final_state.errors:
+        sections.append(
+            "## 流程异常\n"
+            + "\n".join(f"- {message}" for message in final_state.errors if message)
+        )
+
+    if not sections:
+        return None
+
+    report = build_verification_report_header(
+        source_name=Path(final_state.source_pdf_path).name if final_state.source_pdf_path else "",
+        verified_at=time.strftime("%Y-%m-%d %H:%M:%S"),
+        model=getattr(config, "model", ""),
+        temperature=getattr(config, "temperature", 0.0),
+        topk=getattr(config, "topk", 3),
+    )
+    for idx, section in enumerate(sections):
+        report.add_section(section, prepend_divider=idx > 0)
+    return report.render()
 
 
 def run_verification(
@@ -127,7 +162,6 @@ def run_verification(
     initial_state = create_initial_state(
         pdf_path=str(pdf_file_path),
         config=config,
-        runtime_cfg=config,
         embedder=shared_embedder,
         llm_client=shared_llm_client,
         hooks=hooks,
@@ -135,4 +169,13 @@ def run_verification(
     )
 
     final_state = run_verification_graph(initial_state)
-    return final_state.final_report or None
+    if final_state.final_report:
+        return final_state.final_report
+
+    fallback_report = _build_fallback_report(final_state, config)
+    if fallback_report:
+        hooks.emit_warning("Primary flow returned no final report; fallback report assembled")
+        final_state.final_report = fallback_report
+        return fallback_report
+
+    return None

@@ -5,8 +5,9 @@ LangGraph 状态定义
 """
 
 from typing import List, Optional, Dict, Any
-from pathlib import Path
 from pydantic import BaseModel, Field
+
+from langchain_app.utils.config import AppConfig, coerce_app_config
 
 
 class VerificationState(BaseModel):
@@ -22,8 +23,8 @@ class VerificationState(BaseModel):
     json_path: Optional[str] = Field(default=None, description="JSON解析结果路径")
 
     # ==================== 配置与运行时 ====================
-    config: Optional[Any] = Field(default=None, description="应用配置对象")
-    runtime_cfg: Optional[Any] = Field(default=None, description="运行时配置")
+    config: Optional[AppConfig] = Field(default=None, description="应用配置对象")
+    runtime_cfg: Optional[Any] = Field(default=None, description="兼容保留的旧运行时配置")
     embedder: Optional[Any] = Field(default=None, description="嵌入模型对象")
     llm_client: Optional[Any] = Field(default=None, description="LLM客户端")
     hooks: Optional[Any] = Field(default=None, description="UI hooks")
@@ -146,16 +147,20 @@ def create_initial_state(
         pdf_path: PDF文件路径（可选）
         json_path: JSON文件路径（可选）
         config: 应用配置（可选）
-        runtime_cfg: 运行时配置（可选）
+        runtime_cfg: 兼容保留的旧运行时配置（可选）
         embedder: 嵌入模型（可选）
         llm_client: LLM客户端（可选）
 
     Returns:
         VerificationState: 初始状态对象
     """
+    normalized_config: Optional[AppConfig] = None
+    if config is not None or runtime_cfg is not None:
+        normalized_config = coerce_app_config(config if config is not None else runtime_cfg)
+
     state = VerificationState(
-        config=config,
-        runtime_cfg=runtime_cfg or config,
+        config=normalized_config,
+        runtime_cfg=runtime_cfg,
         embedder=embedder,
         llm_client=llm_client,
         hooks=hooks,

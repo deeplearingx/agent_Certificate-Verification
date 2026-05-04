@@ -12,8 +12,11 @@ from typing import Any, Dict, List, Optional, Tuple, Protocol
 
 from .parser_core import parse_range_limit, parse_value_with_unit
 from .parser_domain import _parse_frequency_range, _parse_frequency_to_hz
+from .contracts import infer_contract_unit_family, infer_semantic_subtype, normalize_parameter_contract
 from .rules import (
+    AMBIGUOUS_CRYSTAL_FREQUENCY_MEASURED_ALIASES,
     FALLBACK_SCORE_RULES,
+    FREQUENCY_ACCURACY_CONTEXT_TOKENS,
     FREQUENCY_UNIT_PATTERN,
     KB_MEASURED_RULES,
     LENGTH_UNIT_PATTERN,
@@ -34,6 +37,10 @@ class ParamSemantic:
     unit_family: str
     condition_axis: Optional[str]
     uncertainty_kind: str
+    semantic_target: str = ""
+    semantic_subtype: str = ""
+    contract_confidence: float = 0.0
+    needs_disambiguation: bool = False
     features: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -45,6 +52,9 @@ class KbCapability:
     result_quantity: str
     condition_axis: Optional[str]
     uncertainty_kind: str
+    semantic_subtype: str = ""
+    unit_family: str = "unknown"
+    contract_confidence: float = 0.0
     source: Dict[str, Any] = field(default_factory=dict)
 
 
@@ -59,12 +69,18 @@ class SelectionAudit:
     selected_measured: List[str]
     rejected_measured: List[str]
     rationale: str
+    semantic_target: str = ""
+    semantic_subtype: str = ""
     selected_candidate_id: Optional[str] = None
+    used_fallback_candidate_target: bool = False
+    selected_target_relation: str = ""
     ranked_candidates: List[str] = field(default_factory=list)
     candidate_reasons: Dict[str, str] = field(default_factory=dict)
     basis_candidates: List[str] = field(default_factory=list)
     planner_trace_id: Optional[str] = None
     planner_summary: Dict[str, Any] = field(default_factory=dict)
+    semantic_auditor_trace_id: Optional[str] = None
+    semantic_auditor_summary: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -72,6 +88,8 @@ class SelectionResult:
     selected: List[KbCapability]
     audit: SelectionAudit
     selected_candidate_id: Optional[str] = None
+    used_fallback_candidate_target: bool = False
+    selected_target_relation: str = ""
     selected_candidate: Optional[Any] = None
     basis_candidates: List[Any] = field(default_factory=list)
     filtered_candidates: List[Any] = field(default_factory=list)
@@ -91,11 +109,134 @@ TIME_UNITS = re.compile(TIME_UNIT_PATTERN, re.IGNORECASE)
 VOLT_POWER_UNITS = re.compile(VOLT_POWER_UNIT_PATTERN, re.IGNORECASE)
 MOTION_UNITS = re.compile(MOTION_UNIT_PATTERN, re.IGNORECASE)
 LENGTH_UNITS = re.compile(LENGTH_UNIT_PATTERN, re.IGNORECASE)
+_REFERENCE_OSCILLATOR_FIXED_POINTS_HZ = (1e6, 2e6, 5e6, 10e6)
 
 
 def _contains_any(text: str, tokens: List[str]) -> bool:
     lowered = (text or "").lower()
     return any(token in lowered for token in tokens)
+
+
+def _extract_frequency_point_hz(text: str) -> Optional[float]:
+    raw = _structured_text(text)
+    if not raw:
+        return None
+    match = re.search(r"[-+]?\d*\.?\d+\s*(?:THz|GHz|MHz|kHz|Hz)\b", raw, flags=re.IGNORECASE)
+    if not match:
+        return None
+    return _parse_frequency_to_hz(match.group(0))
+
+
+def _is_reference_oscillator_fixed_point(text: str) -> bool:
+    value_hz = _extract_frequency_point_hz(text)
+    if value_hz is None:
+        return False
+    for fixed_point in _REFERENCE_OSCILLATOR_FIXED_POINTS_HZ:
+        tol = max(abs(fixed_point) * 1e-12, 1e-6)
+        if abs(value_hz - fixed_point) <= tol:
+            return True
+    return False
+
+
+def _looks_like_relative_frequency_accuracy_context(
+    *,
+    param_name: str,
+    point_text: str,
+    cert_u: str,
+    structured_fields: Optional[Dict[str, Any]] = None,
+) -> bool:
+    title_text = " | ".join(part for part in (_structured_text(param_name), _structured_text(point_text)) if part).lower()
+    if not _contains_any(title_text, ["频率准确度", "frequency accuracy"]):
+        return False
+    if _contains_any(title_text, ["频率误差", "frequency error", "频率测量误差", "frequency measurement error"]):
+        return False
+    normalized = {
+        key: _structured_text(value)
+        for key, value in (structured_fields or {}).items()
+        if _structured_text(value)
+    }
+    error_text = normalized.get("error_value", "")
+    if not error_text:
+        return False
+    if FREQ_UNITS.search(error_text) or FREQ_UNITS.search(_structured_text(cert_u)):
+        return False
+    limit_text = normalized.get("limit_value", "")
+    if limit_text and FREQ_UNITS.search(limit_text):
+        return False
+    return any(
+        _is_reference_oscillator_fixed_point(value)
+        for value in (
+            normalized.get("nominal_value", ""),
+            normalized.get("reference_value", ""),
+            normalized.get("measure_value", ""),
+            point_text,
+        )
+    )
+
+
+def _resolve_condition_axis_from_context(
+    *,
+    semantic_target: str,
+    explicit_axis: Optional[str],
+    section_label: str = "",
+    point_text: str = "",
+    structured_fields: Optional[Dict[str, Any]] = None,
+    parameter_contract: Optional[Dict[str, Any]] = None,
+) -> Optional[str]:
+    axis_text = _structured_text(explicit_axis).lower()
+    if axis_text:
+        if _contains_any(axis_text, ["frequency", "freq", "频率", "carrier", "offset"]):
+            return "frequency_band"
+        if _contains_any(axis_text, ["period", "time", "interval", "周期", "时间"]):
+            return "period_band"
+        if _contains_any(axis_text, ["count", "计数"]):
+            return "count_axis"
+
+    contract = normalize_parameter_contract(parameter_contract or {})
+    condition_value = _structured_text(contract.get("condition_value"))
+    if FREQ_UNITS.search(condition_value):
+        return "frequency_band"
+    if TIME_UNITS.search(condition_value):
+        return "period_band"
+
+    context_parts: List[str] = [
+        _structured_text(section_label),
+        _structured_text(point_text),
+        *[_structured_text(value) for value in (structured_fields or {}).values()],
+    ]
+    context_text = " | ".join(part for part in context_parts if part)
+    if FREQ_UNITS.search(context_text):
+        return "frequency_band"
+    if TIME_UNITS.search(context_text):
+        return "period_band"
+
+    if semantic_target in {"frequency_accuracy", "frequency_range", "reference_oscillator"}:
+        return "frequency_band"
+    if semantic_target in {"period_accuracy", "period_range"}:
+        return "period_band"
+    return None
+
+
+def _apply_dynamic_condition_axis(
+    semantic: ParamSemantic,
+    *,
+    semantic_target: str,
+    section_label: str = "",
+    point_text: str = "",
+    structured_fields: Optional[Dict[str, Any]] = None,
+    parameter_contract: Optional[Dict[str, Any]] = None,
+) -> ParamSemantic:
+    resolved_axis = semantic.condition_axis or _resolve_condition_axis_from_context(
+        semantic_target=semantic_target,
+        explicit_axis=_structured_text((parameter_contract or {}).get("condition_axis")),
+        section_label=section_label,
+        point_text=point_text,
+        structured_fields=structured_fields,
+        parameter_contract=parameter_contract,
+    )
+    if resolved_axis == semantic.condition_axis:
+        return semantic
+    return replace(semantic, condition_axis=resolved_axis)
 
 
 def infer_uncertainty_kind(cert_u: str) -> str:
@@ -145,12 +286,16 @@ _SEMANTIC_RULE_PRIORITY = {
     "frequency_accuracy": 420,
     "period_accuracy": 420,
     "count_accuracy": 400,
+    "vswr_accuracy": 330,
+    "impedance_accuracy": 330,
     "frequency_range": 300,
     "period_range": 300,
     "power_accuracy": 280,
     "phase_noise": 260,
     "modulation_quality": 260,
+    "cnr_consistency": 258,
     "spectral_purity": 255,
+    "position_consistency": 252,
     "dynamic_range": 240,
 }
 
@@ -236,6 +381,7 @@ def _infer_unit_family_from_structured_fields(
     }
 
     families = set()
+    strong_voltage_power = False
     for value in normalized.values():
         lowered = value.lower()
         is_motion_value = bool(MOTION_UNITS.search(lowered))
@@ -255,6 +401,12 @@ def _infer_unit_family_from_structured_fields(
             families.add("time")
         if VOLT_POWER_UNITS.search(lowered):
             families.add("voltage_power")
+            if re.search(
+                r"(?:dbc/hz|db/hz|dbm|dbc\b|db\b|vpp|vrms|\b(?:uv|mv|kv|v|ua|ma|a|mw|kw|w)\b)",
+                lowered,
+                flags=re.IGNORECASE,
+            ):
+                strong_voltage_power = True
 
     if families == {"motion"}:
         return "motion"
@@ -265,6 +417,8 @@ def _infer_unit_family_from_structured_fields(
     if families == {"frequency", "voltage_power"}:
         return "voltage_power"
     if families == {"time", "voltage_power"}:
+        if not strong_voltage_power:
+            return "time"
         return "voltage_power"
     if families == {"motion", "voltage_power"}:
         return "motion"
@@ -273,6 +427,8 @@ def _infer_unit_family_from_structured_fields(
     if families == {"length", "frequency"}:
         return "length"
     if families == {"length", "voltage_power"}:
+        if not strong_voltage_power:
+            return "length"
         return "length"
     if "frequency" in families and "time" not in families:
         return "frequency"
@@ -332,6 +488,7 @@ def _build_registry_semantic(
         unit_family=unit_family,
         condition_axis=rule.get("condition_axis"),
         uncertainty_kind=infer_uncertainty_kind(cert_u),
+        semantic_target=semantic_target,
         features={
             "semantic_target": semantic_target,
             "semantic_registry_rule": semantic_target,
@@ -347,6 +504,78 @@ def _build_registry_semantic(
     )
 
 
+def build_semantic_from_target_hint(
+    *,
+    semantic_target: str,
+    section_label: str,
+    point_text: str,
+    cert_u: str,
+    structured_fields: Optional[Dict[str, Any]] = None,
+    parameter_contract: Optional[Dict[str, Any]] = None,
+    hint_confidence: float = 0.0,
+    hint_alias: str = "",
+) -> Optional[ParamSemantic]:
+    rule = SEMANTIC_RULE_REGISTRY.get(semantic_target)
+    if rule is None:
+        return None
+
+    contract = normalize_parameter_contract(parameter_contract or {})
+    contract_unit_family = _structured_text(contract.get("unit_family"))
+    explicit_unit_family = contract_unit_family if contract_unit_family else ""
+    semantic = _build_registry_semantic(
+        semantic_target=semantic_target,
+        rule=rule,
+        cert_u=cert_u,
+        unit_family=explicit_unit_family or _infer_unit_family_from_structured_fields(
+            " | ".join(
+                part for part in (
+                    _structured_text(section_label),
+                    _structured_text(point_text),
+                    _structured_text(cert_u),
+                    *[_structured_text(value) for value in (structured_fields or {}).values()],
+                ) if part
+            ),
+            structured_fields,
+        ),
+        structured_fields=structured_fields,
+    )
+    semantic = _apply_dynamic_condition_axis(
+        semantic,
+        semantic_target=semantic_target,
+        section_label=section_label,
+        point_text=point_text,
+        structured_fields=structured_fields,
+        parameter_contract=contract,
+    )
+    semantic_subtype, subtype_confidence, subtype_ambiguous = infer_semantic_subtype(
+        semantic_target,
+        section_label=section_label,
+        item_label=_structured_text(contract.get("item_label")) or _structured_text((structured_fields or {}).get("point_value")),
+        condition_axis=_structured_text(contract.get("condition_axis")),
+        condition_value=_structured_text(contract.get("condition_value")),
+        nominal_value=_structured_text(contract.get("nominal_value")),
+        reference_value=_structured_text(contract.get("reference_value")) or _structured_text((structured_fields or {}).get("reference_value")),
+        measure_value=_structured_text(contract.get("measure_value")) or _structured_text((structured_fields or {}).get("measure_value")),
+        error_value=_structured_text(contract.get("error_value")) or _structured_text((structured_fields or {}).get("error_value")),
+        unit_family=semantic.unit_family,
+    )
+    return replace(
+        semantic,
+        semantic_subtype=semantic_subtype,
+        contract_confidence=max(float(contract.get("confidence") or 0.0), subtype_confidence, float(hint_confidence or 0.0)),
+        needs_disambiguation=bool(contract.get("needs_disambiguation")) or subtype_ambiguous,
+        features={
+            **semantic.features,
+            "semantic_subtype": semantic_subtype,
+            "contract_confidence": max(float(contract.get("confidence") or 0.0), subtype_confidence, float(hint_confidence or 0.0)),
+            "needs_disambiguation": bool(contract.get("needs_disambiguation")) or subtype_ambiguous,
+            "parser_hint_target": semantic_target,
+            "parser_hint_alias": _structured_text(hint_alias),
+            "parser_hint_confidence": float(hint_confidence or 0.0),
+        },
+    )
+
+
 def _infer_semantics_from_registry(
     *,
     param_name: str,
@@ -354,6 +583,7 @@ def _infer_semantics_from_registry(
     point_text: str,
     cert_u: str,
     structured_fields: Optional[Dict[str, Any]] = None,
+    parameter_contract: Optional[Dict[str, Any]] = None,
 ) -> Optional[ParamSemantic]:
     text_parts = [
         _structured_text(section_label),
@@ -367,12 +597,45 @@ def _infer_semantics_from_registry(
             text_parts.append(text)
     combined_text = " | ".join(part for part in text_parts if part)
     lowered = combined_text.lower()
-    unit_family = _infer_unit_family_from_structured_fields(combined_text, structured_fields)
+    contract = normalize_parameter_contract(parameter_contract or {})
+    contract_unit_family = _structured_text(contract.get("unit_family"))
+    unit_family = (
+        contract_unit_family
+        if contract_unit_family and contract_unit_family != "unknown"
+        else _infer_unit_family_from_structured_fields(combined_text, structured_fields)
+    )
     normalized_fields = {
         key: _structured_text(value)
         for key, value in (structured_fields or {}).items()
         if _structured_text(value)
     }
+
+    if _looks_like_relative_frequency_accuracy_context(
+        param_name=param_name,
+        point_text=combined_text,
+        cert_u=cert_u,
+        structured_fields=normalized_fields,
+    ):
+        semantic = ParamSemantic(
+            task_intent="reference_check",
+            primary_quantity="relative_frequency",
+            unit_family="frequency",
+            condition_axis="frequency_band",
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            semantic_target="reference_oscillator",
+            semantic_subtype="relative_frequency_deviation",
+            contract_confidence=max(float(contract.get("confidence") or 0.0), 0.8),
+            needs_disambiguation=bool(contract.get("needs_disambiguation")),
+            features={
+                "semantic_target": "reference_oscillator",
+                "semantic_registry_rule": "reference_oscillator_relative_frequency_accuracy",
+                "semantic_registry_matched": True,
+                "required_fields_ok": True,
+                "normalization_notes": (),
+                "structured_fields": normalized_fields,
+            },
+        )
+        return semantic
 
     scored_candidates: List[Tuple[int, str, Dict[str, Any], Tuple[str, ...]]] = []
     for semantic_target, rule in SEMANTIC_RULE_REGISTRY.items():
@@ -408,14 +671,41 @@ def _infer_semantics_from_registry(
         unit_family=unit_family,
         structured_fields=structured_fields,
     )
+    semantic = _apply_dynamic_condition_axis(
+        semantic,
+        semantic_target=best_target,
+        section_label=section_label,
+        point_text=point_text,
+        structured_fields=structured_fields,
+        parameter_contract=contract,
+    )
+    semantic_subtype, subtype_confidence, subtype_ambiguous = infer_semantic_subtype(
+        best_target,
+        section_label=section_label,
+        item_label=_structured_text(contract.get("item_label")) or _structured_text(normalized_fields.get("point_value")),
+        condition_axis=_structured_text(contract.get("condition_axis")),
+        condition_value=_structured_text(contract.get("condition_value")),
+        nominal_value=_structured_text(contract.get("nominal_value")),
+        reference_value=_structured_text(contract.get("reference_value")) or _structured_text(normalized_fields.get("reference_value")),
+        measure_value=_structured_text(contract.get("measure_value")) or _structured_text(normalized_fields.get("measure_value")),
+        error_value=_structured_text(contract.get("error_value")) or _structured_text(normalized_fields.get("error_value")),
+        limit_value=_structured_text(contract.get("limit_value")),
+        unit_family=unit_family,
+    )
     return replace(
         semantic,
+        semantic_subtype=semantic_subtype,
+        contract_confidence=max(float(contract.get("confidence") or 0.0), subtype_confidence),
+        needs_disambiguation=bool(contract.get("needs_disambiguation")) or subtype_ambiguous,
         features={
             **semantic.features,
             "registry_match_score": best_score,
             "registry_matched_aliases": best_aliases,
             "registry_candidate_count": len(scored_candidates),
             "registry_candidate_targets": tuple(target for _, target, _, _ in scored_candidates),
+            "semantic_subtype": semantic_subtype,
+            "contract_confidence": max(float(contract.get("confidence") or 0.0), subtype_confidence),
+            "needs_disambiguation": bool(contract.get("needs_disambiguation")) or subtype_ambiguous,
         },
     )
 
@@ -427,6 +717,7 @@ def infer_param_semantics(
     *,
     structured_fields: Optional[Dict[str, Any]] = None,
     section_label: str = "",
+    parameter_contract: Optional[Dict[str, Any]] = None,
 ) -> ParamSemantic:
     """
     推断参数语义（与原始 semantic_basis_selector.py 完全一致）
@@ -437,6 +728,7 @@ def infer_param_semantics(
         point_text=point_text,
         cert_u=cert_u,
         structured_fields=structured_fields,
+        parameter_contract=parameter_contract,
     )
     if registry_semantic is not None:
         return registry_semantic
@@ -472,6 +764,29 @@ def infer_param_semantics(
             unit_family="frequency",
             condition_axis="frequency_band",
             uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+                "reference_oscillator_context": True,
+            },
+        )
+
+    if _looks_like_relative_frequency_accuracy_context(
+        param_name=param_name_text,
+        point_text=point_text,
+        cert_u=cert_u,
+        structured_fields=structured_fields,
+    ):
+        return ParamSemantic(
+            task_intent="reference_check",
+            primary_quantity="relative_frequency",
+            unit_family="frequency",
+            condition_axis="frequency_band",
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            semantic_target="reference_oscillator",
+            semantic_subtype="relative_frequency_deviation",
             features={
                 "has_reference": has_reference,
                 "has_indicated": has_indicated,
@@ -631,12 +946,72 @@ def infer_param_semantics(
             },
         )
 
+    if _contains_any(text, PARAMETER_NAME_RULES["vswr_accuracy"]):
+        return ParamSemantic(
+            task_intent="accuracy_check",
+            primary_quantity="vswr",
+            unit_family="unknown",
+            condition_axis="frequency_band" if FREQ_UNITS.search(text) else None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
+    if _contains_any(text, PARAMETER_NAME_RULES["impedance_accuracy"]):
+        return ParamSemantic(
+            task_intent="accuracy_check",
+            primary_quantity="impedance",
+            unit_family="unknown",
+            condition_axis=None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
     if _contains_any(text, PARAMETER_NAME_RULES["evm"]):
         return ParamSemantic(
             task_intent="quality_check",
             primary_quantity="modulation_quality",
             unit_family=unit_family if unit_family != "unknown" else "unknown",
             condition_axis="carrier_frequency" if FREQ_UNITS.search(text) else None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
+    if _contains_any(text, PARAMETER_NAME_RULES["cnr_consistency"]):
+        return ParamSemantic(
+            task_intent="quality_check",
+            primary_quantity="cnr_consistency",
+            unit_family="voltage_power",
+            condition_axis="frequency_band" if FREQ_UNITS.search(text) else None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
+    if _contains_any(text, PARAMETER_NAME_RULES["position_consistency"]):
+        return ParamSemantic(
+            task_intent="quality_check",
+            primary_quantity="position_consistency",
+            unit_family="length" if unit_family == "length" else "unknown",
+            condition_axis="frequency_band" if FREQ_UNITS.search(text) else None,
             uncertainty_kind=infer_uncertainty_kind(cert_u),
             features={
                 "has_reference": has_reference,
@@ -950,22 +1325,98 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
         or entry.get("error_limit_text")
         or ""
     ).strip()
+    if not u_text:
+        uncertainty = entry.get("uncertainty")
+        if isinstance(uncertainty, dict):
+            u_text = str(
+                uncertainty.get("value_display")
+                or uncertainty.get("value")
+                or uncertainty.get("text")
+                or uncertainty.get("raw")
+                or ""
+            ).strip()
+        elif uncertainty is not None:
+            u_text = str(uncertainty).strip()
     context_text = " ".join(
         part for part in [measured.lower(), measure_range_text, u_text.lower(), str(entry.get("raw", "") or "").lower()]
         if part
     )
     measured_lower = measured.lower()
     is_reference_oscillator_metric = _contains_any(measure_range_text, REFERENCE_OSCILLATOR_METRIC_TOKENS)
+    inferred_unit_family = infer_contract_unit_family([measured, measure_range_text, u_text, context_text])
 
-    if measured_lower in KB_MEASURED_RULES["reference_oscillator"]:
+    def _make_capability(
+        *,
+        capability_target: str,
+        primary_quantity: str,
+        result_quantity: str,
+        condition_axis: Optional[str],
+        unit_family: str,
+        semantic_subtype: str = "",
+    ) -> KbCapability:
+        inferred_semantic_subtype, subtype_confidence, _ = infer_semantic_subtype(
+            capability_target,
+            section_label=measured,
+            item_label=measured,
+            reference_value=measure_range_text,
+            measure_value=measure_range_text,
+            error_value=measure_range_text,
+            unit_family=unit_family,
+            candidate_text=context_text,
+            kb_mode=True,
+        )
+        if (
+            capability_target == "reference_oscillator"
+            and _contains_any(measured_lower, REFERENCE_OSCILLATOR_OBJECT_TOKENS)
+            and not _contains_any(context_text, REFERENCE_OSCILLATOR_METRIC_TOKENS)
+        ):
+            inferred_semantic_subtype = ""
+            subtype_confidence = max(float(subtype_confidence or 0.0), 0.55)
         return KbCapability(
             measured=measured,
+            capability_target=capability_target,
+            primary_quantity=primary_quantity,
+            result_quantity=result_quantity,
+            condition_axis=condition_axis,
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype=semantic_subtype or inferred_semantic_subtype,
+            unit_family=unit_family,
+            contract_confidence=subtype_confidence,
+            source=entry,
+        )
+
+    if measured_lower in AMBIGUOUS_CRYSTAL_FREQUENCY_MEASURED_ALIASES:
+        if is_reference_oscillator_metric:
+            return _make_capability(
+                capability_target="reference_oscillator",
+                primary_quantity="relative_frequency",
+                result_quantity="relative_frequency",
+                condition_axis=None,
+                unit_family="frequency",
+            )
+        if _contains_any(context_text, FREQUENCY_ACCURACY_CONTEXT_TOKENS) or _parse_frequency_range(measure_range_text):
+            return _make_capability(
+                capability_target="frequency_accuracy",
+                primary_quantity="frequency",
+                result_quantity="frequency_error_or_value",
+                condition_axis="frequency_band",
+                unit_family="frequency",
+            )
+        return _make_capability(
             capability_target="reference_oscillator",
             primary_quantity="relative_frequency",
             result_quantity="relative_frequency",
             condition_axis=None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="frequency",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["reference_oscillator"]:
+        return _make_capability(
+            capability_target="reference_oscillator",
+            primary_quantity="relative_frequency",
+            result_quantity="relative_frequency",
+            condition_axis=None,
+            unit_family="frequency",
         )
 
     if _is_count_accuracy_measured_label(measured_lower):
@@ -979,15 +1430,31 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             source=entry,
         )
 
+    if measured_lower in KB_MEASURED_RULES["vswr_accuracy"]:
+        return _make_capability(
+            capability_target="vswr_accuracy",
+            primary_quantity="vswr",
+            result_quantity="vswr",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
+            unit_family="unknown",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["impedance_accuracy"]:
+        return _make_capability(
+            capability_target="impedance_accuracy",
+            primary_quantity="impedance",
+            result_quantity="impedance",
+            condition_axis=None,
+            unit_family="unknown",
+        )
+
     if measured_lower in KB_MEASURED_RULES["frequency_range"] and is_reference_oscillator_metric:
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="reference_oscillator",
             primary_quantity="relative_frequency",
             result_quantity="relative_frequency",
             condition_axis=None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="frequency",
         )
 
     if measured_lower in KB_MEASURED_RULES["frequency_range"]:
@@ -997,6 +1464,23 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
                 capability_target="input_sensitivity",
                 primary_quantity="input_sensitivity",
                 result_quantity="input_threshold",
+                condition_axis="frequency_band",
+                uncertainty_kind=infer_uncertainty_kind(u_text),
+                source=entry,
+            )
+        # JJF2196 这类条目常用“频率 + 频段 + Urel”表达频率测量能力，
+        # 没有显式写出“准确度/误差”字样。若这里仍落到 frequency_range，
+        # deterministic selector 会把真实 accuracy 候选过早过滤掉。
+        if (
+            measured_lower in {"frequency", "频率", "棰戠巼"}
+            and str(u_text or "").strip()
+            and _parse_frequency_range(measure_range_text)
+        ):
+            return KbCapability(
+                measured=measured,
+                capability_target="frequency_accuracy",
+                primary_quantity="frequency",
+                result_quantity="frequency_error_or_value",
                 condition_axis="frequency_band",
                 uncertainty_kind=infer_uncertainty_kind(u_text),
                 source=entry,
@@ -1033,25 +1517,39 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
         )
 
     if measured_lower in KB_MEASURED_RULES["modulation_quality"]:
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="modulation_quality",
             primary_quantity="modulation_quality",
             result_quantity="evm",
             condition_axis="carrier_frequency" if FREQ_UNITS.search(measure_range_text) else None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="voltage_power",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["cnr_consistency"]:
+        return _make_capability(
+            capability_target="cnr_consistency",
+            primary_quantity="cnr_consistency",
+            result_quantity="cnr_consistency",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
+            unit_family="voltage_power",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["position_consistency"]:
+        return _make_capability(
+            capability_target="position_consistency",
+            primary_quantity="position_consistency",
+            result_quantity="position_consistency",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
+            unit_family="length",
         )
 
     if measured_lower in KB_MEASURED_RULES["dynamic_range"]:
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="dynamic_range",
             primary_quantity="dynamic_range",
             result_quantity="dynamic_range",
             condition_axis=None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family=inferred_unit_family,
         )
 
     if measured_lower in KB_MEASURED_RULES["spectral_purity"]:
@@ -1066,6 +1564,15 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
         )
 
     if measured_lower in KB_MEASURED_RULES["power_accuracy"]:
+        if measured_lower in {"power_resolution", "功率分辨力"}:
+            return _make_capability(
+                capability_target="power_accuracy",
+                primary_quantity="power",
+                result_quantity="power_value",
+                condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
+                unit_family="voltage_power",
+                semantic_subtype="power_resolution",
+            )
         power_context = " ".join(part for part in [measured_lower, context_text] if part)
         power_axis = "frequency_band" if _extract_frequency_band_hz(entry) else None
         if _contains_any(power_context, ["power deviation", "功率偏差", "偏差", "deviation", "accuracy", "准确度", "误差"]):
@@ -1084,6 +1591,7 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             result_quantity=result_quantity,
             condition_axis=power_axis,
             uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype="power_error" if result_quantity == "power_error" else "power_range",
             source=entry,
         )
 
@@ -1099,14 +1607,13 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
         )
 
     if measured_lower in {"carrier_frequency_deviation", "载波频率偏差"}:
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="frequency_accuracy",
             primary_quantity="frequency",
             result_quantity="frequency_error_or_value",
             condition_axis=None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="frequency",
+            semantic_subtype="carrier_frequency_error",
         )
 
     if measured_lower in {"reference_frequency", "参考频率", "time_base_accuracy", "时基准确度"}:
@@ -1117,93 +1624,117 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             result_quantity="frequency_error_or_value",
             condition_axis="frequency_band",
             uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype="timebase_accuracy",
             source=entry,
         )
 
     if measured_lower in {"period", "周期"}:
-        return KbCapability(
-            measured=measured,
+        if _looks_like_period_accuracy_kb_entry(
+            measured_lower=measured_lower,
+            measure_range_text=measure_range_text,
+            u_text=u_text,
+            inferred_unit_family=inferred_unit_family,
+            context_text=context_text,
+        ):
+            return _make_capability(
+                capability_target="period_accuracy",
+                primary_quantity="period",
+                result_quantity="period_error_or_value",
+                condition_axis="period_band",
+                unit_family="time",
+            )
+        if _is_time_difference_accuracy_context(context_text):
+            return _make_capability(
+                capability_target="period_accuracy",
+                primary_quantity="period",
+                result_quantity="period_error_or_value",
+                condition_axis="period_band",
+                unit_family="time",
+            )
+        return _make_capability(
             capability_target="period_range",
             primary_quantity="period",
             result_quantity="period",
             condition_axis=None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="time",
         )
 
     # 显式的时间间隔/延迟类条目，优先视为准确度能力。
     if _is_explicit_period_accuracy_measured_label(measured_lower):
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="period_accuracy",
             primary_quantity="period",
             result_quantity="period_error_or_value",
             condition_axis="period_band",
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="time",
         )
 
     if _is_pulse_period_measured_label(measured_lower):
         if _contains_any(context_text, ["accuracy", "deviation", "偏差", "误差", "准确度", "精度"]):
-            return KbCapability(
-                measured=measured,
+            return _make_capability(
                 capability_target="period_accuracy",
                 primary_quantity="period",
                 result_quantity="period_error_or_value",
                 condition_axis="period_band",
-                uncertainty_kind=infer_uncertainty_kind(u_text),
-                source=entry,
+                unit_family="time",
             )
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="period_range",
             primary_quantity="period",
             result_quantity="period",
             condition_axis="period_band",
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="time",
         )
 
     if _contains_any(measured_lower, ["延时", "延迟", "time delay", "time-delay", "time delay accuracy"]):
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="period_accuracy",
             primary_quantity="period",
             result_quantity="period_error_or_value",
             condition_axis="period_band",
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="time",
         )
 
     if measured_lower in KB_MEASURED_RULES["period_range"] or "时间间隔" in measured_lower or "time interval" in measured_lower:
-        if _contains_any(context_text, PARAMETER_NAME_RULES["period_measurement_sensitivity"] + ["sensitivity", "灵敏度", "trigger", "触发"]):
-            return KbCapability(
-                measured=measured,
-                capability_target="input_sensitivity",
-                primary_quantity="input_sensitivity",
-                result_quantity="input_threshold",
-                condition_axis="period_band",
-                uncertainty_kind=infer_uncertainty_kind(u_text),
-                source=entry,
-            )
-        if _contains_any(context_text, ["accuracy", "deviation", "偏差", "误差", "周期准确度", "周期偏差"]):
-            return KbCapability(
-                measured=measured,
+        if _is_time_difference_accuracy_context(context_text):
+            return _make_capability(
                 capability_target="period_accuracy",
                 primary_quantity="period",
                 result_quantity="period_error_or_value",
                 condition_axis="period_band",
-                uncertainty_kind=infer_uncertainty_kind(u_text),
-                source=entry,
+                unit_family="time",
             )
-        return KbCapability(
-            measured=measured,
+        if _contains_any(context_text, PARAMETER_NAME_RULES["period_measurement_sensitivity"] + ["sensitivity", "灵敏度", "trigger", "触发"]):
+            return _make_capability(
+                capability_target="input_sensitivity",
+                primary_quantity="input_sensitivity",
+                result_quantity="input_threshold",
+                condition_axis="period_band",
+                unit_family="voltage_power",
+            )
+        if (
+            _contains_any(context_text, ["accuracy", "deviation", "偏差", "误差", "周期准确度", "周期偏差"])
+            or _looks_like_period_accuracy_kb_entry(
+                measured_lower=measured_lower,
+                measure_range_text=measure_range_text,
+                u_text=u_text,
+                inferred_unit_family=inferred_unit_family,
+                context_text=context_text,
+            )
+        ):
+            return _make_capability(
+                capability_target="period_accuracy",
+                primary_quantity="period",
+                result_quantity="period_error_or_value",
+                condition_axis="period_band",
+                unit_family="time",
+            )
+        return _make_capability(
             capability_target="period_range",
             primary_quantity="period",
             result_quantity="period",
             condition_axis="period_band",
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="time",
         )
 
     if measured_lower in {"power_range", "功率范围", "鍔熺巼鑼冨洿"}:
@@ -1214,6 +1745,7 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             result_quantity="power_value",
             condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype="power_range",
             source=entry,
         )
 
@@ -1225,6 +1757,7 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             result_quantity="power_error",
             condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype="power_error",
             source=entry,
         )
 
@@ -1236,6 +1769,7 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             result_quantity="power_value",
             condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype="power_range",
             source=entry,
         )
 
@@ -1251,37 +1785,31 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
         )
 
     if measured_lower in {"error_vector_magnitude", "误差矢量幅度", "璇樊鐭㈤噺骞呭害", "evm"}:
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="modulation_quality",
             primary_quantity="modulation_quality",
             result_quantity="evm",
             condition_axis="carrier_frequency" if FREQ_UNITS.search(measure_range_text) else None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="voltage_power",
         )
 
     if measured_lower in {"power_dynamic_range", "功率动态范围", "鍔熺巼鍔ㄦ€佽寖鍥?"}:
-        return KbCapability(
-            measured=measured,
+        return _make_capability(
             capability_target="dynamic_range",
             primary_quantity="dynamic_range",
             result_quantity="dynamic_range",
             condition_axis=None,
-            uncertainty_kind=infer_uncertainty_kind(u_text),
-            source=entry,
+            unit_family="voltage_power",
         )
 
     if measured_lower in {"速度动态范围", "加速度动态范围", "加加速度动态范围", "谐波抑制", "非谐波抑制", "杂波抑制"}:
         if "动态范围" in measured_lower:
-            return KbCapability(
-                measured=measured,
+            return _make_capability(
                 capability_target="dynamic_range",
                 primary_quantity="dynamic_range",
                 result_quantity="dynamic_range",
                 condition_axis=None,
-                uncertainty_kind=infer_uncertainty_kind(u_text),
-                source=entry,
+                unit_family=inferred_unit_family,
             )
         return KbCapability(
             measured=measured,
@@ -1564,6 +2092,10 @@ def _is_explicit_period_accuracy_measured_label(measured_lower: str) -> bool:
     )
 
 
+def _is_time_difference_accuracy_context(context_text: str) -> bool:
+    return _contains_any(context_text, ["s/d", "s/m"])
+
+
 def _is_count_accuracy_measured_label(measured_lower: str) -> bool:
     return _contains_any(
         measured_lower,
@@ -1576,6 +2108,25 @@ def _is_count_accuracy_measured_label(measured_lower: str) -> bool:
             "count accuracy",
         ],
     )
+
+
+def _looks_like_period_accuracy_kb_entry(
+    *,
+    measured_lower: str,
+    measure_range_text: str,
+    u_text: str,
+    inferred_unit_family: str,
+    context_text: str,
+) -> bool:
+    if "周期" not in measured_lower and "period" not in measured_lower:
+        return False
+    if inferred_unit_family != "time":
+        return False
+    if not parse_range_limit(measure_range_text):
+        return False
+    if infer_uncertainty_kind(u_text) == "UREL":
+        return True
+    return _contains_any(context_text, ["urel", "相对", "relative uncertainty"])
 
 
 def structured_prefilter(param: ParamSemantic, kb_entries: List[Dict[str, Any]]) -> List[KbCapability]:
@@ -1620,7 +2171,11 @@ def select_basis_with_audit(
     reference_value: str = "",
     error_value: str = "",
     point_value: str = "",
+    parameter_contract: Optional[Dict[str, Any]] = None,
+    parser_meta: Optional[Dict[str, Any]] = None,
     semantic_target_override: str = "",
+    semantic_subtype_hint: str = "",
+    candidate_target_preference: str = "",
     override_note: str = "",
 ) -> SelectionResult:
     """
@@ -1640,23 +2195,47 @@ def select_basis_with_audit(
         reference_value=reference_value,
         error_value=error_value,
         point_value=point_value,
+        parameter_contract=parameter_contract,
+        parser_meta=parser_meta,
     )
     if semantic_target_override:
         notes = [note for note in (cert_point.normalization_notes or ()) if note != "unknown semantic"]
         if override_note:
             notes.append(override_note)
+        subtype_hint = _structured_text(semantic_subtype_hint)
+        cert_subtype = _structured_text(cert_point.semantic_subtype)
+        resolved_subtype = cert_subtype
+        if subtype_hint and (not cert_subtype or cert_subtype == subtype_hint):
+            resolved_subtype = subtype_hint
         cert_point = replace(
             cert_point,
             semantic_target=semantic_target_override,
+            semantic_subtype=resolved_subtype,
             required_fields_ok=True,
             normalization_notes=tuple(dict.fromkeys(note for note in notes if note)),
         )
-    outcome = select_kb_candidates(cert_point, param, kb_entries)
+    outcome = select_kb_candidates(
+        cert_point,
+        param,
+        kb_entries,
+        candidate_target_preference=candidate_target_preference,
+    )
 
     selected_capabilities: List[KbCapability] = []
     selected_measured: List[str] = []
     if outcome.selected_candidate is not None:
-        selected_capability = infer_kb_capability(outcome.selected_candidate.source or {})
+        selected_capability = KbCapability(
+            measured=outcome.selected_candidate.measured,
+            capability_target=outcome.selected_candidate.capability_target,
+            primary_quantity=outcome.selected_candidate.primary_quantity,
+            result_quantity=outcome.selected_candidate.result_quantity,
+            condition_axis=outcome.selected_candidate.condition_axis,
+            uncertainty_kind=outcome.selected_candidate.u_kind,
+            semantic_subtype=outcome.selected_candidate.semantic_subtype,
+            unit_family=outcome.selected_candidate.unit_family,
+            contract_confidence=outcome.selected_candidate.contract_confidence,
+            source=outcome.selected_candidate.source or {},
+        )
         selected_capabilities = [selected_capability]
         selected_measured = [selected_capability.measured]
 
@@ -1676,7 +2255,11 @@ def select_basis_with_audit(
         prefiltered_candidates=[candidate.measured for candidate in outcome.filtered_candidates],
         selected_measured=selected_measured,
         rejected_measured=rejected_measured,
+        semantic_target=outcome.cert_point.semantic_target,
+        semantic_subtype=outcome.cert_point.semantic_subtype,
         selected_candidate_id=outcome.selected_candidate.candidate_id if outcome.selected_candidate else None,
+        used_fallback_candidate_target=outcome.used_fallback_candidate_target,
+        selected_target_relation=outcome.selected_target_relation,
         ranked_candidates=[candidate.candidate_id for candidate in outcome.ranked_candidates],
         candidate_reasons=dict(outcome.candidate_reasons),
         basis_candidates=[candidate.candidate_id for candidate in outcome.basis_candidates],
@@ -1686,6 +2269,8 @@ def select_basis_with_audit(
         selected=selected_capabilities,
         audit=audit,
         selected_candidate_id=outcome.selected_candidate.candidate_id if outcome.selected_candidate else None,
+        used_fallback_candidate_target=outcome.used_fallback_candidate_target,
+        selected_target_relation=outcome.selected_target_relation,
         selected_candidate=outcome.selected_candidate,
         basis_candidates=outcome.basis_candidates,
         filtered_candidates=outcome.filtered_candidates,

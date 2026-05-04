@@ -30,9 +30,10 @@ def integrity_check_node(state: VerificationState) -> VerificationState:
         )
         state.integrity_result = report
         state.add_report_section(report)
-        if "## [终止]" in report or "终止" in report:
+        if any(token in report for token in ("# [终止]", "## [终止]", "# [跳过]", "## [跳过]", "终止", "跳过核验")):
             state.should_stop = True
-            state.emit_error("Certificate rejected by integrity check")
+            state.emit_status("Processing [2/6]: Integrity check (当前文件终止)")
+            state.emit_warning("当前文件非 CNAS，跳过当前文件核验并继续后续文件")
         else:
             state.emit_success("Integrity check completed")
         state.set_progress(0.6, "完整性核验完成")

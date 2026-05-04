@@ -22,6 +22,11 @@ from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import CycleRetrievalService, create_cycle_retrieval_service
 
+try:
+    from pydantic import BaseModel
+except ImportError:  # pragma: no cover - pydantic v1/v2兼容层已由依赖保证
+    BaseModel = object  # type: ignore[assignment]
+
 
 # ========== 配置系统 ==========
 
@@ -82,6 +87,26 @@ def normalize_humidity_value(rh_str: str) -> str:
     s = _normalize_common(rh_str)
     s = s.replace("％", "%")
     return s
+
+
+class CycleLLMResult(BaseModel):
+    """LLM 周期核验输出的结构化结果。"""
+
+    find: int = 0
+    reason: str = ""
+    table: str = ""
+
+
+def _model_dump_compat(model: Any) -> Dict[str, Any]:
+    if model is None:
+        return {}
+    if hasattr(model, "model_dump"):
+        return dict(model.model_dump())
+    if hasattr(model, "dict"):
+        return dict(model.dict())
+    if isinstance(model, dict):
+        return dict(model)
+    return {}
 
 
 # ========== 日期校准逻辑 ==========
@@ -209,22 +234,32 @@ def verify_cycle_with_llm(
             "table": "",
         }
 
+    structured_result: Optional[Dict[str, Any]] = None
     try:
-        resp = client.invoke_text(user_prompt, system_prompt)
-        content = resp.strip()
-        if content.startswith("```json"):
-            content = content[7:]
-        if content.endswith("```"):
-            content = content[:-3]
-
-        result_json = json.loads(content)
-    except Exception as e:
-        print(f"[错误] LLM JSON 解析失败: {e}")
+        result = client.invoke_structured(user_prompt, CycleLLMResult, system_prompt)
+        structured_result = _model_dump_compat(result)
         result_json = {
-            "find": 0,
-            "reason": f"LLM输出无法解析: {str(e)}",
-            "table": ""
+            "find": int(structured_result.get("find", 0) or 0),
+            "reason": str(structured_result.get("reason", "") or ""),
+            "table": str(structured_result.get("table", "") or ""),
         }
+    except Exception as e:
+        print(f"[错误] LLM 结构化解析失败: {e}")
+        try:
+            resp = client.invoke_text(user_prompt, system_prompt)
+            content = resp.strip()
+            if content.startswith("```json"):
+                content = content[7:]
+            if content.endswith("```"):
+                content = content[:-3]
+            result_json = json.loads(content)
+        except Exception as fallback_exc:
+            print(f"[错误] LLM JSON 解析失败: {fallback_exc}")
+            result_json = {
+                "find": 0,
+                "reason": f"LLM输出无法解析: {str(fallback_exc)}",
+                "table": "",
+            }
 
     return result_json
 

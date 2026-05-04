@@ -40,6 +40,48 @@ def extract_numbers_from_str(s: str):
     return [float(x) for x in matches] if matches else []
 
 
+def _normalize_temperature_entry(metadata: Dict[str, Any]) -> Dict[str, str]:
+    return {
+        "INSTRUMENT_NAME": str(metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", "") or "").strip(),
+        "FILE_CODE": str(metadata.get("FILE_CODE", "") or metadata.get("文件编号", "") or "").strip(),
+        "FILE_NAME": str(metadata.get("FILE_NAME", "") or metadata.get("文件名称", "") or "").strip(),
+        "温度要求": str(metadata.get("温度要求", "") or "").strip(),
+        "相对湿度要求": str(metadata.get("相对湿度要求", "") or metadata.get("湿度要求", "") or "").strip(),
+        "最大温度变化范围": str(metadata.get("最大温度变化范围", "") or metadata.get("最大温差", "") or "").strip(),
+        "认可组织": str(metadata.get("认可组织", "") or metadata.get("ACCREDITATION_BODY", "") or "").strip(),
+    }
+
+
+def _has_meaningful_temperature_entry(entry: Dict[str, Any]) -> bool:
+    return any(
+        str(entry.get(key, "") or "").strip()
+        for key in (
+            "INSTRUMENT_NAME",
+            "FILE_CODE",
+            "FILE_NAME",
+            "温度要求",
+            "相对湿度要求",
+            "最大温度变化范围",
+            "认可组织",
+        )
+    )
+
+
+def _render_environment_unavailable_table() -> str:
+    return (
+        "| 项目 | 要求 | 实际 | 判定 | 说明 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| 温度 | 未获取到要求 | 未知 | 待定 | 环境温度知识库未返回有效要求记录，无法自动判断。 |\n"
+        "| 湿度 | 未获取到要求 | 未知 | 待定 | 环境湿度知识库未返回有效要求记录，无法自动判断。 |\n"
+        "| 温差 | 未获取到要求 | 未知 | 待定 | 环境温差知识库未返回有效要求记录，无法自动判断。 |"
+    )
+
+
+def _is_guangzhou_lab_entry(entry: Dict[str, Any]) -> bool:
+    org = str(entry.get("认可组织", "") or "").strip()
+    return org == "广州实验室"
+
+
 # ========== LLM 调用模块 ==========
 
 def verify_with_llm(
@@ -122,6 +164,7 @@ def check_environment(
 
     props = data["properties"]["证书列表"]["items"]["properties"]
 
+    instrument_name = props.get("仪器名称", "")
     temp_text = props.get("温度", "")
     humidity_text = props.get("相对湿度") or props.get("湿度", "")
     criteria_list = props.get("校准依据", [])
@@ -157,25 +200,32 @@ def check_environment(
 
         code = code_match.group(1).strip()
 
-        query_text = f"{criterion} 广州实验室"
         db_entries = []
 
-        search_results = temp_service.search_temperature_requirements(query_text)
+        search_results = temp_service.search_temperature_requirements(
+            instrument_name=f"{criterion} 广州实验室",
+            criterion=None,
+            k=getattr(cfg, "topk", 5),
+        )
 
         for doc in search_results:
-            metadata = doc.metadata
-            db_entries.append({
-                "INSTRUMENT_NAME": metadata.get("仪器名称", ""),
-                "FILE_CODE": metadata.get("FILE_CODE", ""),
-                "FILE_NAME": metadata.get("FILE_NAME", ""),
-                "温度要求": metadata.get("温度要求", ""),
-                "相对湿度要求": metadata.get("相对湿度要求", ""),
-                "最大温度变化范围": metadata.get("最大温度变化范围", ""),
-                "认可组织": metadata.get("认可组织", ""),
-            })
+            db_entries.append(_normalize_temperature_entry(doc.metadata))
+
+        db_entries = [entry for entry in db_entries if _has_meaningful_temperature_entry(entry)]
+        db_entries = [entry for entry in db_entries if _is_guangzhou_lab_entry(entry)]
 
         if not db_entries:
-            report.add_section(f"❌ {code} 在数据库中没有匹配记录")
+            report.add_section(f"## 依据 {code} 向量数据库检索结果：")
+            report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 |")
+            report.add_section("| --- | --- | --- | --- | --- | --- | --- |")
+            report.add_section("|  |  |  |  |  |  |  |")
+            report.add_section("")
+            report.add_section(
+                f"## 依据 {code} 核验结果：\n"
+                "> 温度环境知识库未返回有效记录；当前索引可能为空白占位数据，已停止自动环境判定。\n"
+                + _render_environment_unavailable_table()
+                + "\n"
+            )
             continue
 
         report.add_section(f"## 依据 {code} 向量数据库检索结果：")

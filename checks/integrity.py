@@ -43,6 +43,35 @@ def normalize(value, default="N/A"):
     return str(value)
 
 
+def normalize_cnas_flag(props: Dict[str, Any]) -> str:
+    cnas_value = normalize((props or {}).get("CNAS"), default="")
+    if cnas_value in {"是", "否", "Yes", "No", "TRUE", "FALSE"}:
+        return cnas_value
+
+    legacy_value = normalize((props or {}).get("是否CNAS"))
+    if legacy_value in {"是", "否", "Yes", "No", "TRUE", "FALSE"}:
+        return legacy_value
+
+    # 兼容旧JSON里 CNAS=L13344 这类历史值
+    if cnas_value and cnas_value not in {"N/A", "/"}:
+        return "是"
+
+    return legacy_value or "N/A"
+
+
+def build_non_cnas_skip_report(*, source_name: str, cert_no: str, is_cnas: str) -> str:
+    report_lines = [
+        "# [跳过] 非CNAS文件，跳过核验",
+        f"**证书文件**：{source_name}",
+        f"**证书编号**：{cert_no}",
+        "",
+        "## [跳过] 跳过说明",
+        f"> **原因**：该证书未标记为 CNAS 认可证书（'CNAS' 字段值为 '{is_cnas}'）。",
+        "> **处理**：当前文件跳过后续核验流程。",
+    ]
+    return "\n".join(report_lines)
+
+
 def generate_report_filename(file_path: str, output_dir: Optional[str] = None):
     """根据【输入文件名】生成报告文件名"""
     file_stem = Path(file_path).stem
@@ -133,27 +162,22 @@ def check_certificate_integrity(
         props = raw_data
 
     # ================= 新增 CNAS 阻断逻辑 =================
-    is_cnas = normalize(props.get("是否CNAS"))
+    is_cnas = normalize_cnas_flag(props)
 
     # 检查逻辑：如果为空、N/A 或不是 "是"，则终止
     if is_cnas not in ["是", "Yes", "TRUE"]:
-        print(f"[终止] 检测到非 CNAS 证书 (标记为: {is_cnas})，终止核验。")
-
-        report_lines = [
-            "# [终止] 核验终止报告",
-            f"**证书文件**：{os.path.basename(json_file)}",
-            f"**证书编号**：{normalize(props.get('证书编号'))}",
-            "",
-            "## [严重] 严重不符合",
-            f"> **原因**：该证书未标记为 CNAS 认可证书（'是否CNAS' 字段值为 '{is_cnas}'）。",
-            "> **结论**：超出核验范围，系统拒绝处理。",
-        ]
+        print(f"[跳过] 检测到非 CNAS 证书 (标记为: {is_cnas})，跳过当前文件核验。")
+        report_text = build_non_cnas_skip_report(
+            source_name=os.path.basename(json_file),
+            cert_no=normalize(props.get("证书编号")),
+            is_cnas=is_cnas,
+        )
 
         report_path = generate_report_filename(json_file, str(cfg.reports_dir))
         with open(report_path, "w", encoding="utf-8") as f:
-            f.write("\n".join(report_lines))
+            f.write(report_text)
 
-        return "\n".join(report_lines)
+        return report_text
     # ======================================================
 
     # 3. 提取并规范化字段 (只有通过 CNAS 检查才继续执行)

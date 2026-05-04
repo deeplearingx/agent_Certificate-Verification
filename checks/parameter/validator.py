@@ -63,7 +63,7 @@ def extract_primary_unit_token(text: str) -> str:
         r'(kHz|MHz|GHz|THz|Hz)',
         r'(kV|mV|uV|μV|V)',
         r'(mA|uA|μA|A)',
-        r'(ms|us|μs|ns|ps|s)',
+        r'(s/d|s/m|ms|us|μs|ns|ps|s)',
         r'(pm|nm|um|μm|mm|cm|m)',
         r'(m/s|m/s2|m/s3)',
         r'(m2|m3)',
@@ -87,7 +87,7 @@ def _has_mixed_units(text: str) -> bool:
         r"(kHz|MHz|GHz|THz|Hz)",
         r"(kV|mV|uV|μV|V)",
         r"(mA|uA|μA|A)",
-        r"(ms|us|μs|ns|ps|s)",
+        r"(s/d|s/m|ms|us|μs|ns|ps|s)",
         r"(pm|nm|um|μm|mm|cm|m)",
     ]
     units = []
@@ -95,6 +95,33 @@ def _has_mixed_units(text: str) -> bool:
         units.extend(re.findall(pattern, str(text), re.IGNORECASE))
     normalized = {u.lower().replace("μ", "u").replace("µ", "u") for u in units if u}
     return len(normalized) > 1
+
+
+_TIME_DISPLAY_FACTORS = {
+    "h": 3600.0,
+    "min": 60.0,
+    "s": 1.0,
+    "s/d": 1.0 / 86400.0,
+    "s/m": 1.0 / (30.0 * 86400.0),
+    "ms": 1e-3,
+    "us": 1e-6,
+    "μs": 1e-6,
+    "ns": 1e-9,
+    "ps": 1e-12,
+}
+
+
+def _format_period_band_scalar(value_seconds: float, unit: str) -> str:
+    unit_label = str(unit or "").strip() or "s"
+    factor = _TIME_DISPLAY_FACTORS.get(unit_label)
+    if not factor:
+        return f"{value_seconds:.12g} s"
+    scaled = value_seconds / factor
+    return f"{scaled:.12g} {unit_label}"
+
+
+def _format_period_band_range(lower_seconds: float, upper_seconds: float, unit: str) -> str:
+    return f"[{_format_period_band_scalar(lower_seconds, unit)}, {_format_period_band_scalar(upper_seconds, unit)}]"
 
 
 def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
@@ -124,7 +151,7 @@ def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
         r'(kHz|MHz|GHz|THz|Hz)',
         r'(kV|mV|uV|μV|V)',
         r'(mA|uA|μA|A)',
-        r'(ms|us|μs|ns|ps|s)',
+        r'(s/d|s/m|ms|us|μs|ns|ps|s)',
         r'(pm|nm|um|μm|mm|cm|m)',
     ]
 
@@ -137,6 +164,16 @@ def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
         measure_unit = extract_primary_unit_token(measure_val)
         if measure_unit and measure_unit in u_str:
             return "absolute"
+
+    numeric_value, numeric_unit = parse_value_with_unit(u_str)
+    measure_unit = extract_primary_unit_token(measure_val) if measure_val else ""
+    if (
+        numeric_value is not None
+        and numeric_unit in {"", "abs"}
+        and measure_unit.lower() in {"hz", "khz", "mhz", "ghz", "thz"}
+        and any(token in lower for token in ("×10", "e-", "e+", "e"))
+    ):
+        return "relative"
 
     return "unknown"
 
@@ -189,11 +226,13 @@ def _parse_absolute_uncertainty(u_str: str, measure_val: str) -> Tuple[Optional[
     if not u_str:
         return None, "missing"
 
-    parsed, _ = parse_value_with_unit(u_str)
+    normalized = _normalize_uncertainty_interval_text(u_str)
+
+    parsed, _ = parse_value_with_unit(normalized)
     if parsed is not None:
         return parsed, "parsed_unit"
 
-    calc_val, calc_reason = calc_u_formula(u_str, measure_val)
+    calc_val, calc_reason = calc_u_formula(normalized, measure_val)
     if calc_val is not None:
         return calc_val, f"formula:{calc_reason}"
     return None, "parse_fail"
@@ -448,6 +487,35 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
     result_quantity = getattr(selected_candidate, "result_quantity", None)
     measure_token = extract_value_token(str(measure_val)) or str(measure_val)
 
+    if capability_target == "modulation_quality" and result_quantity == "evm":
+        m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
+        range_lower_upper = parse_range_limit(range_str)
+        if m_val is None or range_lower_upper is None:
+            return None
+        lower, upper = range_lower_upper
+        range_unit = extract_primary_unit_token(range_str)
+        tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+        display_range = f"[{lower:.12g} {range_unit}, {upper:.12g} {range_unit}]"
+        if lower >= 0 and m_val < (lower - tolerance):
+            return {
+                "status": "REVIEW",
+                "reason": (
+                    f"范围核验:REVIEW({measure_token} 低于能力下界 {lower:.12g} {range_unit}；"
+                    f"当前值优于 KB 覆盖下界，建议人工确认是否按能力边界处理；原始范围={range_str}；归一化范围={display_range})"
+                ),
+                "calc_type": "range",
+            }
+        pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
+        return {
+            "status": "PASS" if pass_flag else "FAIL",
+            "reason": (
+                f"范围核验:PASS({measure_token} 在 {display_range}；原始范围={range_str})"
+                if pass_flag
+                else f"范围核验:FAIL({measure_token} 不在 {display_range}；原始范围={range_str})"
+            ),
+            "calc_type": "range",
+        }
+
     # 对于“功率范围 + 频率轴”的复合 KB 条目，频率轴只用于筛候选，
     # 最终范围判定应回退到功率区间本身，而不是把 dBm 值拿去和 Hz 频段比较。
     if (
@@ -457,14 +525,17 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
     ):
         return None
 
+    display_unit = extract_primary_unit_token(range_str)
     if axis_family == "frequency_band":
         m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
         display_unit = "Hz"
     elif axis_family == "period_band":
         m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
-        display_unit = "s"
+        display_unit = display_unit or "s"
     else:
-        return None
+        if band_kind != "range":
+            return None
+        m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
 
     if m_val is None:
         return None
@@ -501,12 +572,38 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
         if lower is None or upper is None:
             return None
         tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+        compared_token = measure_token
+        if axis_family == "period_band":
+            compared_token = _format_period_band_scalar(m_val, display_unit)
+        if (
+            capability_target == "modulation_quality"
+            and result_quantity == "evm"
+            and lower >= 0
+            and m_val < (lower - tolerance)
+        ):
+            unit_label = display_unit or extract_primary_unit_token(range_str)
+            if axis_family == "period_band":
+                display_range = _format_period_band_range(lower, upper, unit_label)
+            else:
+                display_range = f"[{lower:.12g} {unit_label}, {upper:.12g} {unit_label}]"
+            return {
+                "status": "REVIEW",
+                "reason": (
+                    f"范围核验:REVIEW({compared_token} 低于能力下界 "
+                    f"{_format_period_band_scalar(lower, unit_label) if axis_family == 'period_band' else f'{lower:.12g} {unit_label}'}；"
+                    f"当前值优于 KB 覆盖下界，建议人工确认是否按能力边界处理；原始范围={range_str}；归一化范围={display_range})"
+                ),
+                "calc_type": "range",
+            }
         pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
-        display_range = f"[{lower:.12g} {display_unit}, {upper:.12g} {display_unit}]"
-        if pass_flag:
-            reason = f"范围核验:PASS({measure_token} 在 {display_range}；原始范围={range_str})"
+        if axis_family == "period_band":
+            display_range = _format_period_band_range(lower, upper, display_unit)
         else:
-            reason = f"范围核验:FAIL({measure_token} 不在 {display_range}；原始范围={range_str})"
+            display_range = f"[{lower:.12g} {display_unit}, {upper:.12g} {display_unit}]"
+        if pass_flag:
+            reason = f"范围核验:PASS({compared_token} 在 {display_range}；原始范围={range_str})"
+        else:
+            reason = f"范围核验:FAIL({compared_token} 不在 {display_range}；原始范围={range_str})"
         return {
             "status": "PASS" if pass_flag else "FAIL",
             "reason": reason,
@@ -586,6 +683,8 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
 
         def _fmt_with_unit(val: float, explicit_unit: str = "") -> str:
             unit = explicit_unit or measure_unit
+            if unit in _TIME_DISPLAY_FACTORS:
+                return _format_period_band_scalar(val, unit)
             return f"{val} {unit}".strip()
 
         m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
@@ -866,7 +965,11 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                 return json.dumps(
                     {
                         "status": "PASS" if ok else "FAIL",
-                        "reason": f"abs({error_val}) <= {limit_val}",
+                        "reason": (
+                            f"abs({error_val}) <= {limit_val}"
+                            if ok
+                            else f"abs({error_val}) > {limit_val}"
+                        ),
                         "error_value": err_value,
                         "limit_value": thr,
                         "calc_type": "error",

@@ -186,11 +186,31 @@ def _infer_measured_label(doc_text: str, metadata: Dict[str, Any]) -> str:
     if "relative frequency deviation" in lowered or "??" in text:
         return "crystal"
 
-    for key in ("measured", "???", "??", "??", "??"):
+    for key in ("被测量", "measured", "项目名称", "???", "??", "??", "??"):
         value = metadata.get(key)
         if value not in (None, ""):
             return str(value).strip()
     return ""
+
+
+def _first_present(metadata: Dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = metadata.get(key)
+        if value not in (None, ""):
+            return str(value).strip()
+    return ""
+
+
+def _uncertainty_text_from_raw(raw_u: Any, doc_text: str) -> str:
+    uncertainty = ensure_uncertainty(raw_u, doc_text)
+    if isinstance(uncertainty, dict):
+        return str(
+            uncertainty.get("value_display")
+            or uncertainty.get("value")
+            or uncertainty.get("raw")
+            or ""
+        ).strip()
+    return str(raw_u or "").strip()
 
 
 def search_calibration_data(
@@ -214,20 +234,29 @@ def search_calibration_data(
 
     scored: List[tuple[float, Dict[str, Any], bool]] = []
     for doc_text, metadata in records:
+        raw_u = (
+            metadata.get("u_text")
+            or metadata.get("kb_u")
+            or metadata.get("不确定度")
+            or metadata.get("uncertainty")
+            or metadata.get("error_limit_text", "")
+        )
+        uncertainty = ensure_uncertainty(raw_u, doc_text)
         entry = {
             "文档内容": doc_text,
             "measured": _infer_measured_label(doc_text, metadata),
-            "measure_range_text": metadata.get("范围", ""),
-            "u_text": metadata.get("u_text", "") or metadata.get("kb_u", "") or metadata.get("error_limit_text", ""),
-            "仪器名称": metadata.get("仪器名称", ""),
-            "依据编号": metadata.get("依据编号", ""),
-            "依据名称": metadata.get("依据名称", ""),
-            "FILE_CODE": metadata.get("file_code", ""),
-            "INSTRUMENT_NAME": metadata.get("仪器名称", ""),
-            "FILE_NAME": metadata.get("standard_name", ""),
-            "校准依据": metadata.get("校准依据", ""),
-            "范围": metadata.get("测量范围", ""),
-            "频率": metadata.get("频率", ""),
+            "measure_range_text": _first_present(metadata, "测量范围", "范围", "measure_range_text"),
+            "u_text": _uncertainty_text_from_raw(raw_u, doc_text),
+            "uncertainty": uncertainty,
+            "仪器名称": _first_present(metadata, "仪器名称", "instrument_name"),
+            "依据编号": _first_present(metadata, "依据编号", "file_code"),
+            "依据名称": _first_present(metadata, "依据名称", "standard_name", "校准依据"),
+            "FILE_CODE": _first_present(metadata, "file_code", "依据编号"),
+            "INSTRUMENT_NAME": _first_present(metadata, "仪器名称", "instrument_name"),
+            "FILE_NAME": _first_present(metadata, "standard_name", "依据名称", "校准依据"),
+            "校准依据": _first_present(metadata, "校准依据", "standard_name", "依据名称"),
+            "范围": _first_present(metadata, "测量范围", "范围", "measure_range_text"),
+            "频率": _first_present(metadata, "频率"),
             "metadata": metadata,
             "error_limit_text": metadata.get("error_limit_text", "") or _extract_error_limit_text(doc_text, metadata),
         }

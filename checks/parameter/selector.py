@@ -4,14 +4,26 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from .contracts import normalize_parameter_contract, subtype_allowed_unit_families, subtype_bool_option
 from .parser_core import extract_basis_code, norm_code, parse_range_limit, parse_value_with_unit
-from .parser_domain import _parse_frequency_point_list, _parse_frequency_range, _parse_frequency_to_hz
+from .parser_domain import (
+    _parse_frequency_point_list,
+    _parse_frequency_range,
+    _parse_frequency_to_hz,
+    _parse_range_to_base_units,
+)
 from .rules import REFERENCE_OSCILLATOR_OBJECT_TOKENS, STRUCTURED_PREFILTER_TARGETS
-from .semantic import KbCapability, ParamSemantic, infer_kb_capability, infer_param_semantics
+from .semantic import (
+    KbCapability,
+    ParamSemantic,
+    build_semantic_from_target_hint,
+    infer_kb_capability,
+    infer_param_semantics,
+)
 
 
 @dataclass(frozen=True)
@@ -20,6 +32,7 @@ class NormalizedKbCandidate:
     basis_code: str
     measured: str
     capability_target: str
+    primary_quantity: str
     result_quantity: str
     condition_axis: Optional[str]
     band_kind: str
@@ -28,6 +41,9 @@ class NormalizedKbCandidate:
     discrete_points: Tuple[float, ...]
     u_kind: str
     u_interval: Optional[Tuple[float, float]]
+    semantic_subtype: str = ""
+    unit_family: str = "unknown"
+    contract_confidence: float = 0.0
     required_fields_ok: bool = True
     normalization_notes: Tuple[str, ...] = field(default_factory=tuple)
     source: Dict[str, Any] = field(default_factory=dict)
@@ -44,10 +60,15 @@ class NormalizedCertPoint:
     point_value: str
     cert_u: str
     semantic_target: str
+    semantic_subtype: str
     axis_value: Optional[float]
     axis_family: Optional[str]
+    contract_confidence: float
+    needs_disambiguation: bool
     required_fields_ok: bool
+    parameter_contract: Dict[str, Any] = field(default_factory=dict)
     normalization_notes: Tuple[str, ...] = field(default_factory=tuple)
+    semantic_source: str = ""
 
 
 @dataclass(frozen=True)
@@ -60,6 +81,8 @@ class SelectorOutcome:
     selected_candidate: Optional[NormalizedKbCandidate]
     candidate_reasons: Dict[str, str]
     rationale: str
+    used_fallback_candidate_target: bool = False
+    selected_target_relation: str = ""
 
 
 def _coerce_text(value: Any) -> str:
@@ -198,7 +221,7 @@ def _extract_frequency_axis_from_text(text: str) -> Optional[float]:
     return None
 
 
-def _extract_time_axis_from_text(text: str) -> Optional[float]:
+def _extract_time_axis_from_text(text: str, *, allow_bare_numeric: bool = False) -> Optional[float]:
     if not text:
         return None
 
@@ -207,8 +230,8 @@ def _extract_time_axis_from_text(text: str) -> Optional[float]:
         return None
 
     for pattern in (
-        r"(?:标准值|Reference|标称值|Nominal|指示值|Indicated|测量值|Measured|值|Value)[^:：=]*[:：=]\s*([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|h|s)\b)",
-        r"([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|h|s)\b)",
+        r"(?:标准值|Reference|标称值|Nominal|指示值|Indicated|测量值|Measured|值|Value)[^:：=]*[:：=]\s*([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|min|h|s)\b)",
+        r"([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|min|h|s)\b)",
     ):
         match = re.search(pattern, text, flags=re.IGNORECASE)
         if not match:
@@ -216,6 +239,15 @@ def _extract_time_axis_from_text(text: str) -> Optional[float]:
         parsed, _ = parse_value_with_unit(match.group(1), keep_sign=True)
         if parsed is not None:
             return parsed
+
+    stripped = text.strip()
+    # 周期/时间表里首行常把轴值写成裸数字，单位由表头或上下文隐含。
+    # 仅在明确处于时间/周期语境时接受，避免把通道号 1/2/3 误当作 1/2/3 s。
+    if allow_bare_numeric and re.fullmatch(r"[-+]?\d+(?:\.\d+)?", stripped):
+        try:
+            return float(stripped)
+        except ValueError:
+            return None
     return None
 
 
@@ -286,6 +318,10 @@ def _derive_semantic_target(
     if param_semantic.task_intent == "noise_check":
         return "phase_noise"
     if param_semantic.task_intent == "quality_check":
+        if param_semantic.primary_quantity == "cnr_consistency":
+            return "cnr_consistency"
+        if param_semantic.primary_quantity == "position_consistency":
+            return "position_consistency"
         if param_semantic.primary_quantity == "spectral_purity":
             return "spectral_purity"
         return "modulation_quality"
@@ -296,6 +332,10 @@ def _derive_semantic_target(
         return "period_range"
     if param_semantic.primary_quantity == "count":
         return "count_accuracy"
+    if param_semantic.primary_quantity == "vswr":
+        return "vswr_accuracy"
+    if param_semantic.primary_quantity == "impedance":
+        return "impedance_accuracy"
     if param_semantic.primary_quantity == "frequency":
         if param_semantic.task_intent == "accuracy_check":
             return "frequency_accuracy"
@@ -310,6 +350,118 @@ def _derive_semantic_target(
     return "unknown"
 
 
+def _normalize_parser_meta(parser_meta: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    meta = dict(parser_meta or {})
+    confidence = meta.get("section_rule_confidence", 0.0)
+    try:
+        meta["section_rule_confidence"] = float(confidence or 0.0)
+    except (TypeError, ValueError):
+        meta["section_rule_confidence"] = 0.0
+    meta["section_rule"] = _coerce_text(meta.get("section_rule"))
+    meta["section_hint_rule"] = _coerce_text(meta.get("section_hint_rule"))
+    meta["section_alias_matched"] = _coerce_text(meta.get("section_alias_matched"))
+    return meta
+
+
+def _select_param_semantic(
+    *,
+    param_name: str,
+    section_label: str,
+    point_blob: str,
+    cert_u: str,
+    structured_fields: Dict[str, Any],
+    parameter_contract: Dict[str, Any],
+    parser_meta: Optional[Dict[str, Any]] = None,
+) -> ParamSemantic:
+    normalized_meta = _normalize_parser_meta(parser_meta)
+    parser_section_rule = normalized_meta.get("section_rule", "")
+    parser_section_hint = normalized_meta.get("section_hint_rule", "")
+    hint_confidence = float(normalized_meta.get("section_rule_confidence", 0.0) or 0.0)
+    hint_alias = normalized_meta.get("section_alias_matched", "")
+    parser_target = parser_section_hint or parser_section_rule
+    contract_target = _coerce_text(parameter_contract.get("semantic_target")).lower()
+    contract_confidence = float(parameter_contract.get("confidence") or 0.0)
+    if contract_target and contract_target != "unknown":
+        hinted_semantic = build_semantic_from_target_hint(
+            semantic_target=contract_target,
+            section_label=section_label or param_name,
+            point_text=point_blob,
+            cert_u=cert_u,
+            structured_fields=structured_fields,
+            parameter_contract=parameter_contract,
+            hint_confidence=contract_confidence,
+            hint_alias="",
+        )
+        if hinted_semantic is not None:
+            return replace(
+                hinted_semantic,
+                features={
+                    **hinted_semantic.features,
+                    "semantic_source": "parameter_contract",
+                    "canonical_semantic_target": contract_target,
+                    "contract_target_accepted": True,
+                    "parser_hint_accepted": bool(parser_target and parser_target == contract_target),
+                    "parser_hint_target": parser_target,
+                    "parser_hint_alias": hint_alias,
+                    "parser_hint_confidence": float(hint_confidence or 0.0),
+                },
+            )
+    if parser_section_rule and parser_section_rule != "unknown":
+        hinted_semantic = build_semantic_from_target_hint(
+            semantic_target=parser_section_rule,
+            section_label=section_label or param_name,
+            point_text=point_blob,
+            cert_u=cert_u,
+            structured_fields=structured_fields,
+            parameter_contract=parameter_contract,
+            hint_confidence=hint_confidence,
+            hint_alias=hint_alias,
+        )
+        if hinted_semantic is not None and bool(hinted_semantic.features.get("required_fields_ok", False)):
+            return replace(
+                hinted_semantic,
+                features={
+                    **hinted_semantic.features,
+                    "semantic_source": "parser_hint",
+                    "canonical_semantic_target": parser_section_rule,
+                    "contract_target_accepted": False,
+                    "parser_hint_accepted": True,
+                },
+            )
+
+    inferred = infer_param_semantics(
+        param_name or section_label,
+        point_blob,
+        cert_u,
+        structured_fields=structured_fields,
+        section_label=section_label or param_name,
+        parameter_contract=parameter_contract,
+    )
+    if parser_section_rule and parser_section_rule != "unknown":
+        return replace(
+            inferred,
+            features={
+                **inferred.features,
+                "semantic_source": "semantic_inference",
+                "canonical_semantic_target": _coerce_text(inferred.features.get("semantic_target")),
+                "contract_target_accepted": False,
+                "parser_hint_accepted": False,
+                "parser_hint_target": parser_target,
+                "parser_hint_alias": hint_alias,
+                "parser_hint_confidence": hint_confidence,
+            },
+        )
+    return replace(
+        inferred,
+        features={
+            **inferred.features,
+            "semantic_source": "semantic_inference",
+            "canonical_semantic_target": _coerce_text(inferred.features.get("semantic_target")),
+            "contract_target_accepted": False,
+        },
+    )
+
+
 def normalize_cert_point(
     *,
     basis_code: str = "",
@@ -321,13 +473,26 @@ def normalize_cert_point(
     reference_value: str = "",
     error_value: str = "",
     point_value: str = "",
+    parameter_contract: Optional[Dict[str, Any]] = None,
+    parser_meta: Optional[Dict[str, Any]] = None,
 ) -> Tuple[NormalizedCertPoint, ParamSemantic]:
+    contract = normalize_parameter_contract(parameter_contract or {})
+    measure_value = measure_value or _coerce_text(contract.get("measure_value"))
+    reference_value = reference_value or _coerce_text(contract.get("reference_value"))
+    error_value = error_value or _coerce_text(contract.get("error_value"))
+    limit_value = _coerce_text(contract.get("limit_value"))
+    point_value = point_value or _coerce_text(contract.get("item_label"))
+    cert_u = cert_u or _coerce_text(contract.get("cert_u"))
+    contract_condition_value = _coerce_text(contract.get("condition_value"))
+
     point_blob_parts = [
         f"section:{section_label}" if section_label else "",
         f"point:{point_value}" if point_value else "",
         f"measure:{measure_value}" if measure_value else "",
         f"reference:{reference_value}" if reference_value else "",
         f"error:{error_value}" if error_value else "",
+        f"limit:{limit_value}" if limit_value else "",
+        f"condition:{contract_condition_value}" if contract_condition_value else "",
         point_text,
     ]
     point_blob = " ".join(part for part in point_blob_parts if part).strip()
@@ -335,28 +500,46 @@ def normalize_cert_point(
         "measure_value": measure_value,
         "reference_value": reference_value,
         "error_value": error_value,
+        "limit_value": limit_value,
         "point_value": point_value,
         "cert_u": cert_u,
     }
-    param_semantic = infer_param_semantics(
-        param_name or section_label,
-        point_blob,
-        cert_u,
-        structured_fields=structured_fields,
+    param_semantic = _select_param_semantic(
+        param_name=param_name,
         section_label=section_label or param_name,
+        point_blob=point_blob,
+        cert_u=cert_u,
+        structured_fields=structured_fields,
+        parameter_contract=contract,
+        parser_meta=parser_meta,
     )
     section_group = _infer_section_group(section_label, param_name)
 
     freq_axis = None
     time_axis = None
-    axis_texts = (measure_value, reference_value, point_value, point_text)
-    if section_group == "time_base" or param_semantic.task_intent == "reference_check":
-        axis_texts = (reference_value, measure_value, point_value, point_text)
+    axis_texts = tuple(
+        text for text in (contract_condition_value, measure_value, reference_value, point_value, point_text) if text
+    )
+    if (
+        section_group == "time_base"
+        or param_semantic.task_intent == "reference_check"
+        or (param_semantic.primary_quantity == "period" and param_semantic.task_intent != "accuracy_check")
+    ):
+        axis_texts = tuple(
+            text for text in (contract_condition_value, reference_value, measure_value, point_value, point_text) if text
+        )
     for candidate_text in axis_texts:
         if freq_axis is None:
             freq_axis = _extract_frequency_axis_from_text(candidate_text)
         if time_axis is None:
-            time_axis = _extract_time_axis_from_text(candidate_text)
+            time_axis = _extract_time_axis_from_text(
+                candidate_text,
+                allow_bare_numeric=(
+                    param_semantic.condition_axis == "period_band"
+                    or param_semantic.primary_quantity == "period"
+                    or section_group == "timing"
+                ),
+            )
 
     axis_family: Optional[str] = None
     axis_value: Optional[float] = None
@@ -387,26 +570,30 @@ def normalize_cert_point(
     elif section_group == "timing" and time_axis is not None:
         axis_family = "period_band"
         axis_value = time_axis
-    elif freq_axis is not None and time_axis is None:
+    elif freq_axis is not None:
         axis_family = "frequency_band"
         axis_value = freq_axis
     elif time_axis is not None:
         axis_family = "period_band"
         axis_value = time_axis
 
-    semantic_target = _derive_semantic_target(param_semantic, section_group, axis_family, point_blob)
+    contract_target = _coerce_text(contract.get("semantic_target")).lower()
+    semantic_target = contract_target or _derive_semantic_target(param_semantic, section_group, axis_family, point_blob)
     normalization_notes: List[str] = list(param_semantic.features.get("normalization_notes", ()) or ())
     required_fields_ok = bool(param_semantic.features.get("required_fields_ok", semantic_target != "unknown"))
     if semantic_target == "unknown":
         normalization_notes.append("unknown semantic")
         required_fields_ok = False
-    if param_semantic.unit_family == "unknown" and semantic_target not in {"count_accuracy", "reference_oscillator", "modulation_quality"}:
+    if param_semantic.unit_family == "unknown" and semantic_target not in {
+        "count_accuracy",
+        "reference_oscillator",
+        "modulation_quality",
+        "vswr_accuracy",
+        "impedance_accuracy",
+    }:
         normalization_notes.append("unit family mismatch")
         required_fields_ok = False
-    if (
-        semantic_target in {"frequency_accuracy", "frequency_range", "period_accuracy", "period_range", "count_accuracy"}
-        and axis_value is None
-    ):
+    if semantic_target in {"frequency_accuracy", "frequency_range", "period_range", "count_accuracy"} and axis_value is None:
         normalization_notes.append("axis extraction ambiguous")
         required_fields_ok = False
 
@@ -420,10 +607,15 @@ def normalize_cert_point(
         point_value=point_value,
         cert_u=cert_u,
         semantic_target=semantic_target,
+        semantic_subtype=_coerce_text(param_semantic.semantic_subtype) or _coerce_text(contract.get("semantic_subtype")),
         axis_value=axis_value,
         axis_family=axis_family,
+        contract_confidence=float(param_semantic.contract_confidence or contract.get("confidence") or 0.0),
+        needs_disambiguation=bool(param_semantic.needs_disambiguation or contract.get("needs_disambiguation")),
         required_fields_ok=required_fields_ok,
+        parameter_contract=contract,
         normalization_notes=tuple(dict.fromkeys(note for note in normalization_notes if note)),
+        semantic_source=_coerce_text(param_semantic.features.get("semantic_source")),
     )
     return cert_point, param_semantic
 
@@ -465,7 +657,7 @@ def _normalize_candidate_band(capability: KbCapability) -> Tuple[str, Optional[f
 
     if capability.condition_axis == "period_band":
         for text in texts:
-            parsed = parse_range_limit(text)
+            parsed = _parse_range_to_base_units(text, "time")
             if parsed is not None:
                 lower, upper = parsed
                 if lower is not None and upper is not None:
@@ -507,6 +699,7 @@ def normalize_kb_candidate(entry: Dict[str, Any]) -> NormalizedKbCandidate:
         basis_code=basis_code,
         measured=measured,
         capability_target=capability.capability_target,
+        primary_quantity=capability.primary_quantity,
         result_quantity=capability.result_quantity,
         condition_axis=effective_axis,
         band_kind=band_kind,
@@ -515,6 +708,9 @@ def normalize_kb_candidate(entry: Dict[str, Any]) -> NormalizedKbCandidate:
         discrete_points=discrete_points,
         u_kind=u_kind,
         u_interval=u_interval,
+        semantic_subtype=_coerce_text(capability.semantic_subtype),
+        unit_family=_coerce_text(capability.unit_family) or "unknown",
+        contract_confidence=float(capability.contract_confidence or 0.0),
         required_fields_ok=True,
         normalization_notes=tuple(),
         source=source,
@@ -522,6 +718,8 @@ def normalize_kb_candidate(entry: Dict[str, Any]) -> NormalizedKbCandidate:
 
 
 def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
+    if candidate.unit_family and candidate.unit_family != "unknown":
+        return candidate.unit_family
     target = candidate.capability_target
     if target in {"frequency_accuracy", "frequency_range", "reference_oscillator"}:
         return "frequency"
@@ -529,6 +727,8 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
         return "time"
     if target == "count_accuracy":
         return "count"
+    if target == "position_consistency":
+        return "length"
     if target == "dynamic_range":
         source = candidate.source or {}
         text = " ".join(
@@ -546,7 +746,16 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
         if any(token in text for token in ("伪距分辨力", "pseudorange resolution", "(0.01～0.1)m", "(0.01~0.1)m")):
             return "length"
         return "voltage_power"
-    if target in {"input_sensitivity", "power_accuracy", "phase_noise", "modulation_quality", "spectral_purity"}:
+    if target in {
+        "input_sensitivity",
+        "power_accuracy",
+        "phase_noise",
+        "modulation_quality",
+        "spectral_purity",
+        "vswr_accuracy",
+        "impedance_accuracy",
+        "cnr_consistency",
+    }:
         return "voltage_power"
     return "unknown"
 
@@ -563,6 +772,14 @@ def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSe
         return ["phase_noise"]
     if cert_point.semantic_target == "modulation_quality":
         return ["modulation_quality"]
+    if cert_point.semantic_target == "vswr_accuracy":
+        return ["vswr_accuracy"]
+    if cert_point.semantic_target == "impedance_accuracy":
+        return ["impedance_accuracy"]
+    if cert_point.semantic_target == "cnr_consistency":
+        return ["cnr_consistency"]
+    if cert_point.semantic_target == "position_consistency":
+        return ["position_consistency"]
     if cert_point.semantic_target == "spectral_purity":
         return ["spectral_purity"]
     if cert_point.semantic_target == "power_accuracy":
@@ -578,6 +795,46 @@ def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSe
     if cert_point.semantic_target == "frequency_range" and not base_targets:
         return ["frequency_range"]
     return base_targets or ([cert_point.semantic_target] if cert_point.semantic_target != "unknown" else [])
+
+
+def _merge_candidate_target_preference(
+    *,
+    semantic_target: str,
+    target_set: List[str],
+    candidate_target_preference: str,
+) -> List[str]:
+    preferred_target = _coerce_text(candidate_target_preference)
+    if not preferred_target or preferred_target in target_set:
+        return target_set
+
+    compatible_fallbacks = {
+        "frequency_accuracy": {"frequency_range"},
+        "period_accuracy": {"period_range"},
+    }
+    allowed_targets = compatible_fallbacks.get(_coerce_text(semantic_target), set())
+    if preferred_target not in allowed_targets:
+        return target_set
+    return [*target_set, preferred_target]
+
+
+def _period_accuracy_candidate_priority(
+    cert_point: NormalizedCertPoint,
+    candidate: NormalizedKbCandidate,
+) -> Tuple[int, int]:
+    if cert_point.semantic_target != "period_accuracy":
+        return (0, 0)
+
+    target_rank = 0 if candidate.capability_target == "period_accuracy" else 1
+    measured_text = _coerce_text(candidate.measured).lower()
+    period_label = _contains_any(measured_text, ["周期", "period"])
+    time_interval_label = _contains_any(measured_text, ["时间间隔", "time interval"])
+    if period_label and not time_interval_label:
+        measured_rank = 0
+    elif time_interval_label and not period_label:
+        measured_rank = 1
+    else:
+        measured_rank = 2
+    return target_rank, measured_rank
 
 
 def _axis_match_score(
@@ -634,6 +891,30 @@ def _axis_match_score(
         return 160, "axis missing, keep ranged candidate"
 
     return 160, "semantic match without normalized band"
+
+
+def _axis_proximity(cert_point: NormalizedCertPoint, candidate: NormalizedKbCandidate) -> float:
+    axis_value = cert_point.axis_value
+    if axis_value is None:
+        return float("inf")
+
+    if candidate.band_kind == "discrete":
+        if not candidate.discrete_points:
+            return float("inf")
+        return min(abs(axis_value - point) for point in candidate.discrete_points)
+
+    if candidate.band_kind == "range":
+        lower = candidate.band_lower
+        upper = candidate.band_upper
+        if lower is None or upper is None:
+            return float("inf")
+        if lower <= axis_value <= upper:
+            return 0.0
+        if axis_value < lower:
+            return lower - axis_value
+        return axis_value - upper
+
+    return float("inf")
 
 
 def _specificity(candidate: NormalizedKbCandidate) -> float:
@@ -740,13 +1021,19 @@ def _reference_metric_matches(cert_point: NormalizedCertPoint, candidate: Normal
     ).lower()
 
     if cert_point.semantic_target == "reference_oscillator":
+        allow_generic_candidate = subtype_bool_option(
+            cert_point.semantic_target,
+            cert_point.semantic_subtype,
+            "allow_generic_candidate",
+            False,
+        )
         metric_groups = [
             (
                 ("开机特性", "warm-up", "warm up", "warm-up characteristics", "warm up characteristics"),
                 ("开机特性", "warm-up", "warm up"),
             ),
             (
-                ("相对频率偏差", "relative frequency deviation"),
+                ("相对频率偏差", "relative frequency deviation", "频率准确度", "frequency accuracy"),
                 ("相对频率偏差", "relative frequency deviation"),
             ),
             (
@@ -754,18 +1041,42 @@ def _reference_metric_matches(cert_point: NormalizedCertPoint, candidate: Normal
                 ("频率复现性", "reproducibility"),
             ),
             (
-                ("日老化率", "aging", "ageing"),
-                ("日老化率", "aging", "ageing"),
+                (
+                    "日老化率",
+                    "日频率波动",
+                    "日频率漂移率",
+                    "aging",
+                    "ageing",
+                    "diurnal frequency fluctuation",
+                    "daily frequency drift",
+                    "daily frequency fluctuation",
+                ),
+                (
+                    "日老化率",
+                    "日频率漂移率",
+                    "aging",
+                    "ageing",
+                    "daily frequency drift",
+                    "daily frequency fluctuation",
+                ),
             ),
             (
                 ("短期频率稳定度", "short-term stability", "frequency stability", "频率稳定度", "1s频率稳定度", "1 s频率稳定度"),
                 ("频率稳定度", "1s频率稳定度", "1 s频率稳定度", "short-term stability", "frequency stability"),
             ),
+            (
+                ("比对不确定度", "comparison uncertainty", "compare uncertainty"),
+                ("比对不确定度", "comparison uncertainty", "compare uncertainty"),
+            ),
         ]
 
         for section_tokens, candidate_tokens in metric_groups:
             if any(token in section_text for token in section_tokens):
-                return any(token in candidate_text for token in candidate_tokens)
+                if any(token in candidate_text for token in candidate_tokens):
+                    return True
+                if allow_generic_candidate and candidate.capability_target == "reference_oscillator":
+                    return None
+                return False
         return None
 
     if cert_point.semantic_target == "modulation_quality":
@@ -826,12 +1137,39 @@ def _reference_metric_matches(cert_point: NormalizedCertPoint, candidate: Normal
     return None
 
 
+def _same_basis_gap_rationale(
+    cert_point: NormalizedCertPoint,
+    basis_candidates: List[NormalizedKbCandidate],
+) -> str:
+    semantic_target = _coerce_text(cert_point.semantic_target)
+    semantic_subtype = _coerce_text(cert_point.semantic_subtype)
+    if semantic_target == "modulation_quality" and semantic_subtype in {"phase_error", "iq_offset"}:
+        same_target_candidates = [
+            candidate for candidate in basis_candidates if candidate.capability_target == "modulation_quality"
+        ]
+        if same_target_candidates and not any(candidate.semantic_subtype == semantic_subtype for candidate in same_target_candidates):
+            return f"same basis missing kb subtype: {semantic_subtype}"
+    if semantic_target == "dynamic_range" and semantic_subtype == "power_dynamic_range":
+        same_target_candidates = [
+            candidate for candidate in basis_candidates if candidate.capability_target == "dynamic_range"
+        ]
+        if same_target_candidates and not any(candidate.semantic_subtype == semantic_subtype for candidate in same_target_candidates):
+            return "same basis missing kb subtype: power_dynamic_range"
+    return "same basis but no compatible candidate"
+
+
 def select_kb_candidates(
     cert_point: NormalizedCertPoint,
     param_semantic: ParamSemantic,
     kb_entries: List[Dict[str, Any]],
+    *,
+    candidate_target_preference: str = "",
 ) -> SelectorOutcome:
-    target_set = _resolve_target_set(cert_point, param_semantic)
+    target_set = _merge_candidate_target_preference(
+        semantic_target=cert_point.semantic_target,
+        target_set=_resolve_target_set(cert_point, param_semantic),
+        candidate_target_preference=candidate_target_preference,
+    )
     all_candidates = [normalize_kb_candidate(entry) for entry in kb_entries]
     candidate_reasons: Dict[str, str] = {}
 
@@ -889,12 +1227,25 @@ def select_kb_candidates(
         )
 
     filtered_candidates: List[NormalizedKbCandidate] = []
+    cert_subtype = _coerce_text(cert_point.semantic_subtype or param_semantic.semantic_subtype)
+    target_preference = _coerce_text(candidate_target_preference)
     for candidate in basis_candidates:
         if target_set and candidate.capability_target not in target_set:
             candidate_reasons[candidate.candidate_id] = f"target mismatch: {candidate.capability_target} not in {target_set}"
             continue
         cert_unit_family = param_semantic.unit_family or "unknown"
         candidate_unit_family = _candidate_unit_family(candidate)
+        if cert_subtype and candidate.semantic_subtype and candidate.semantic_subtype != cert_subtype:
+            candidate_reasons[candidate.candidate_id] = (
+                f"semantic subtype mismatch: cert={cert_subtype}, kb={candidate.semantic_subtype}"
+            )
+            continue
+        allowed_families = subtype_allowed_unit_families(cert_point.semantic_target, cert_subtype) if cert_subtype else set()
+        if allowed_families and candidate_unit_family not in {"unknown", *allowed_families}:
+            candidate_reasons[candidate.candidate_id] = (
+                f"unit family mismatch: cert_subtype={cert_subtype}, kb={candidate_unit_family}"
+            )
+            continue
         if (
             cert_unit_family not in {"unknown", "count"}
             and candidate_unit_family not in {"unknown", cert_unit_family}
@@ -922,10 +1273,18 @@ def select_kb_candidates(
             candidate_reasons[candidate.candidate_id] = axis_reason
             continue
         candidate_reasons[candidate.candidate_id] = axis_reason
+        period_target_rank, period_measured_rank = _period_accuracy_candidate_priority(cert_point, candidate)
         discrete_rank = 0 if candidate.band_kind == "discrete" else 1
+        subtype_rank = 0 if cert_subtype and candidate.semantic_subtype == cert_subtype else 1
+        target_preference_rank = 0 if target_preference and candidate.capability_target == target_preference else 1
         tie_break = (
+            period_target_rank,
+            period_measured_rank,
+            subtype_rank,
+            target_preference_rank,
             -axis_score,
             _reference_metric_priority(cert_point, candidate),
+            _axis_proximity(cert_point, candidate),
             _power_range_priority(cert_point, candidate),
             _power_range_specificity(candidate),
             _specificity(candidate),
@@ -938,6 +1297,17 @@ def select_kb_candidates(
     scored.sort(key=lambda item: item[0])
     ranked_candidates = [candidate for _, candidate, _ in scored]
     selected_candidate = ranked_candidates[0] if ranked_candidates else None
+    used_fallback_candidate_target = bool(
+        selected_candidate
+        and cert_point.semantic_target
+        and selected_candidate.capability_target
+        and selected_candidate.capability_target != cert_point.semantic_target
+    )
+    selected_target_relation = (
+        "fallback_cross_target"
+        if used_fallback_candidate_target
+        else ("exact" if selected_candidate is not None else "")
+    )
 
     if selected_candidate is not None:
         rationale = f"selected {selected_candidate.candidate_id}: {candidate_reasons.get(selected_candidate.candidate_id, '')}"
@@ -945,9 +1315,9 @@ def select_kb_candidates(
         if any("axis extraction ambiguous" in note for note in notes):
             rationale = "axis extraction ambiguous"
         else:
-            rationale = "same basis but no compatible candidate"
+            rationale = _same_basis_gap_rationale(cert_point, basis_candidates)
     elif basis_candidates:
-        rationale = "same basis but no compatible candidate"
+        rationale = _same_basis_gap_rationale(cert_point, basis_candidates)
     else:
         rationale = "no candidates for basis code"
 
@@ -960,4 +1330,6 @@ def select_kb_candidates(
         selected_candidate=selected_candidate,
         candidate_reasons=candidate_reasons,
         rationale=rationale,
+        used_fallback_candidate_target=used_fallback_candidate_target,
+        selected_target_relation=selected_target_relation,
     )
