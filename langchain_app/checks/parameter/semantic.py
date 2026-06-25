@@ -8,7 +8,7 @@
 
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Optional, Tuple, Protocol
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Protocol
 
 from .parser_core import parse_range_limit, parse_value_with_unit
 from .parser_domain import _parse_frequency_range, _parse_frequency_to_hz
@@ -584,7 +584,13 @@ def _infer_semantics_from_registry(
     cert_u: str,
     structured_fields: Optional[Dict[str, Any]] = None,
     parameter_contract: Optional[Dict[str, Any]] = None,
+    semantic_whitelist: Optional[Sequence[str]] = None,
 ) -> Optional[ParamSemantic]:
+    allowed_targets = {
+        _structured_text(target).lower()
+        for target in (semantic_whitelist or ())
+        if _structured_text(target)
+    }
     text_parts = [
         _structured_text(section_label),
         _structured_text(param_name),
@@ -615,7 +621,7 @@ def _infer_semantics_from_registry(
         point_text=combined_text,
         cert_u=cert_u,
         structured_fields=normalized_fields,
-    ):
+    ) and (not allowed_targets or "reference_oscillator" in allowed_targets):
         semantic = ParamSemantic(
             task_intent="reference_check",
             primary_quantity="relative_frequency",
@@ -639,6 +645,8 @@ def _infer_semantics_from_registry(
 
     scored_candidates: List[Tuple[int, str, Dict[str, Any], Tuple[str, ...]]] = []
     for semantic_target, rule in SEMANTIC_RULE_REGISTRY.items():
+        if allowed_targets and semantic_target not in allowed_targets:
+            continue
         scored = _score_registry_rule(
             semantic_target=semantic_target,
             rule=rule,
@@ -718,6 +726,7 @@ def infer_param_semantics(
     structured_fields: Optional[Dict[str, Any]] = None,
     section_label: str = "",
     parameter_contract: Optional[Dict[str, Any]] = None,
+    semantic_whitelist: Optional[Sequence[str]] = None,
 ) -> ParamSemantic:
     """
     推断参数语义（与原始 semantic_basis_selector.py 完全一致）
@@ -729,6 +738,7 @@ def infer_param_semantics(
         cert_u=cert_u,
         structured_fields=structured_fields,
         parameter_contract=parameter_contract,
+        semantic_whitelist=semantic_whitelist,
     )
     if registry_semantic is not None:
         return registry_semantic
@@ -2176,6 +2186,7 @@ def select_basis_with_audit(
     semantic_target_override: str = "",
     semantic_subtype_hint: str = "",
     candidate_target_preference: str = "",
+    semantic_whitelist: Optional[Sequence[str]] = None,
     override_note: str = "",
 ) -> SelectionResult:
     """
@@ -2184,6 +2195,12 @@ def select_basis_with_audit(
     新实现走确定性 selector，按候选唯一键返回结果；旧 decider 参数仅保留兼容性。
     """
     from .selector import normalize_cert_point, select_kb_candidates
+
+    allowed_targets = {
+        _structured_text(target).lower()
+        for target in (semantic_whitelist or ())
+        if _structured_text(target)
+    }
 
     cert_point, param = normalize_cert_point(
         basis_code=basis_code,
@@ -2197,8 +2214,9 @@ def select_basis_with_audit(
         point_value=point_value,
         parameter_contract=parameter_contract,
         parser_meta=parser_meta,
+        semantic_whitelist=semantic_whitelist,
     )
-    if semantic_target_override:
+    if semantic_target_override and (not allowed_targets or semantic_target_override.lower() in allowed_targets):
         notes = [note for note in (cert_point.normalization_notes or ()) if note != "unknown semantic"]
         if override_note:
             notes.append(override_note)

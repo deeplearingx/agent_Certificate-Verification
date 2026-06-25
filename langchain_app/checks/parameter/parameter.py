@@ -116,6 +116,7 @@ from .reporter import (
     enforce_batch_summary_from_table,
     extract_param_names_from_table,
 )
+from .rule_sets import ParameterRuleContext, resolve_parameter_rule_context
 
 
 LAST_QUERY_ERROR: Optional[str] = None
@@ -1212,6 +1213,7 @@ def _run_parameter_semantic_auditor(
     source_anomaly: Optional[Dict[str, Any]] = None,
     semantic_ambiguity: Optional[Dict[str, Any]] = None,
     budget: Optional[LLMAuditorBudget] = None,
+    semantic_whitelist: Sequence[str] = SEMANTIC_TARGET_WHITELIST,
 ) -> SemanticAuditorExecutionResult:
     should_run, signals = _should_trigger_semantic_auditor(
         selection_result=selection_result,
@@ -1261,12 +1263,12 @@ def _run_parameter_semantic_auditor(
         parameter_contract=_get_parameter_contract(param),
         selection_audit=dict(vars(getattr(selection_result, "audit", None))) if getattr(selection_result, "audit", None) is not None else {},
         candidate_summaries=candidate_summaries,
-        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+        semantic_whitelist=semantic_whitelist,
         suspicion_signals=signals,
     )
     validation_ok, validation_reason, sanitized = validate_semantic_auditor_decision(
         request_result=request_result,
-        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+        semantic_whitelist=semantic_whitelist,
         candidate_summaries=candidate_summaries,
     )
     decision_payload = sanitized or request_result.decision
@@ -1309,6 +1311,7 @@ def _run_parameter_semantic_auditor(
         "parser_meta": parser_meta,
         "normalized_fields": normalized_fields,
         "candidate_summaries": candidate_summaries,
+        "semantic_whitelist": list(semantic_whitelist),
         "client": client_state,
         "request": {
             "ok": request_result.request_ok,
@@ -1351,6 +1354,7 @@ def _run_parameter_semantic_auditor(
                 suggested_subtype=sanitized.suggested_semantic_subtype,
             ),
             candidate_target_preference=_coerce_text(sanitized.suggested_candidate_target_preference),
+            semantic_whitelist=semantic_whitelist,
             override_note=f"Semantic auditor suggestion accepted: {sanitized.suggested_semantic_target}",
         )
         replay_selected_kb = replay_result.selected[0] if getattr(replay_result, "selected", None) else None
@@ -1425,6 +1429,7 @@ def _run_parameter_planner(
     reference_val: str,
     error_val: str,
     point_value: str,
+    semantic_whitelist: Sequence[str] = SEMANTIC_TARGET_WHITELIST,
 ) -> PlannerExecutionResult:
     default_selected_candidate = getattr(selection_result, "selected_candidate", None)
     default_selected_kb = selection_result.selected[0] if getattr(selection_result, "selected", None) else None
@@ -1463,11 +1468,11 @@ def _run_parameter_planner(
         raw_field_summary=raw_field_summary,
         deterministic_rationale=_coerce_text(getattr(selection_result.audit, "rationale", "")),
         candidate_summaries=candidate_summaries,
-        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+        semantic_whitelist=semantic_whitelist,
     )
     validation_ok, validation_reason, sanitized_decision = validate_planner_decision(
         request_result=request_result,
-        semantic_whitelist=SEMANTIC_TARGET_WHITELIST,
+        semantic_whitelist=semantic_whitelist,
         raw_field_summary=raw_field_summary,
         candidate_summaries=candidate_summaries,
     )
@@ -1491,6 +1496,7 @@ def _run_parameter_planner(
         "normalized_fields": normalized_fields,
         "raw_field_summary": raw_field_summary,
         "candidate_summaries": candidate_summaries,
+        "semantic_whitelist": list(semantic_whitelist),
         "client": client_state,
         "request": {
             "ok": request_result.request_ok,
@@ -1648,6 +1654,7 @@ def _run_parameter_planner(
                 parser_meta=_get_parser_meta(param),
                 semantic_target_override=sanitized_decision.semantic_target,
                 candidate_target_preference=replay_target_preference,
+                semantic_whitelist=semantic_whitelist,
                 override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
             )
             formal_replay_trace["planner_candidate_replay"] = _planner_replay_result_summary(planner_prior_result)
@@ -1677,6 +1684,7 @@ def _run_parameter_planner(
             parser_meta=_get_parser_meta(param),
             semantic_target_override=sanitized_decision.semantic_target,
             candidate_target_preference=replay_target_preference,
+            semantic_whitelist=semantic_whitelist,
             override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
         )
         formal_replay_trace["same_basis_replay"] = _planner_replay_result_summary(retry_result)
@@ -5200,6 +5208,7 @@ def run_agentic_batch(
     cfg: Any,
     batch_index: int,
     semantic_auditor_budget: Optional[LLMAuditorBudget] = None,
+    rule_context: Optional[ParameterRuleContext] = None,
 ) -> BatchExecutionResult:
     """
     运行单个批次的 Agentic 核验
@@ -5215,11 +5224,23 @@ def run_agentic_batch(
 
     report.add_section("## 参数核验详情")
     report.add_section("")
+    if rule_context is not None:
+        trace_context = rule_context.to_trace()
+        report.add_section(
+            f"> Rule set: {trace_context.get('rule_set_id', 'N/A')} | "
+            f"Profiles: {', '.join(rule_context.profile_ids) or 'generic.default'}"
+        )
+        report.add_section("")
     report.add_section("| " + " | ".join(PARAM_RESULT_TABLE_HEADER) + " |")
     report.add_section("| " + " | ".join(["---"] * len(PARAM_RESULT_TABLE_HEADER)) + " |")
 
     rows: List[ParamCheckRow] = []
     planner_traces: List[Dict[str, Any]] = []
+    semantic_whitelist = (
+        tuple(rule_context.semantic_whitelist)
+        if rule_context is not None
+        else SEMANTIC_TARGET_WHITELIST
+    )
 
     for idx, param in enumerate(batch_params, 1):
         param_name = param.get("param_name", "unknown")
@@ -5264,6 +5285,7 @@ def run_agentic_batch(
                 point_value=point_value if point_value != "N/A" else "",
                 parameter_contract=_get_parameter_contract(param),
                 parser_meta=_get_parser_meta(param),
+                semantic_whitelist=semantic_whitelist,
             )
             selected_candidate = selection_result.selected_candidate
             selected_kb = selection_result.selected[0] if selection_result.selected else None
@@ -5292,6 +5314,7 @@ def run_agentic_batch(
             reference_val=reference_val,
             error_val=error_val,
             point_value=point_value,
+            semantic_whitelist=semantic_whitelist,
         )
         selection_result = planner_execution.selection_result
         selected_candidate = planner_execution.selected_candidate
@@ -5422,6 +5445,7 @@ def run_agentic_batch(
                 source_anomaly=source_anomaly,
                 semantic_ambiguity=semantic_ambiguity,
                 budget=semantic_auditor_budget,
+                semantic_whitelist=semantic_whitelist,
             )
             selection_result = semantic_auditor_execution.selection_result
             if semantic_auditor_execution.applied:
@@ -5527,6 +5551,7 @@ def run_agentic_batch(
                 source_anomaly=None,
                 semantic_ambiguity=None,
                 budget=semantic_auditor_budget,
+                semantic_whitelist=semantic_whitelist,
             )
             selection_result = semantic_auditor_execution.selection_result
             semantic_auditor_note = semantic_auditor_execution.note
@@ -5746,6 +5771,10 @@ def check_parameters(
 
     total_params = len(param_groups)
     total_measurement_points = len(all_cert_params)
+    overview_rule_context = resolve_parameter_rule_context(
+        instrument_name=instrument_name,
+        criterion=" ".join(_coerce_text(item) for item in criteria_list),
+    )
 
     report_lines = [
         "# CNAS 智能核验报告 (LangGraph Edition)",
@@ -5755,6 +5784,8 @@ def check_parameters(
         f"- 参数核验版本: {_build_param_check_version_stamp()}",
         ""
     ]
+
+    report_lines[len(report_lines) - 1:len(report_lines) - 1] = overview_rule_context.report_lines()
 
     document_review_reason = _resolve_document_parameter_review_reason(data, all_cert_params)
     if document_review_reason:
@@ -5861,6 +5892,10 @@ def check_parameters(
         LAST_QUERY_ERROR = None
         results_map: Dict[int, str] = {}
         criterion_rows: List[ParamCheckRow] = []
+        rule_context = resolve_parameter_rule_context(
+            instrument_name=instrument_name,
+            criterion=criterion,
+        )
 
         try:
             kb_raw_items = search_calibration_data(
@@ -6064,6 +6099,7 @@ def check_parameters(
                     cfg,
                     idx + 1,
                     semantic_auditor_budget,
+                    rule_context,
                 )
                 future_to_context[future] = (idx + 1, batch)
 

@@ -82,27 +82,62 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 
 不建议把完整 validator 复制到每个仪器目录。特殊 profile 应尽量只提供“路由和策略”，底层判定继续复用通用函数。
 
-## 5. 后续接入步骤
+## 5. 落地进展与后续步骤
 
-第一阶段已经完成：
+### 5.1 已完成（截至 2026-06-24）
 
-- 新增 profile 数据结构。
-- 按当前 PDF 分类建立第一批 profile。
-- 增加 profile registry 测试。
+- profile 数据结构（`InstrumentProfile`、`ProfileMatch`、`PROFILE_REGISTRY`）。
+- 第一批 profile：time_frequency 五类、rf_microwave、scope_function 两类、generic.default。
+- 可执行规则包层 `rule_sets/`（`InstrumentRuleSet`、`ParameterRuleContext`、按仪器类型分别构建）。
+- 路由器 `rule_sets/router.py::resolve_parameter_rule_context`。
+- 主流程接入：`parameter.py` 已 import router，`selector.py` / `semantic.py` 已接受 `semantic_whitelist` 参数过滤候选 target。
+- 防御断言：router 出口拒绝非通用类型的空 `semantic_targets`，避免新仪器类型忘列 targets 时静默放行所有规则。
 
-第二阶段建议接入：
+### 5.2 下一步：每人负责一类仪器的规则开发
 
-1. 在 `collect_certificate_params` 或批处理入口提取 `instrument_name`、`criterion`、`pdf_category`。
-2. 调用 `match_profiles(...)` 得到当前证书的 profile。
-3. 把 profile ID 和启用的 semantic targets 写入参数核验 trace。
-4. 在 `semantic.py` 和 `selector.py` 中只允许 profile 启用的 semantic target 参与候选排序。
-5. 将 GNSS、秒表、频标等特殊字段探针逐步从通用规则迁到 profile policy。
+参数核验后续按仪器类型分给不同成员，每人只改自己那类仪器的两个文件，PR 几乎不冲突：
 
-第三阶段新增仪器：
+| 成员 | 仪器类型 | 负责文件 |
+| --- | --- | --- |
+| A | `time_frequency` | `profiles/time_frequency.py`、`rule_sets/time_frequency.py` |
+| B | `rf_microwave` | `profiles/rf_microwave.py`、`rule_sets/rf_microwave.py` |
+| C | `scope_function` | `profiles/oscilloscope_function.py`、`rule_sets/oscilloscope_function.py` |
+| D | 集成 + `generic` | `profiles/general.py`、`rule_sets/generic.py`、`registry.py`、`router.py`、家族冲突仲裁 |
 
-1. 在 `profiles/` 新建或扩展对应文件。
-2. 增加 `InstrumentProfile`。
-3. 在 `registry.py` 注册。
-4. 增加一份最小测试，确认能匹配仪器名/规程号，并启用预期 semantic targets。
-5. 再补实际参数判定测试。
+#### 阶段 A：公共扩展（D 牵头一次性 PR）
+
+为支撑"按仪器开发不同核验规则"，给 `InstrumentRuleSet` 加四个向后兼容字段：
+
+- `field_probes: Mapping[str, str]` — subtype → 字段提取策略名（GNSS 的 IQ 偏置探针、秒表的日差探针等）。
+- `comparison_modes: Mapping[str, str]` — subtype → 范围/误差比较模式（如频标稳定度用 Allan、普通频率用相对误差）。
+- `kb_gap_policy: Literal["review", "error", "fail"]` — 知识库缺项时的判定口径。
+- `llm_context_hint: str` — 仪器专属 LLM 提示词增量。
+
+默认空 = 走通用路径，已有仪器类型无需修改。
+
+#### 阶段 B：各仪器类型补充内容（A/B/C/D 并行）
+
+每族在自己的 rule_set 里填上述四个字段；profile 里补充别名（仪器名 / 规程号 / PDF 目录）。
+
+#### 阶段 C：测试 fixture 与回归（每人各自）
+
+- 每族在 `tests/fixtures/parameter/<family>/` 放至少 3 份真实证书 JSON（PASS / FAIL / REVIEW 各 1）。
+- 至少三个测试：profile 匹配测试、semantic 白名单测试、判定测试。
+- 阶段启动前每人先用 `pdf/` 下本族证书跑 graph 生成 JSON，作为后续回归基线。
+
+### 5.3 新增仪器族扩展模板
+
+未来新增电学、温度、几何等仪器类型的固定 5 步：
+
+1. 在 `profiles/<family>.py` 新增或扩展 `InstrumentProfile`。
+2. 在 `rule_sets/<family>.py` 新增 `build_<family>_rule_set`，**必须显式列出 `semantic_targets`**，否则 router 防御断言会拒绝。
+3. 在 `profiles/registry.py` 的 `PROFILE_REGISTRY` 加入新 profile 列表。
+4. 在 `rule_sets/router.py` 的 `_FAMILY_BUILDERS` 注册新 family。
+5. 补测试：profile 匹配、白名单收敛、至少一个 PASS 判定。
+
+### 5.4 已识别的工程风险
+
+- **多种仪器类型同时命中**：GNSS 同时是时频和射频，目前 `match_profiles` 按 priority 取首位，owner 单一。建议 `InstrumentRuleSet` 加 `co_owners: Tuple[str, ...]`，多类型命中时所有 co_owner 都要 sign-off。
+- **selector 空白名单兜底**：`_target_allowed` 当 `semantic_whitelist` 为空时放行所有 target。已通过 router 出口断言保证非通用类型必定有 targets；兜底仅作为通用路径和未经 router 的旧调用方的保底。
+- **测试 fixture 准备**：没有真实证书 JSON，规则改动无法回归。阶段 C 启动前每人先准备好基线。
 

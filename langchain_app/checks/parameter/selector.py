@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import re
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from .contracts import normalize_parameter_contract, subtype_allowed_unit_families, subtype_bool_option
 from .parser_core import extract_basis_code, norm_code, parse_range_limit, parse_value_with_unit
@@ -363,6 +363,23 @@ def _normalize_parser_meta(parser_meta: Optional[Dict[str, Any]]) -> Dict[str, A
     return meta
 
 
+def _normalize_semantic_whitelist(semantic_whitelist: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for item in semantic_whitelist or ():
+        text = _coerce_text(item).lower()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        ordered.append(text)
+    return tuple(ordered)
+
+
+def _target_allowed(target: str, semantic_whitelist: Tuple[str, ...]) -> bool:
+    normalized = _coerce_text(target).lower()
+    return not semantic_whitelist or normalized in semantic_whitelist
+
+
 def _select_param_semantic(
     *,
     param_name: str,
@@ -372,7 +389,9 @@ def _select_param_semantic(
     structured_fields: Dict[str, Any],
     parameter_contract: Dict[str, Any],
     parser_meta: Optional[Dict[str, Any]] = None,
+    semantic_whitelist: Optional[Sequence[str]] = None,
 ) -> ParamSemantic:
+    allowed_targets = _normalize_semantic_whitelist(semantic_whitelist)
     normalized_meta = _normalize_parser_meta(parser_meta)
     parser_section_rule = normalized_meta.get("section_rule", "")
     parser_section_hint = normalized_meta.get("section_hint_rule", "")
@@ -381,7 +400,7 @@ def _select_param_semantic(
     parser_target = parser_section_hint or parser_section_rule
     contract_target = _coerce_text(parameter_contract.get("semantic_target")).lower()
     contract_confidence = float(parameter_contract.get("confidence") or 0.0)
-    if contract_target and contract_target != "unknown":
+    if contract_target and contract_target != "unknown" and _target_allowed(contract_target, allowed_targets):
         hinted_semantic = build_semantic_from_target_hint(
             semantic_target=contract_target,
             section_label=section_label or param_name,
@@ -406,7 +425,7 @@ def _select_param_semantic(
                     "parser_hint_confidence": float(hint_confidence or 0.0),
                 },
             )
-    if parser_section_rule and parser_section_rule != "unknown":
+    if parser_section_rule and parser_section_rule != "unknown" and _target_allowed(parser_section_rule, allowed_targets):
         hinted_semantic = build_semantic_from_target_hint(
             semantic_target=parser_section_rule,
             section_label=section_label or param_name,
@@ -436,6 +455,7 @@ def _select_param_semantic(
         structured_fields=structured_fields,
         section_label=section_label or param_name,
         parameter_contract=parameter_contract,
+        semantic_whitelist=allowed_targets,
     )
     if parser_section_rule and parser_section_rule != "unknown":
         return replace(
@@ -475,7 +495,9 @@ def normalize_cert_point(
     point_value: str = "",
     parameter_contract: Optional[Dict[str, Any]] = None,
     parser_meta: Optional[Dict[str, Any]] = None,
+    semantic_whitelist: Optional[Sequence[str]] = None,
 ) -> Tuple[NormalizedCertPoint, ParamSemantic]:
+    allowed_targets = _normalize_semantic_whitelist(semantic_whitelist)
     contract = normalize_parameter_contract(parameter_contract or {})
     measure_value = measure_value or _coerce_text(contract.get("measure_value"))
     reference_value = reference_value or _coerce_text(contract.get("reference_value"))
@@ -512,6 +534,7 @@ def normalize_cert_point(
         structured_fields=structured_fields,
         parameter_contract=contract,
         parser_meta=parser_meta,
+        semantic_whitelist=allowed_targets,
     )
     section_group = _infer_section_group(section_label, param_name)
 
@@ -578,9 +601,14 @@ def normalize_cert_point(
         axis_value = time_axis
 
     contract_target = _coerce_text(contract.get("semantic_target")).lower()
-    semantic_target = contract_target or _derive_semantic_target(param_semantic, section_group, axis_family, point_blob)
+    accepted_contract_target = contract_target if _target_allowed(contract_target, allowed_targets) else ""
+    semantic_target = accepted_contract_target or _derive_semantic_target(param_semantic, section_group, axis_family, point_blob)
     normalization_notes: List[str] = list(param_semantic.features.get("normalization_notes", ()) or ())
     required_fields_ok = bool(param_semantic.features.get("required_fields_ok", semantic_target != "unknown"))
+    if not _target_allowed(semantic_target, allowed_targets):
+        normalization_notes.append(f"semantic target not allowed by instrument rule set: {semantic_target}")
+        semantic_target = "unknown"
+        required_fields_ok = False
     if semantic_target == "unknown":
         normalization_notes.append("unknown semantic")
         required_fields_ok = False
