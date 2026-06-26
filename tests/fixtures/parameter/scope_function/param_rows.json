@@ -12,5 +12,19 @@
     "数据明细": {"标称周期 (Nominal)": "1 ms", "测量周期 (Measured)": "1.00001 ms", "允许误差 (Limit)": "±0.01%", "U (k=2)": "0.002%"},
     "__normalized_fields": {"reference_value": "1 ms", "measure_value": "1.00001 ms", "limit_value": "±0.01%", "cert_u": "0.002%"},
     "__parameter_contract": {"semantic_target": "period_accuracy", "unit_family": "time", "reference_value": "1 ms", "measure_value": "1.00001 ms", "limit_value": "±0.01%", "cert_u": "0.002%"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "frequency_bandwidth", "note": "示波器频带宽度单边下限：指示值150MHz ≥ ≥100 → PASS（GJB7691样例）"},
+    "项目名称": "频带宽度(Frequency Bandwidth)",
+    "数据明细": {"通道 (Channel)": "CH1", "指示值 (Indicated)": "150 MHz", "允许范围 (Limit)": "≥100", "U (k=2)": "2 MHz"},
+    "__normalized_fields": {"measure_value": "150 MHz", "limit_value": "≥100", "cert_u": "2 MHz"},
+    "__parameter_contract": {"semantic_target": "frequency_bandwidth", "unit_family": "frequency", "measure_value": "150 MHz", "limit_value": "≥100", "cert_u": "2 MHz"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "rise_time", "note": "示波器上升时间单边上限：指示值2.33ns ≤ ≤3.5 → PASS（GJB7691样例）"},
+    "项目名称": "上升时间(Rise Time)",
+    "数据明细": {"通道 (Channel)": "CH1", "指示值 (Indicated)": "2.33 ns", "允许范围 (Limit)": "≤3.5", "U (k=2)": "0.23 ns"},
+    "__normalized_fields": {"measure_value": "2.33 ns", "limit_value": "≤3.5", "cert_u": "0.23 ns"},
+    "__parameter_contract": {"semantic_target": "rise_time", "unit_family": "time", "measure_value": "2.33 ns", "limit_value": "≤3.5", "cert_u": "0.23 ns"}
   }
 ]

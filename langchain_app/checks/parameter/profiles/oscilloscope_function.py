@@ -14,11 +14,20 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
         family="scope_function",
         instrument_aliases=("示波器", "oscilloscope"),
         pdf_category_aliases=("示波器",),
-        semantic_targets=("frequency_accuracy", "period_accuracy", "dynamic_range"),
+        semantic_targets=(
+            "frequency_accuracy",
+            "period_accuracy",
+            "dynamic_range",
+            # 示波器专属单边限目标（样板）：频带宽度 ≥下限、上升时间 ≤上限。
+            "frequency_bandwidth",
+            "rise_time",
+        ),
         special_policies={
-            "gap": "幅度、垂直偏转、时基等示波器专属目标尚未在 SEMANTIC_CATALOG 中完整建模。",
+            "gap": "幅度、垂直偏转、直流偏置、输入阻抗、触发灵敏度等仍待建模；"
+                   "frequency_bandwidth/rise_time 已接入单边限判定样板，"
+                   "其语义识别(SEMANTIC_CATALOG 路由)仍需 scope owner 补齐。",
         },
-        verification_notes=("第一版只纳入已存在的通用 frequency/period/dynamic_range 目标。",),
+        verification_notes=("已纳入通用 frequency/period/dynamic_range + 示波器单边限 bandwidth/rise_time 样板。",),
         priority=60,
     ),
     InstrumentProfile(

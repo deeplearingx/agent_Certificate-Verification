@@ -17,12 +17,16 @@ from ...judgment.validator import verify_range_logic
 from .base import RangeEvalContext, NO_AMBIGUITY
 from .reference_oscillator import ReferenceOscillatorRangeHandler
 from .input_sensitivity import InputSensitivityRangeHandler
+from .scope_function import FrequencyBandwidthRangeHandler, RiseTimeRangeHandler
 
 
 # 顺序与原内联逻辑一致：reference_oscillator 负责歧义/override，input_sensitivity 负责复合范围策略。
+# 示波器单边限 handler 门控在 frequency_bandwidth/rise_time 目标上，对现有目标零副作用。
 SEMANTIC_RANGE_HANDLERS: Tuple[Any, ...] = (
     ReferenceOscillatorRangeHandler(),
     InputSensitivityRangeHandler(),
+    FrequencyBandwidthRangeHandler(),
+    RiseTimeRangeHandler(),
 )
 
 
