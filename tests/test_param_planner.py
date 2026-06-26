@@ -9,6 +9,7 @@ import pytest
 from pydantic import BaseModel
 
 from langchain_app.checks.parameter import parameter as parameter_module
+from langchain_app.checks.parameter.llm_assist import runtime as planner_runtime
 from langchain_app.checks.parameter.planner import (
     PlannerDecision,
     PlannerRequestResult,
@@ -177,7 +178,7 @@ def _planner_context_for_param(param: dict) -> dict:
 
 
 def _same_basis_candidates(kb_items: list[dict], criterion: str) -> list:
-    return [candidate for candidate, _ in parameter_module._planner_same_basis_candidate_pool(kb_items=kb_items, criterion=criterion)]
+    return [candidate for candidate, _ in planner_runtime._planner_same_basis_candidate_pool(kb_items=kb_items, criterion=criterion)]
 
 
 def _run_planner_case(
@@ -384,7 +385,7 @@ def test_validate_planner_decision_accepts_cert_u_binding():
 
 
 def test_apply_planner_field_bindings_skips_empty_optional_binding():
-    ok, reason, bound_values, condition_text = parameter_module._apply_planner_field_bindings(
+    ok, reason, bound_values, condition_text = planner_runtime._apply_planner_field_bindings(
         decision=PlannerDecision(
             action="suggest",
             semantic_target="modulation_quality",
@@ -410,7 +411,7 @@ def test_apply_planner_field_bindings_skips_empty_optional_binding():
 
 
 def test_apply_planner_field_bindings_skips_na_placeholder_binding():
-    ok, reason, bound_values, condition_text = parameter_module._apply_planner_field_bindings(
+    ok, reason, bound_values, condition_text = planner_runtime._apply_planner_field_bindings(
         decision=PlannerDecision(
             action="suggest",
             semantic_target="modulation_quality",
@@ -556,7 +557,7 @@ def test_semantic_auditor_does_not_trigger_for_source_field_gap_even_with_candid
         ranked_candidates=[candidate],
     )
 
-    should_run, signals = parameter_module._should_trigger_semantic_auditor(
+    should_run, signals = planner_runtime._should_trigger_semantic_auditor(
         selection_result=selection_result,
         parser_meta={"section_rule": "reference_oscillator"},
         cfg=cfg,
@@ -580,7 +581,7 @@ def test_semantic_auditor_triggers_for_fallback_cross_target_review(tmp_path):
     )
     selection_result = _daily_error_selection_result()
 
-    should_run, signals = parameter_module._should_trigger_semantic_auditor(
+    should_run, signals = planner_runtime._should_trigger_semantic_auditor(
         selection_result=selection_result,
         parser_meta={"section_rule": "period_accuracy"},
         cfg=cfg,
@@ -608,7 +609,7 @@ def test_semantic_auditor_does_not_trigger_for_uncertainty_only_review_without_r
         semantic_target="reference_oscillator",
     )
 
-    should_run, signals = parameter_module._should_trigger_semantic_auditor(
+    should_run, signals = planner_runtime._should_trigger_semantic_auditor(
         selection_result=selection_result,
         parser_meta={"section_rule": "reference_oscillator"},
         cfg=cfg,
@@ -1085,11 +1086,11 @@ def test_planner_replay_derives_target_preference_from_nominated_candidates():
         }
     ]
 
-    same_basis_pool = parameter_module._planner_same_basis_candidate_pool(kb_items=kb_items, criterion=criterion)
+    same_basis_pool = planner_runtime._planner_same_basis_candidate_pool(kb_items=kb_items, criterion=criterion)
     candidate_id = same_basis_pool[0][0].candidate_id
 
     assert (
-        parameter_module._planner_candidate_target_preference(
+        planner_runtime._planner_candidate_target_preference(
             same_basis_pool=same_basis_pool,
             candidate_ids=[candidate_id],
         )
