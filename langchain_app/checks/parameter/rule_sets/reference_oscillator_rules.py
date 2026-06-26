@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from ..text_utils import coerce_text as _coerce_text
-from ..param_access import (
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..foundation.param_access import (
     _get_parameter_contract,
     _get_detail_mapping,
     _get_parser_meta,
@@ -24,8 +24,8 @@ from ..param_access import (
     _is_point_only_value,
     _normalize_key_for_match,
 )
-from ..contracts import contract_source_value
-from ..semantic import KbCapability, _extract_frequency_hz_from_text
+from ..foundation.contracts import contract_source_value
+from ..knowledge.semantic import KbCapability, _extract_frequency_hz_from_text
 
 
 def _is_structured_flat_reference_oscillator_param(param: Dict[str, Any]) -> bool:

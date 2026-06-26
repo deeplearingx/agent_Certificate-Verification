@@ -2,7 +2,7 @@
 
 from types import SimpleNamespace
 
-from langchain_app.checks.parameter.kb_adapter import (
+from langchain_app.checks.parameter.knowledge.kb_adapter import (
     _candidate_matches_frequency_point,
     _format_kb_measured_display,
     _fallback_select_kb_entry,

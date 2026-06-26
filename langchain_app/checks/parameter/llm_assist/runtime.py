@@ -20,15 +20,15 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from langchain_app.utils import AppConfig
 from langchain_app.core import LLMClient
 
-from ..text_utils import coerce_text as _coerce_text
-from ..param_access import (
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..foundation.param_access import (
     _normalize_key_for_match,
     _get_detail_mapping,
     _get_normalized_mapping,
     _get_parameter_contract,
     _get_parser_meta,
 )
-from ..param_fields import (
+from ..parsing.param_fields import (
     _extract_param_measure_value,
     _extract_param_reference_value,
     _extract_param_error_value,
@@ -36,20 +36,20 @@ from ..param_fields import (
     _extract_param_limit_value,
     _extract_param_cert_u,
 )
-from ..parser_core import (
+from ..parsing.parser_core import (
     parse_value_with_unit,
     extract_basis_code,
     norm_code,
 )
-from ..semantic import (
+from ..knowledge.semantic import (
     KbCapability,
     select_basis_with_audit,
     _extract_frequency_hz_from_text,
 )
-from ..probe_resolution import _is_plain_hz_error
-from ..report_render import _format_explanation_block
-from ..rules import SEMANTIC_TARGET_WHITELIST
-from ..planner import (
+from ..judgment.probe_resolution import _is_plain_hz_error
+from ..reporting.report_render import _format_explanation_block
+from ..knowledge.rules import SEMANTIC_TARGET_WHITELIST
+from .planner import (
     PlannerRequestResult,
     SemanticAuditorRequestResult,
     assess_replay_improvement,
@@ -68,7 +68,7 @@ from ..planner import (
     validate_planner_decision,
     validate_semantic_auditor_decision,
 )
-from ..param_types import (
+from ..foundation.param_types import (
     LLMAuditorBudget,
     PlannerExecutionResult,
     SemanticAuditorExecutionResult,
@@ -354,7 +354,7 @@ def _planner_same_basis_candidate_pool(
     kb_items: List[Dict[str, Any]],
     criterion: str,
 ) -> List[Tuple[Any, Dict[str, Any]]]:
-    from ..selector import normalize_kb_candidate
+    from ..knowledge.selector import normalize_kb_candidate
 
     basis_code_norm = norm_code(extract_basis_code(criterion) or criterion or "")
     pool: List[Tuple[Any, Dict[str, Any]]] = []

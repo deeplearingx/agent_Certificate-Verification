@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 
-from ..text_utils import coerce_text as _coerce_text
+from ..foundation.text_utils import coerce_text as _coerce_text
 
 
 def _is_power_like_param_name(param_name: str) -> bool:

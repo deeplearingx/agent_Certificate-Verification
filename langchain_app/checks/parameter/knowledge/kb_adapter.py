@@ -18,10 +18,10 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import selector as _selector_module
-from .text_utils import coerce_text as _coerce_text
-from .param_access import _normalize_key_for_match
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..foundation.param_access import _normalize_key_for_match
 from .semantic import _extract_frequency_hz_from_text
-from .parser_domain import _parse_frequency_range, _parse_frequency_point_list
+from ..parsing.parser_domain import _parse_frequency_range, _parse_frequency_point_list
 from .rules import FALLBACK_SCORE_RULES
 
 

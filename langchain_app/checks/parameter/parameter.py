@@ -24,16 +24,16 @@ from threading import Lock
 from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.core.llm_client import describe_llm_exception
-from . import parser_core as _parser_core_module
-from . import parser_domain as _parser_domain_module
-from . import retrieval as _retrieval_module
-from . import semantic as _semantic_module
-from . import rules as _rules_module
-from . import planner as _planner_module
-from . import selector as _selector_module
-from . import validator as _validator_module
-from . import reporter as _reporter_module
-from .parser_core import (
+from .parsing import parser_core as _parser_core_module
+from .parsing import parser_domain as _parser_domain_module
+from .knowledge import retrieval as _retrieval_module
+from .knowledge import semantic as _semantic_module
+from .knowledge import rules as _rules_module
+from .llm_assist import planner as _planner_module
+from .knowledge import selector as _selector_module
+from .judgment import validator as _validator_module
+from .reporting import reporter as _reporter_module
+from .parsing.parser_core import (
     parse_value_with_unit,
     extract_basis_code,
     norm_code,
@@ -51,13 +51,13 @@ from .parser_core import (
     RANGE_TOOL_VALUE_PATTERNS,
     RANGE_TOOL_VALUE_PATTERNS_SAFE,
 )
-from .parser_domain import (
+from .parsing.parser_domain import (
     _parse_frequency_range,
     _parse_frequency_point_list,
     _is_power_unit,
     _is_voltage_unit,
 )
-from .contracts import (
+from .foundation.contracts import (
     contract_source_header,
     contract_source_value,
     infer_semantic_subtype,
@@ -67,20 +67,20 @@ from .contracts import (
     subtype_comparison_mode,
     subtype_probe_role,
 )
-from .retrieval import (
+from .knowledge.retrieval import (
     search_calibration_data,
     select_best_kb_entries,
     filter_kb_entries,
     parse_kb_entry,
 )
-from .semantic import (
+from .knowledge.semantic import (
     infer_param_semantics,
     KbCapability,
     select_basis_with_audit,
     semantic_filter_basis_entries,
     _extract_frequency_hz_from_text,
 )
-from .planner import (
+from .llm_assist.planner import (
     SemanticAuditorRequestResult,
     assess_replay_improvement,
     parameter_semantic_auditor_candidate_limit,
@@ -100,15 +100,15 @@ from .planner import (
     validate_semantic_auditor_decision,
     validate_planner_decision,
 )
-from .rules import FALLBACK_SCORE_RULES
-from .rules import SEMANTIC_RULE_REGISTRY, SEMANTIC_TARGET_WHITELIST
-from .validator import (
+from .knowledge.rules import FALLBACK_SCORE_RULES
+from .knowledge.rules import SEMANTIC_RULE_REGISTRY, SEMANTIC_TARGET_WHITELIST
+from .judgment.validator import (
     extract_primary_unit_token,
     verify_range_logic,
     verify_error_logic,
     verify_uncertainty_logic,
 )
-from .reporter import (
+from .reporting.reporter import (
     build_param_table,
     build_batch_summary_table,
     enforce_kb_missing_fail,
@@ -117,8 +117,8 @@ from .reporter import (
     extract_param_names_from_table,
 )
 from .rule_sets import ParameterRuleContext, resolve_parameter_rule_context
-from .text_utils import coerce_text as _coerce_text
-from .param_access import (
+from .foundation.text_utils import coerce_text as _coerce_text
+from .foundation.param_access import (
     _normalize_key_for_match,
     _extract_alias_value,
     _get_detail_mapping,
@@ -151,7 +151,7 @@ from .rule_sets.power_rules import (
     _looks_like_power_value,
 )
 from .rule_sets.semantic_rules import RangeEvalContext, evaluate_range
-from .param_fields import (
+from .parsing.param_fields import (
     _build_measure_context_from_detail,
     _extract_param_condition_text,
     _extract_param_measure_value,
@@ -168,7 +168,7 @@ from .param_fields import (
     _extract_param_limit_value,
     _extract_param_cert_u,
 )
-from .probe_resolution import (
+from .judgment.probe_resolution import (
     _is_plain_hz_error,
     _is_plain_cert_u_header,
     _resolve_effective_probe_subtype,
@@ -178,7 +178,7 @@ from .probe_resolution import (
     _absolute_probe_text,
     _resolve_range_probe_value,
 )
-from .kb_adapter import (
+from .knowledge.kb_adapter import (
     _candidate_matches_frequency_point,
     _format_kb_measured_display,
     _fallback_select_kb_entry,
@@ -189,7 +189,7 @@ from .kb_adapter import (
     _audit_axis_labels_for_candidate,
     _format_cert_axis_for_candidate,
 )
-from .report_render import (
+from .reporting.report_render import (
     _escape_markdown_table_cell,
     _format_explanation_block,
     _format_reason_summary,
@@ -219,7 +219,7 @@ from .report_render import (
     _render_basis_audit_section,
     _render_merged_summary_section,
 )
-from .param_types import (
+from .foundation.param_types import (
     EvaluationRecord,
     ParamCheckRow,
     BatchExecutionResult,
@@ -227,7 +227,7 @@ from .param_types import (
     SemanticAuditorExecutionResult,
     LLMAuditorBudget,
 )
-from .evaluation import (
+from .judgment.evaluation import (
     _evaluate_reference_measure_error_consistency,
     _evaluate_selected_kb_results,
     _resolve_selected_kb_status,
@@ -424,7 +424,7 @@ from .llm_assist.runtime import (
 
 
 # 批处理编排已抽至 batch.py（Phase 15）。
-from .batch import (
+from .reporting.batch import (
     STANDARD_PARAMETER_PARSE_SOURCES,
     _resolve_document_parameter_review_reason,
     _build_error_rows_for_params,

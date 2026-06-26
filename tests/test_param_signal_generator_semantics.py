@@ -23,9 +23,9 @@ import md_parser_no_llm as md_parser_module
 
 from md_parser_no_llm import parse_md_to_json, _build_measurement_row
 from langchain_app.checks.parameter import parameter as parameter_module
-from langchain_app.checks.parameter import rules as rules_module
-from langchain_app.checks.parameter import semantic as semantic_module
-from langchain_app.checks.parameter import selector as selector_module
+from langchain_app.checks.parameter.knowledge import rules as rules_module
+from langchain_app.checks.parameter.knowledge import semantic as semantic_module
+from langchain_app.checks.parameter.knowledge import selector as selector_module
 
 
 def test_signal_generator_sections_and_point_aliases_parse_generically():

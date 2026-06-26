@@ -10,9 +10,9 @@ import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Protocol
 
-from .parser_core import parse_range_limit, parse_value_with_unit
-from .parser_domain import _parse_frequency_range, _parse_frequency_to_hz
-from .contracts import infer_contract_unit_family, infer_semantic_subtype, normalize_parameter_contract
+from ..parsing.parser_core import parse_range_limit, parse_value_with_unit
+from ..parsing.parser_domain import _parse_frequency_range, _parse_frequency_to_hz
+from ..foundation.contracts import infer_contract_unit_family, infer_semantic_subtype, normalize_parameter_contract
 from .rules import (
     AMBIGUOUS_CRYSTAL_FREQUENCY_MEASURED_ALIASES,
     FALLBACK_SCORE_RULES,

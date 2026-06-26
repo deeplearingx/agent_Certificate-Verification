@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
-from .semantic import KbCapability
+from ..knowledge.semantic import KbCapability
 
 
 @dataclass

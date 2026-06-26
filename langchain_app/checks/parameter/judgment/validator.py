@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 # 灵活的导入方式 - 支持包导入和直接导入
 try:
-    from .parser_core import (
+    from ..parsing.parser_core import (
         parse_value_with_unit,
         parse_range_limit,
         parse_symmetric_limit,
@@ -22,7 +22,7 @@ try:
         parse_unicode_sci_number,
         to_plain_decimal,
     )
-    from .parser_domain import _parse_frequency_point_list, _is_power_unit, _is_voltage_unit
+    from ..parsing.parser_domain import _parse_frequency_point_list, _is_power_unit, _is_voltage_unit
 except ImportError:
     import importlib.util
     import os

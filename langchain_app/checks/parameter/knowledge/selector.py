@@ -8,9 +8,9 @@ from dataclasses import dataclass, field, replace
 import re
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-from .contracts import normalize_parameter_contract, subtype_allowed_unit_families, subtype_bool_option
-from .parser_core import extract_basis_code, norm_code, parse_range_limit, parse_value_with_unit
-from .parser_domain import (
+from ..foundation.contracts import normalize_parameter_contract, subtype_allowed_unit_families, subtype_bool_option
+from ..parsing.parser_core import extract_basis_code, norm_code, parse_range_limit, parse_value_with_unit
+from ..parsing.parser_domain import (
     _parse_frequency_point_list,
     _parse_frequency_range,
     _parse_frequency_to_hz,

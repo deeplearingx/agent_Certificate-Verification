@@ -1,6 +1,6 @@
 import unittest
 
-from langchain_app.checks.parameter.reporter import build_batch_summary_table
+from langchain_app.checks.parameter.reporting.reporter import build_batch_summary_table
 
 
 class ReporterMarkdownEscapeTest(unittest.TestCase):

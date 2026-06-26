@@ -1,4 +1,4 @@
-from langchain_app.checks.parameter.contracts import build_parameter_contract
+from langchain_app.checks.parameter.foundation.contracts import build_parameter_contract
 
 
 def test_build_parameter_contract_prefers_period_accuracy_for_output_time_interval_error_rows():

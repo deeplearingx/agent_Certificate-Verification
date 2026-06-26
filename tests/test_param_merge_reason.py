@@ -1,5 +1,5 @@
 from langchain_app.checks.parameter import parameter as parameter_module
-from langchain_app.checks.parameter import batch as batch_module
+from langchain_app.checks.parameter.reporting import batch as batch_module
 
 
 def _make_row(*, basis_code: str, status: str, reason: str) -> parameter_module.ParamCheckRow:

@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 
-from langchain_app.checks.parameter.validator import verify_range_logic
+from langchain_app.checks.parameter.judgment.validator import verify_range_logic
 
 
 def _payload(result: str) -> dict:

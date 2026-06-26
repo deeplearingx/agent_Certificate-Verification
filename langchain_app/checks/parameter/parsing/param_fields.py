@@ -15,8 +15,8 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from .text_utils import coerce_text as _coerce_text
-from .param_access import (
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..foundation.param_access import (
     _get_parameter_contract,
     _get_detail_mapping,
     _get_normalized_mapping,
@@ -27,15 +27,15 @@ from .param_access import (
     _is_point_only_value,
     _sanitize_cert_u_text,
 )
-from .contracts import contract_source_value, contract_source_header
+from ..foundation.contracts import contract_source_value, contract_source_header
 from .parser_core import parse_value_with_unit
 from .parser_domain import _parse_frequency_range, _parse_frequency_point_list
-from .rule_sets.reference_oscillator_rules import (
+from ..rule_sets.reference_oscillator_rules import (
     _is_reference_oscillator_param_name,
     _extract_reference_oscillator_frequency_value,
     _is_plausible_reference_oscillator_frequency,
 )
-from .rule_sets.power_rules import (
+from ..rule_sets.power_rules import (
     _is_power_like_param_name,
     _looks_like_power_value,
 )

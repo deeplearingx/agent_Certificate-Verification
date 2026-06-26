@@ -18,12 +18,12 @@ from typing import Any, Optional, List, Dict, Tuple, Type, Literal, Callable
 
 from pydantic import BaseModel, Field, create_model
 
-from langchain_app.checks.parameter.contracts import (
+from langchain_app.checks.parameter.foundation.contracts import (
     build_parameter_contract,
     parameter_contract_schema_version,
 )
-from langchain_app.checks.parameter.rules import SECTION_TITLE_ALIASES
-from langchain_app.checks.parameter.rules import (
+from langchain_app.checks.parameter.knowledge.rules import SECTION_TITLE_ALIASES
+from langchain_app.checks.parameter.knowledge.rules import (
     PERIOD_ACCURACY_ERROR_HEADER_ALIASES,
     PERIOD_ACCURACY_SECTION_ALIASES,
 )

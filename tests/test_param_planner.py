@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 from langchain_app.checks.parameter import parameter as parameter_module
 from langchain_app.checks.parameter.llm_assist import runtime as planner_runtime
-from langchain_app.checks.parameter.planner import (
+from langchain_app.checks.parameter.llm_assist.planner import (
     PlannerDecision,
     PlannerRequestResult,
     audit_kb_capability_candidates,
@@ -26,8 +26,8 @@ from langchain_app.checks.parameter.planner import (
     should_trigger_planner,
     validate_planner_decision,
 )
-from langchain_app.checks.parameter.semantic import infer_kb_capability
-from langchain_app.checks.parameter.semantic import SelectionAudit, SelectionResult, select_basis_with_audit
+from langchain_app.checks.parameter.knowledge.semantic import infer_kb_capability
+from langchain_app.checks.parameter.knowledge.semantic import SelectionAudit, SelectionResult, select_basis_with_audit
 from langchain_app.core.llm_client import LLMInvocationError, describe_llm_exception
 from langchain_app.utils import AppConfig
 

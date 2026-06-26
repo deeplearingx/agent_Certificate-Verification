@@ -1,4 +1,4 @@
-from langchain_app.checks.parameter.semantic import (
+from langchain_app.checks.parameter.knowledge.semantic import (
     FirstCandidateDecider,
     infer_kb_capability,
     infer_param_semantics,

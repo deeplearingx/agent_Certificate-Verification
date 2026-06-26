@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 
-from langchain_app.checks.parameter.contracts import parameter_contract_schema_version
+from langchain_app.checks.parameter.foundation.contracts import parameter_contract_schema_version
 from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signature
 from langchain_app.services.parsing import json_cache_needs_refresh
 

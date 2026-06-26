@@ -15,10 +15,10 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .text_utils import coerce_text as _coerce_text
-from .parser_core import parse_value_with_unit, _normalize_unit_text
-from .semantic import KbCapability
-from .param_types import ParamCheckRow, EvaluationRecord
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..parsing.parser_core import parse_value_with_unit, _normalize_unit_text
+from ..knowledge.semantic import KbCapability
+from ..foundation.param_types import ParamCheckRow, EvaluationRecord
 
 
 def _escape_markdown_table_cell(value: Any) -> str:

@@ -14,7 +14,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from .parser_core import parse_range_limit, parse_value_with_unit
-from .rules import KB_MEASURED_RULES, PARAMETER_NAME_RULES
+from ..knowledge.rules import KB_MEASURED_RULES, PARAMETER_NAME_RULES
 
 def _is_power_unit(unit: str) -> bool:
     """判断是否是功率单位（dBm, dBmV等）"""
@@ -801,7 +801,7 @@ def _apply_semantic_basis_prefilter(
     kb_items: List[Dict[str, Any]],
     batch_params: List[Dict[str, Any]],
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
-    from .semantic import infer_param_semantics, select_basis_with_audit
+    from ..knowledge.semantic import infer_param_semantics, select_basis_with_audit
 
     if not kb_items or not batch_params:
         return kb_items, []

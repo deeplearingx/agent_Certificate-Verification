@@ -1,6 +1,6 @@
 from langchain_app.checks.parameter.rule_sets import resolve_parameter_rule_context
 from langchain_app.checks.parameter.rule_sets.common import InstrumentRuleSet
-from langchain_app.checks.parameter.selector import normalize_cert_point
+from langchain_app.checks.parameter.knowledge.selector import normalize_cert_point
 
 
 def test_rule_router_selects_gnss_flow_with_signal_quality_targets():

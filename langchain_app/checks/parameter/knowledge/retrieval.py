@@ -25,7 +25,7 @@ from langchain_app.retrieval.types import (
     RetrievalResponse,
     response_from_legacy_dicts,
 )
-from .parser_domain import _filter_kb_entries_multidimensional
+from ..parsing.parser_domain import _filter_kb_entries_multidimensional
 from .rules import PLACEHOLDER_INSTRUMENT_NAMES
 
 

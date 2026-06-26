@@ -15,25 +15,25 @@ from __future__ import annotations
 import re
 from typing import Any, Dict, Optional
 
-from .text_utils import coerce_text as _coerce_text
-from .param_access import (
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..foundation.param_access import (
     _get_parameter_contract,
     _get_parser_meta,
     _normalize_key_for_match,
 )
-from .contracts import (
+from ..foundation.contracts import (
     contract_source_value,
     infer_semantic_subtype,
     subtype_probe_role,
     subtype_comparison_mode,
     subtype_text_option,
 )
-from .parser_core import parse_value_with_unit
-from .parser_domain import _is_power_unit, _is_voltage_unit
+from ..parsing.parser_core import parse_value_with_unit
+from ..parsing.parser_domain import _is_power_unit, _is_voltage_unit
 from .validator import extract_primary_unit_token
-from .semantic import KbCapability
-from .param_fields import _extract_frequency_token_from_text
-from .rule_sets.reference_oscillator_rules import (
+from ..knowledge.semantic import KbCapability
+from ..parsing.param_fields import _extract_frequency_token_from_text
+from ..rule_sets.reference_oscillator_rules import (
     _reference_oscillator_explicit_frequency_probes,
     _is_plausible_reference_oscillator_frequency,
     _is_carrier_frequency_error_capability,

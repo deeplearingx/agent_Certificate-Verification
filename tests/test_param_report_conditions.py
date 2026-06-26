@@ -21,7 +21,7 @@ from langchain_app.checks.parameter.parameter import (
     _summarize_check_result,
     _simplify_review_reason_text,
 )
-from langchain_app.checks.parameter.validator import verify_error_logic
+from langchain_app.checks.parameter.judgment.validator import verify_error_logic
 
 
 def test_extract_param_condition_text_from_power_table_detail():

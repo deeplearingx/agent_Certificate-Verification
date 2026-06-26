@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from langchain_app.checks.parameter.contracts import parameter_contract_schema_version
+from langchain_app.checks.parameter.foundation.contracts import parameter_contract_schema_version
 from langchain_app.core.embedding_loader import configure_torch_cuda_allocator
 from langchain_app.services.field_normalizer import normalize_certificate_json_file
 from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signature

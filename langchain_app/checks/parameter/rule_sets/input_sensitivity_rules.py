@@ -17,13 +17,13 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from ..parser_core import (
+from ..parsing.parser_core import (
     parse_value_with_unit,
     _extract_value_token,
     _normalize_unit_text,
 )
-from ..validator import verify_range_logic
-from ..text_utils import coerce_text as _coerce_text
+from ..judgment.validator import verify_range_logic
+from ..foundation.text_utils import coerce_text as _coerce_text
 
 
 def _is_input_sensitivity_match_item(match_item: str, range_val: str = "") -> bool:

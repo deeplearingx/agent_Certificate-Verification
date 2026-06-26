@@ -17,34 +17,34 @@ import math
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from .text_utils import coerce_text as _coerce_text
-from .param_types import EvaluationRecord, ParamCheckRow
-from .param_access import (
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..foundation.param_types import EvaluationRecord, ParamCheckRow
+from ..foundation.param_access import (
     _get_parameter_contract,
     _get_normalized_mapping,
     _get_detail_mapping,
 )
-from .contracts import contract_source_value
-from .parser_core import parse_value_with_unit, _normalize_unit_text
-from .parser_domain import _is_power_unit, _is_voltage_unit
+from ..foundation.contracts import contract_source_value
+from ..parsing.parser_core import parse_value_with_unit, _normalize_unit_text
+from ..parsing.parser_domain import _is_power_unit, _is_voltage_unit
 from .validator import verify_error_logic, verify_uncertainty_logic, extract_primary_unit_token
-from .kb_adapter import (
+from ..knowledge.kb_adapter import (
     _extract_kb_error_limit,
     _format_uncertainty_text,
     _format_kb_measured_display,
 )
-from .param_fields import _extract_param_limit_value
+from ..parsing.param_fields import _extract_param_limit_value
 from .probe_resolution import (
     _resolve_range_probe_value,
     _resolve_uncertainty_probe_value,
     _resolve_uncertainty_comparability,
     _uncertainty_representation_kind,
 )
-from .rule_sets.reference_oscillator_rules import _is_plausible_reference_oscillator_frequency
-from .rule_sets.semantic_rules import RangeEvalContext, evaluate_range
-from .rule_sets import ParameterRuleContext
-from .semantic import KbCapability
-from .report_render import _classify_review_reason
+from ..rule_sets.reference_oscillator_rules import _is_plausible_reference_oscillator_frequency
+from ..rule_sets.semantic_rules import RangeEvalContext, evaluate_range
+from ..rule_sets import ParameterRuleContext
+from ..knowledge.semantic import KbCapability
+from ..reporting.report_render import _classify_review_reason
 
 
 def _evaluate_reference_measure_error_consistency(

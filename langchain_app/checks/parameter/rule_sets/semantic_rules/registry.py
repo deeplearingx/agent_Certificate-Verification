@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, Tuple
 
-from ...validator import verify_range_logic
+from ...judgment.validator import verify_range_logic
 from .base import RangeEvalContext, NO_AMBIGUITY
 from .reference_oscillator import ReferenceOscillatorRangeHandler
 from .input_sensitivity import InputSensitivityRangeHandler

@@ -21,7 +21,7 @@ if "chromadb" not in sys.modules:
 
 
 from langchain_app.checks.parameter import parameter as parameter_module
-from langchain_app.checks.parameter.semantic import select_basis_with_audit
+from langchain_app.checks.parameter.knowledge.semantic import select_basis_with_audit
 
 
 class ParameterUncertaintyBasisTest(unittest.TestCase):

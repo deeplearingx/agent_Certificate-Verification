@@ -177,18 +177,26 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 `parameter_check_wrapper` / `run_llm_mode`、运行时重绑定基础设施与版本戳）；仪器/语义专属逻辑、
 字段提取、探针解析、KB 适配、报告渲染、单行评估、LLM 辅助调度、批处理编排均已拆为单向依赖、可单测的模块。
 
-### 6.1 分层（依赖严格自底向上，下层绝不反向 import `parameter.py`）
+### 6.1 分层（物理子包按层归类，依赖严格自底向上，下层绝不反向 import `parameter.py`）
+
+每一层对应一个**物理子包目录**，import 路径即层次：
 
 ```
-L0 基础   text_utils · param_access · contracts · param_types
-L1 解析   parser_core · parser_domain · parser_io · param_fields
-L2 检索/语义/选择  retrieval · semantic · rules · selector · kb_adapter
-L3 识别/准入       profiles/ · rule_sets/{common,router,<family>}
-L4 判定           validator · probe_resolution · rule_sets/<family>_rules · rule_sets/semantic_rules/
-L5 评估/记录      evaluation
-L6 LLM 辅助       llm_assist/runtime（planner / semantic-auditor 调度）
-L7 编排/报告/入口  batch（run_agentic_batch + 行合并/收集）· report_render · reporter · parameter.py(入口)
+parameter/
+├─ parameter.py                入口层：check_parameters / parameter_check_wrapper / run_llm_mode
+│                              + 运行时重绑定基础设施 + 版本戳
+├─ foundation/   (L0 基础)     text_utils · param_access · contracts · param_types
+├─ parsing/      (L1 解析)     parser_core · parser_domain · parser_io · param_fields
+├─ knowledge/    (L2 检索/语义/选择)  retrieval · semantic · rules · selector · kb_adapter
+├─ profiles/     (L3 识别)     <family> 别名 + semantic_targets + registry
+├─ rule_sets/    (L3-L4 准入/判定)  common · router · <family> · <family>_rules · semantic_rules/
+├─ judgment/     (L4-L5 判定/评估)  validator · probe_resolution · evaluation
+├─ llm_assist/   (L6 LLM 辅助)  runtime（planner/auditor 调度）· planner（决策客户端）
+└─ reporting/    (L7 编排/报告)  batch（run_agentic_batch + 行合并/收集）· report_render · reporter
 ```
+
+> import 风格：包内统一用相对导入（`from ..knowledge.selector import X`）；包外/测试用绝对路径
+> （`from langchain_app.checks.parameter.knowledge.selector import X`）。
 
 > 运行时热重载边界：`parameter._refresh_runtime_dependency_bindings()` 的快路径只刷新
 > parameter.py 自身对深层依赖的绑定；已抽出的同级模块（batch / evaluation / llm_assist.runtime

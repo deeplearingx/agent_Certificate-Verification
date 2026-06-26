@@ -1,13 +1,13 @@
 import json
 import unittest
 
-from langchain_app.checks.parameter.contracts import build_parameter_contract
-from langchain_app.checks.parameter.parser_core import parse_range_limit
-from langchain_app.checks.parameter.parser_domain import _parse_frequency_point_list, _parse_range_to_base_units
-from langchain_app.checks.parameter import selector as selector_module
-from langchain_app.checks.parameter.semantic import infer_kb_capability, select_basis_with_audit
-from langchain_app.checks.parameter.selector import normalize_cert_point, normalize_kb_candidate, select_kb_candidates
-from langchain_app.checks.parameter.validator import verify_range_logic, verify_uncertainty_logic
+from langchain_app.checks.parameter.foundation.contracts import build_parameter_contract
+from langchain_app.checks.parameter.parsing.parser_core import parse_range_limit
+from langchain_app.checks.parameter.parsing.parser_domain import _parse_frequency_point_list, _parse_range_to_base_units
+from langchain_app.checks.parameter.knowledge import selector as selector_module
+from langchain_app.checks.parameter.knowledge.semantic import infer_kb_capability, select_basis_with_audit
+from langchain_app.checks.parameter.knowledge.selector import normalize_cert_point, normalize_kb_candidate, select_kb_candidates
+from langchain_app.checks.parameter.judgment.validator import verify_range_logic, verify_uncertainty_logic
 
 
 KB_ENTRIES = [
@@ -1104,7 +1104,7 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         self.assertEqual(cert_point.axis_value, 10_000_000.0)
 
     def test_time_axis_extractor_does_not_misread_hz_as_hours(self):
-        from langchain_app.checks.parameter.selector import _extract_time_axis_from_text
+        from langchain_app.checks.parameter.knowledge.selector import _extract_time_axis_from_text
 
         self.assertIsNone(_extract_time_axis_from_text("0.35 Hz"))
         self.assertIsNone(_extract_time_axis_from_text("-0.15 Hz"))

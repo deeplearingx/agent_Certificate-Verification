@@ -6,7 +6,7 @@
 包含完整的参数解析、验证和报告生成功能。
 主入口函数使用惰性导入，避免在只使用底层工具时强制加载 LLM 依赖。
 """
-from .parser_core import (
+from .parsing.parser_core import (
     parse_value_with_unit,
     parse_range_limit,
     parse_symmetric_limit,
@@ -24,7 +24,7 @@ from .parser_core import (
     RANGE_TOOL_VALUE_PATTERNS,
     RANGE_TOOL_VALUE_PATTERNS_SAFE,
 )
-from .parser_domain import (
+from .parsing.parser_domain import (
     _is_power_unit,
     _is_voltage_unit,
     _parse_frequency_to_hz,
@@ -41,7 +41,7 @@ from .parser_domain import (
     _filter_kb_entries_by_power,
     _filter_kb_entries_multidimensional,
 )
-from .parser_core import (
+from .parsing.parser_core import (
     _unit_multiplier_from_text,
     _normalize_unit_text,
     extract_value_token,
@@ -52,24 +52,24 @@ from .parser_core import (
     _normalize_formula_unit,
     convert_time_unit,
 )
-from .semantic import (
+from .knowledge.semantic import (
     infer_param_semantics,
     select_basis_with_audit,
     semantic_filter_basis_entries,
 )
-from .validator import (
+from .judgment.validator import (
     verify_range_logic,
     verify_error_logic,
     verify_uncertainty_logic,
 )
-from .selector import (
+from .knowledge.selector import (
     NormalizedKbCandidate,
     NormalizedCertPoint,
     normalize_cert_point,
     normalize_kb_candidate,
     select_kb_candidates,
 )
-from .reporter import (
+from .reporting.reporter import (
     build_param_table,
     build_batch_summary_table,
     enforce_kb_missing_fail,
@@ -133,7 +133,7 @@ def __getattr__(name):
         }
         return namespace[name]
     if name in {"search_calibration_data", "filter_kb_entries", "parse_kb_entry"}:
-        from .retrieval import filter_kb_entries, parse_kb_entry, search_calibration_data
+        from .knowledge.retrieval import filter_kb_entries, parse_kb_entry, search_calibration_data
 
         namespace = {
             "search_calibration_data": search_calibration_data,

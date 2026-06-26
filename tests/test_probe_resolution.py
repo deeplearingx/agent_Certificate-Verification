@@ -6,7 +6,7 @@ worktree 无样本数据，合成用例首要目的是逐一执行每个解析�
 
 from types import SimpleNamespace
 
-from langchain_app.checks.parameter.probe_resolution import (
+from langchain_app.checks.parameter.judgment.probe_resolution import (
     _is_plain_hz_error,
     _is_plain_cert_u_header,
     _resolve_effective_probe_subtype,

@@ -4,7 +4,7 @@ worktree 无样本数据，这些合成用例的首要目的是逐一执行每�
 捕获因遗漏导入导致的 NameError；同时锁定若干确定性返回值。
 """
 
-from langchain_app.checks.parameter.param_fields import (
+from langchain_app.checks.parameter.parsing.param_fields import (
     _build_measure_context_from_detail,
     _extract_param_condition_text,
     _extract_param_measure_value,

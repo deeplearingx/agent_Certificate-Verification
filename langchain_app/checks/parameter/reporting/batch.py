@@ -14,17 +14,17 @@ from typing import Any, Dict, List, Optional
 
 from langchain_app.core import LLMClient, VerificationReport
 
-from .text_utils import coerce_text as _coerce_text
-from .parser_core import extract_basis_code
-from .semantic import (
+from ..foundation.text_utils import coerce_text as _coerce_text
+from ..parsing.parser_core import extract_basis_code
+from ..knowledge.semantic import (
     KbCapability,
     select_basis_with_audit,
     _extract_frequency_hz_from_text,
 )
-from .rules import SEMANTIC_TARGET_WHITELIST
-from .rule_sets import ParameterRuleContext
-from .param_access import _get_parameter_contract, _get_parser_meta
-from .param_fields import (
+from ..knowledge.rules import SEMANTIC_TARGET_WHITELIST
+from ..rule_sets import ParameterRuleContext
+from ..foundation.param_access import _get_parameter_contract, _get_parser_meta
+from ..parsing.param_fields import (
     _extract_param_condition_text,
     _extract_param_measure_value,
     _extract_param_reference_value,
@@ -33,14 +33,14 @@ from .param_fields import (
     _extract_param_limit_value,
     _extract_param_cert_u,
 )
-from .rule_sets.reference_oscillator_rules import (
+from ..rule_sets.reference_oscillator_rules import (
     _is_structured_flat_reference_oscillator_param,
     _is_reference_frequency_param,
 )
-from .rule_sets.input_sensitivity_rules import (
+from ..rule_sets.input_sensitivity_rules import (
     _resolve_input_sensitivity_business_override,
 )
-from .kb_adapter import (
+from ..knowledge.kb_adapter import (
     _candidate_matches_frequency_point,
     _fallback_select_kb_entry,
     _format_normalized_axis_value,
@@ -61,19 +61,19 @@ from .report_render import (
     _row_anomaly_flags,
     _row_to_markdown_line,
 )
-from .param_types import (
+from ..foundation.param_types import (
     ParamCheckRow,
     BatchExecutionResult,
     LLMAuditorBudget,
 )
-from .evaluation import (
+from ..judgment.evaluation import (
     _evaluate_selected_kb_results,
     _resolve_selected_kb_status,
     _build_point_key,
     _build_evaluation_record,
     _record_to_param_check_row,
 )
-from .llm_assist.runtime import (
+from ..llm_assist.runtime import (
     _normalized_fields_for_llm,
     _run_parameter_planner,
     _run_parameter_semantic_auditor,

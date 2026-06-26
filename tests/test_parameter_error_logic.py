@@ -1,7 +1,7 @@
 import json
 import unittest
 
-from langchain_app.checks.parameter.validator import verify_error_logic
+from langchain_app.checks.parameter.judgment.validator import verify_error_logic
 
 
 class ParameterErrorLogicTest(unittest.TestCase):

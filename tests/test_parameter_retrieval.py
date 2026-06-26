@@ -1,6 +1,6 @@
 from types import SimpleNamespace
 
-from langchain_app.checks.parameter import retrieval
+from langchain_app.checks.parameter.knowledge import retrieval
 
 
 def test_search_calibration_data_backfills_chinese_metadata_fields(monkeypatch):

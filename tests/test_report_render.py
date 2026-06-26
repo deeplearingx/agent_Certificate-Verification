@@ -1,6 +1,6 @@
 """report_render 报告渲染/摘要层抽取后的行为/烟雾测试。"""
 
-from langchain_app.checks.parameter.report_render import (
+from langchain_app.checks.parameter.reporting.report_render import (
     _escape_markdown_table_cell,
     _format_explanation_block,
     _format_reason_summary,

@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 import re
 from typing import Any, Dict, Iterable, Mapping, Optional, Sequence, Tuple
 
-from .rules import (
+from ..knowledge.rules import (
     FREQUENCY_UNIT_PATTERN,
     LENGTH_UNIT_PATTERN,
     MOTION_UNIT_PATTERN,
