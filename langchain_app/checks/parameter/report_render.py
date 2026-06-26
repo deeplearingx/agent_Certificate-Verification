@@ -13,11 +13,12 @@ from __future__ import annotations
 
 import json
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .text_utils import coerce_text as _coerce_text
 from .parser_core import parse_value_with_unit, _normalize_unit_text
 from .semantic import KbCapability
+from .param_types import ParamCheckRow, EvaluationRecord
 
 
 def _escape_markdown_table_cell(value: Any) -> str:
@@ -383,4 +384,187 @@ def _render_basis_preview_section(criterion: str, batch_markdowns: Dict[int, str
         lines.append(f"#### [批次] Batch {idx}")
         lines.append(batch_markdowns[idx])
         lines.append("\n---\n")
+    return lines
+
+
+# ---- 行级渲染（依赖 ParamCheckRow，Phase 12 从 parameter.py 归位）----
+PARAM_RESULT_TABLE_HEADER = [
+    "序号",
+    "点位",
+    "测量点",
+    "测试条件",
+    "KB编号",
+    "KB条目",
+    "证书匹配项",
+    "范围",
+    "证书误差",
+    "允许误差",
+    "证书U",
+    "KB_U",
+    "判定",
+    "说明",
+]
+
+
+def _row_evaluation_record(row: ParamCheckRow) -> Optional[EvaluationRecord]:
+    return getattr(row, "evaluation_record", None)
+
+
+def _row_review_reason_type(row: ParamCheckRow) -> str:
+    record = _row_evaluation_record(row)
+    if record is not None and record.review_reason_type:
+        return record.review_reason_type
+    return row.review_reason_type or _classify_review_reason(row.reason)
+
+
+def _row_anomaly_flags(row: ParamCheckRow) -> Tuple[str, ...]:
+    record = _row_evaluation_record(row)
+    if record is not None:
+        return record.anomaly_flags
+    return ()
+
+
+def _row_to_markdown_line(display_index: int, row: ParamCheckRow) -> str:
+    values = [
+        str(display_index),
+        row.raw_row.get("点位", "N/A"),
+        row.raw_row.get("测量点", "unknown"),
+        row.raw_row.get("测试条件", "N/A"),
+        row.raw_row.get("KB编号", "无"),
+        row.raw_row.get("KB条目", "N/A"),
+        row.raw_row.get("证书匹配项", "N/A"),
+        row.raw_row.get("范围", "N/A"),
+        row.raw_row.get("证书误差", "N/A"),
+        row.raw_row.get("允许误差", "N/A"),
+        row.raw_row.get("证书U", "N/A"),
+        row.raw_row.get("KB_U", "N/A"),
+        row.raw_row.get("判定", row.status),
+        row.raw_row.get("说明", row.reason),
+    ]
+    escaped = [_escape_markdown_table_cell(value) for value in values]
+    return "| " + " | ".join(escaped) + " |"
+
+
+def _render_param_rows_table(rows: List[ParamCheckRow]) -> List[str]:
+    lines = [
+        "| " + " | ".join(PARAM_RESULT_TABLE_HEADER) + " |",
+        "| " + " | ".join(["---"] * len(PARAM_RESULT_TABLE_HEADER)) + " |",
+    ]
+    for idx, row in enumerate(rows, 1):
+        lines.append(_row_to_markdown_line(idx, row))
+    return lines
+
+
+def _resolve_review_reason_type(status: str, reason: str) -> str:
+    if _coerce_text(status).upper() != "REVIEW":
+        return ""
+    return _classify_review_reason(reason)
+
+
+def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
+    summary = {
+        "pass": 0,
+        "fail": 0,
+        "review": 0,
+        "error": 0,
+        "total": len(rows),
+        "kb_missing_review": 0,
+        "field_gap_review": 0,
+        "semantic_review": 0,
+        "other_review": 0,
+        "real_fail": 0,
+    }
+    for row in rows:
+        status = _coerce_text(row.status).upper()
+        note = row.reason or ""
+        if status == "PASS":
+            summary["pass"] += 1
+        elif status == "FAIL":
+            summary["fail"] += 1
+            summary["real_fail"] += 1
+        elif status == "ERROR":
+            summary["error"] += 1
+        else:
+            summary["review"] += 1
+            reason_type = _row_review_reason_type(row)
+            if reason_type == "kb_coverage_gap":
+                summary["kb_missing_review"] += 1
+            elif reason_type == "source_field_gap":
+                summary["field_gap_review"] += 1
+            elif reason_type == "semantic_ambiguity":
+                summary["semantic_review"] += 1
+            else:
+                summary["other_review"] += 1
+    return summary
+
+
+def _render_basis_audit_section(
+    *,
+    criterion: str,
+    instrument_name: str,
+    total_params: int,
+    total_measurement_points: int,
+    rows: List[ParamCheckRow],
+) -> List[str]:
+    lines = [
+        f"## 依据: {criterion}",
+        "",
+        "### 核验范围",
+        f"- 仪器: {instrument_name}",
+        f"- 依据: {criterion}",
+        f"- 参数量: {total_params} 个",
+        f"- 总测量点数: {total_measurement_points} 个",
+        "",
+    ]
+
+    grouped: Dict[str, List[ParamCheckRow]] = {}
+    for row in sorted(rows, key=lambda item: (item.batch_index, item.cert_index, item.row_index)):
+        grouped.setdefault(row.batch_label, []).append(row)
+
+    for batch_label, batch_rows in grouped.items():
+        lines.append(f"### 参数：{batch_label}")
+        lines.extend(_render_param_rows_table(batch_rows))
+        lines.append("")
+
+    lines.append("---")
+    lines.extend(
+        _render_summary_lines(
+            _summarize_structured_rows(rows),
+            total_measurement_points,
+            title="## 📊 依据核验统计",
+        )
+    )
+    return lines
+
+
+def _render_merged_summary_section(
+    *,
+    criteria_list: List[str],
+    instrument_name: str,
+    total_params: int,
+    total_measurement_points: int,
+    merged_rows: List[ParamCheckRow],
+) -> List[str]:
+    lines = [
+        "# 【主结果】多依据参数核验结果汇总",
+        "> 这部分是跨依据归并后的最终参数结论；下方的审计与批次明细仅用于追溯和复核。",
+        "## 核验范围",
+        f"- 仪器: {instrument_name}",
+        f"- 依据: {', '.join(criteria_list) if criteria_list else 'N/A'}",
+        f"- 参数量: {total_params} 个",
+        f"- 总测量点数: {total_measurement_points} 个",
+        "",
+    ]
+
+    grouped: Dict[str, List[ParamCheckRow]] = {}
+    for row in merged_rows:
+        grouped.setdefault(row.param_name, []).append(row)
+
+    for param_name, param_rows in grouped.items():
+        lines.append(f"### 参数：{param_name}")
+        lines.extend(_render_param_rows_table(param_rows))
+        lines.append("")
+
+    lines.append("---")
+    lines.extend(_render_summary_lines(_summarize_structured_rows(merged_rows), total_measurement_points))
     return lines
