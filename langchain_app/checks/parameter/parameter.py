@@ -209,6 +209,14 @@ from .report_render import (
     _render_summary_lines,
     _render_basis_preview_section,
 )
+from .param_types import (
+    EvaluationRecord,
+    ParamCheckRow,
+    BatchExecutionResult,
+    PlannerExecutionResult,
+    SemanticAuditorExecutionResult,
+    LLMAuditorBudget,
+)
 
 
 LAST_QUERY_ERROR: Optional[str] = None
@@ -330,101 +338,7 @@ PARAM_RESULT_TABLE_HEADER = [
 STANDARD_PARAMETER_PARSE_SOURCES = frozenset({"html_table", "html_table_inline"})
 
 
-@dataclass
-class EvaluationRecord:
-    basis_code: str
-    batch_label: str
-    batch_index: int
-    row_index: int
-    cert_index: int
-    param_name: str
-    point_key: str
-    match_value: str
-    point_value: str
-    status: str
-    reason: str
-    semantic_target: str = ""
-    semantic_subtype: str = ""
-    axis_family: str = ""
-    axis_value: str = ""
-    selected_candidate_id: str = ""
-    candidate_target: str = ""
-    candidate_primary_quantity: str = ""
-    selected_target_relation: str = ""
-    range_result: Dict[str, Any] = field(default_factory=dict)
-    error_result: Dict[str, Any] = field(default_factory=dict)
-    u_result: Dict[str, Any] = field(default_factory=dict)
-    anomaly_flags: Tuple[str, ...] = field(default_factory=tuple)
-    review_reason_type: str = ""
-    planner_summary: Dict[str, Any] = field(default_factory=dict)
-    semantic_auditor_summary: Dict[str, Any] = field(default_factory=dict)
-    display_fields: Dict[str, str] = field(default_factory=dict)
-
-
-@dataclass
-class ParamCheckRow:
-    basis_code: str
-    batch_label: str
-    batch_index: int
-    row_index: int
-    cert_index: int
-    param_name: str
-    point_key: str
-    match_value: str
-    point_value: str
-    status: str
-    reason: str
-    kb_code: str
-    kb_item: str
-    range_text: str
-    cert_error: str
-    limit_text: str
-    cert_u: str
-    kb_u: str
-    raw_row: Dict[str, str]
-    review_reason_type: str = ""
-    evaluation_record: Optional[EvaluationRecord] = None
-
-
-@dataclass
-class BatchExecutionResult:
-    markdown: str
-    rows: List[ParamCheckRow] = field(default_factory=list)
-    planner_traces: List[Dict[str, Any]] = field(default_factory=list)
-
-
-@dataclass
-class PlannerExecutionResult:
-    selection_result: Any
-    selected_candidate: Optional[Any]
-    selected_kb: Optional[KbCapability]
-    selection_context: str
-    note: str = ""
-    trace: Optional[Dict[str, Any]] = None
-
-
-@dataclass
-class SemanticAuditorExecutionResult:
-    selection_result: Any
-    selected_candidate: Optional[Any] = None
-    selected_kb: Optional[KbCapability] = None
-    applied: bool = False
-    note: str = ""
-    trace: Optional[Dict[str, Any]] = None
-
-
-@dataclass
-class LLMAuditorBudget:
-    max_calls: int
-    used_calls: int = 0
-    lock: Lock = field(default_factory=Lock)
-
-    def try_consume(self) -> bool:
-        with self.lock:
-            if self.used_calls >= self.max_calls:
-                return False
-            self.used_calls += 1
-            return True
+# 数据类已抽至 param_types.py，并在文件顶部导入。
 
 
 def _runtime_dependency_paths() -> List[Path]:
