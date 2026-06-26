@@ -18,6 +18,18 @@ TIME_FREQUENCY_COMMON_TARGETS = (
     "reference_oscillator",
 )
 
+# 时间频率族的字段探针 / 比较模式声明（subtype -> 策略名）。
+# 当前由 semantic_rules handler 经 rule_context 读取，用于诊断与后续按 subtype 分流；
+# 行为上仍复用通用判定，声明本身不改变 PASS/FAIL 结论。
+TIME_FREQUENCY_FIELD_PROBES = {
+    "reference_oscillator": "reference_oscillator_frequency_probe",
+    "input_sensitivity": "sensitivity_composite_probe",
+}
+TIME_FREQUENCY_COMPARISON_MODES = {
+    "reference_oscillator": "reference_oscillator_range_with_ambiguity_guard",
+    "input_sensitivity": "input_sensitivity_composite_range",
+}
+
 
 def build_time_frequency_rule_set(profile: InstrumentProfile) -> InstrumentRuleSet:
     semantic_targets = unique_ordered((*profile.semantic_targets, *TIME_FREQUENCY_COMMON_TARGETS))
@@ -32,5 +44,7 @@ def build_time_frequency_rule_set(profile: InstrumentProfile) -> InstrumentRuleS
             **dict(profile.special_policies),
         },
         owner_hint="time_frequency",
+        field_probes=dict(TIME_FREQUENCY_FIELD_PROBES),
+        comparison_modes=dict(TIME_FREQUENCY_COMPARISON_MODES),
     )
 

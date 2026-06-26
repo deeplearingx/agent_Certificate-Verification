@@ -117,6 +117,57 @@ from .reporter import (
     extract_param_names_from_table,
 )
 from .rule_sets import ParameterRuleContext, resolve_parameter_rule_context
+from .text_utils import coerce_text as _coerce_text
+from .param_access import (
+    _normalize_key_for_match,
+    _extract_alias_value,
+    _get_detail_mapping,
+    _get_normalized_mapping,
+    _sanitize_cert_u_text,
+    _repair_legacy_reference_oscillator_contract,
+    _get_parameter_contract,
+    _get_parser_meta,
+    _normalize_point_value,
+    _is_point_only_value,
+)
+# 输入灵敏度业务 override 仍在主流程内联调用；其余 input_sensitivity 规则已由
+# rule_sets.semantic_rules 派发，无需在此导入。
+from .rule_sets.input_sensitivity_rules import (
+    _resolve_input_sensitivity_business_override,
+)
+# reference_oscillator 的探针歧义与范围 override 已由 rule_sets.semantic_rules 派发；
+# 此处仅导入主流程仍直接使用的字段探针/识别函数。
+from .rule_sets.reference_oscillator_rules import (
+    _is_structured_flat_reference_oscillator_param,
+    _is_reference_oscillator_param_name,
+    _is_plausible_reference_oscillator_frequency,
+    _extract_reference_oscillator_frequency_value,
+    _is_reference_frequency_param,
+    _reference_oscillator_explicit_frequency_probes,
+    _is_carrier_frequency_error_capability,
+)
+from .rule_sets.power_rules import (
+    _is_power_like_param_name,
+    _looks_like_power_value,
+)
+from .rule_sets.semantic_rules import RangeEvalContext, evaluate_range
+from .param_fields import (
+    _build_measure_context_from_detail,
+    _extract_param_condition_text,
+    _extract_param_measure_value,
+    _header_looks_like_condition_axis,
+    _value_looks_like_condition_axis,
+    _point_value_can_serve_as_measure,
+    _extract_param_reference_value,
+    _extract_frequency_token_from_text,
+    _extract_param_error_value,
+    _extract_param_point_value,
+    _looks_like_condition_frequency_value,
+    _format_delta_value,
+    _derive_power_error_from_point_and_reference,
+    _extract_param_limit_value,
+    _extract_param_cert_u,
+)
 
 
 LAST_QUERY_ERROR: Optional[str] = None
@@ -389,15 +440,7 @@ def _refresh_runtime_dependency_bindings(force: bool = False) -> None:
         _RUNTIME_SOURCE_SIGNATURE = _runtime_source_signature()
 
 
-def _coerce_text(value: Any, default: str = "") -> str:
-    if value is None:
-        return default
-    if isinstance(value, str):
-        text = value.strip()
-        return text or default
-    if isinstance(value, (int, float)):
-        return str(value)
-    return str(value)
+# 注：_coerce_text 已移至 text_utils.coerce_text，并在文件顶部以别名导入。
 
 
 def _escape_markdown_table_cell(value: Any) -> str:
@@ -425,10 +468,6 @@ def _escape_markdown_table_cell(value: Any) -> str:
         return ", ".join(parts) if parts else default
     text = str(value).strip()
     return text or default
-
-
-def _normalize_key_for_match(text: Any) -> str:
-    return re.sub(r"\s+", "", _coerce_text(text).lower())
 
 
 def _normalized_fields_for_llm(param: Dict[str, Any]) -> Dict[str, str]:
@@ -1782,101 +1821,6 @@ def _run_parameter_planner(
 
 
 
-def _extract_alias_value(
-    mapping: Dict[str, Any],
-    aliases: List[str],
-    *,
-    contains_all: Optional[List[str]] = None,
-    excludes: Optional[List[str]] = None,
-) -> str:
-    if not isinstance(mapping, dict):
-        return ""
-
-    for alias in aliases:
-        text = _coerce_text(mapping.get(alias))
-        if text:
-            return text
-
-    alias_norms = [_normalize_key_for_match(alias) for alias in aliases if alias]
-    contains_all = [token.lower() for token in (contains_all or []) if token]
-    excludes = [token.lower() for token in (excludes or []) if token]
-
-    for key, value in mapping.items():
-        key_norm = _normalize_key_for_match(key)
-        if excludes and any(token in key_norm for token in excludes):
-            continue
-        if contains_all and not all(token in key_norm for token in contains_all):
-            continue
-        if alias_norms and any(alias_norm and alias_norm in key_norm for alias_norm in alias_norms):
-            text = _coerce_text(value)
-            if text:
-                return text
-    return ""
-
-
-def _get_detail_mapping(param: Dict[str, Any]) -> Dict[str, Any]:
-    if not isinstance(param, dict):
-        return {}
-    for key in ("数据明细", "明细", "detail", "details", "测量明细"):
-        value = param.get(key)
-        if isinstance(value, dict):
-            return value
-    return {}
-
-
-def _get_normalized_mapping(param: Dict[str, Any]) -> Dict[str, Any]:
-    if not isinstance(param, dict):
-        return {}
-    for key in ("__normalized_fields", "normalized_fields"):
-        value = param.get(key)
-        if isinstance(value, dict):
-            return value
-    return {}
-
-
-def _sanitize_cert_u_text(value: Any) -> str:
-    text = _coerce_text(value)
-    if not text:
-        return ""
-    stripped = re.sub(r"^\s*(?:P|F|PASS|FAIL|--)\b[:：]?\s*", "", text, flags=re.IGNORECASE).strip()
-    return stripped or text
-
-
-def _repair_legacy_reference_oscillator_contract(contract: Dict[str, Any]) -> Dict[str, Any]:
-    normalized = normalize_parameter_contract(contract)
-    semantic_target = _coerce_text(normalized.get("semantic_target")).lower()
-    semantic_subtype = _coerce_text(normalized.get("semantic_subtype")).lower()
-    unit_family = _coerce_text(normalized.get("unit_family")).lower()
-    if (
-        semantic_target == "reference_oscillator"
-        and semantic_subtype == "frequency_stability"
-        and unit_family == "time"
-        and _coerce_text(normalized.get("error_value"))
-    ):
-        normalized["unit_family"] = "frequency"
-    cert_u = _sanitize_cert_u_text(normalized.get("cert_u"))
-    if cert_u:
-        normalized["cert_u"] = cert_u
-    return normalized
-
-
-def _get_parameter_contract(param: Dict[str, Any]) -> Dict[str, Any]:
-    if not isinstance(param, dict):
-        return {}
-    for key in ("__parameter_contract", "parameter_contract"):
-        value = param.get(key)
-        if isinstance(value, dict):
-            return _repair_legacy_reference_oscillator_contract(value)
-    return {}
-
-
-def _get_parser_meta(param: Dict[str, Any]) -> Dict[str, Any]:
-    if not isinstance(param, dict):
-        return {}
-    value = param.get("__parser_meta")
-    return value if isinstance(value, dict) else {}
-
-
 def _get_document_parser_meta(cert_root: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(cert_root, dict):
         return {}
@@ -1887,44 +1831,6 @@ def _get_document_parser_meta(cert_root: Dict[str, Any]) -> Dict[str, Any]:
 def _is_nonstandard_parameter_parse_source(parse_source: Any) -> bool:
     source = _coerce_text(parse_source, "")
     return bool(source and source not in STANDARD_PARAMETER_PARSE_SOURCES)
-
-
-def _is_structured_flat_reference_oscillator_param(param: Dict[str, Any]) -> bool:
-    parser_meta = _get_parser_meta(param)
-    if _coerce_text(parser_meta.get("parse_source")) != "flat_text_reference_oscillator":
-        return False
-    if _coerce_text(parser_meta.get("section_rule")).lower() != "reference_oscillator":
-        return False
-
-    normalized = param.get("__normalized_fields")
-    if not isinstance(normalized, dict):
-        return False
-
-    error_value = _coerce_text(normalized.get("error_value"))
-    if not error_value:
-        return False
-
-    support_value = any(
-        _coerce_text(normalized.get(field_name))
-        for field_name in ("limit_value", "cert_u", "result_flag")
-    )
-    if not support_value:
-        return False
-
-    nominal_like = any(
-        _coerce_text(normalized.get(field_name))
-        for field_name in ("measure_value", "reference_value", "nominal_value")
-    )
-    point_like = _coerce_text(normalized.get("point_value"))
-    param_name = _normalize_key_for_match(param.get("测量值") or param.get("项目名称") or "")
-
-    if "开机特性" in param_name or "warmup" in param_name:
-        return nominal_like
-    if "相对频率偏差" in param_name or "relativefrequencydeviation" in param_name:
-        return nominal_like
-    if "短期频率稳定度" in param_name or "shortterm" in param_name or "stability" in param_name:
-        return bool(point_like or nominal_like)
-    return bool(point_like or nominal_like)
 
 
 def _row_uses_standard_parameter_layout(param: Dict[str, Any]) -> bool:
@@ -1980,730 +1886,6 @@ def _resolve_document_parameter_review_reason(
         "参数区未按标准表格形态解析"
         f"（parse_source={source_text}），为避免自动误判，当前跳过参数自动核验，建议人工核验"
     )
-
-
-def _build_measure_context_from_detail(detail: Dict[str, Any], param_name: str = "") -> str:
-    if not isinstance(detail, dict) or not detail:
-        return ""
-
-    primary_tokens = []
-    pn = _normalize_key_for_match(param_name)
-    if "灵敏度" in pn or "sensitivity" in pn:
-        primary_tokens.extend(["灵敏度", "sensitivity"])
-    if "偏差" in pn or "deviation" in pn:
-        primary_tokens.extend(["偏差", "deviation"])
-    if any(token in pn for token in ("功率", "power", "电平", "level")) and not primary_tokens:
-        primary_tokens.extend(["功率", "power", "电平", "level"])
-    if "频率" in pn and not primary_tokens:
-        primary_tokens.extend(["频率", "frequency"])
-    if "周期" in pn and not primary_tokens:
-        primary_tokens.extend(["周期", "period", "time"])
-
-    support_keys = []
-    primary_value = ""
-    support_values = []
-    for key, value in detail.items():
-        text = _coerce_text(value)
-        if not text:
-            continue
-        key_norm = _normalize_key_for_match(key)
-        if any(token in key_norm for token in ("limit", "范围", "结论", "passfail", "uncert", "不确定", "u(")):
-            continue
-        if not primary_value and primary_tokens and any(token in key_norm for token in primary_tokens):
-            primary_value = text
-            continue
-        support_keys.append(key)
-        support_values.append(text)
-
-    if not primary_value:
-        for key, value in detail.items():
-            text = _coerce_text(value)
-            if not text:
-                continue
-            key_norm = _normalize_key_for_match(key)
-            if any(token in key_norm for token in ("frequency", "频率", "灵敏度", "sensitivity", "偏差", "deviation", "示值", "测量值", "结果", "输出")):
-                primary_value = text
-                break
-
-    pieces = [primary_value] if primary_value else []
-    pieces.extend(support_values)
-    return "; ".join(piece for piece in pieces if piece)
-
-
-def _extract_param_condition_text(param: Dict[str, Any]) -> str:
-    contract = _get_parameter_contract(param)
-    contract_condition_value = contract_source_value(contract, "condition_value")
-    if contract_condition_value:
-        header = contract_source_header(contract, "condition_value")
-        label = header or contract_source_value(contract, "condition_axis") or "条件"
-        return f"{label}: {contract_condition_value}"
-
-    source = _get_detail_mapping(param) or param
-    if not isinstance(source, dict) or not source:
-        return ""
-
-    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
-    param_name_norm = _normalize_key_for_match(param_name)
-    prefers_condition_display = any(
-        token in param_name_norm
-        for token in (
-            "功率",
-            "power",
-            "电平",
-            "level",
-            "灵敏度",
-            "sensitivity",
-            "调制",
-            "modulation",
-            "phase noise",
-            "相位噪声",
-            "dynamic range",
-            "动态范围",
-            "spurious",
-            "杂散",
-        )
-    )
-    if not prefers_condition_display:
-        return ""
-
-    point_value = _extract_param_point_value(param)
-    match_value = _extract_param_measure_value(param)
-    reference_value = _extract_param_reference_value(param)
-    error_value = _extract_param_error_value(param)
-    cert_u = _extract_param_cert_u(param)
-    used_values = {
-        _coerce_text(point_value).lower(),
-        _coerce_text(match_value).lower(),
-        _coerce_text(reference_value).lower(),
-        _coerce_text(error_value).lower(),
-        _coerce_text(cert_u).lower(),
-    }
-
-    candidates: List[Tuple[str, str, str]] = []
-    alias_groups = (
-        ("信号", ("信号", "Signal", "signal", "系统", "System", "system", "制式", "模式", "Mode", "mode")),
-        ("频率", ("频率", "Frequency", "frequency", "输出频率", "测试频率", "测量频率", "载波频率", "Carrier Frequency")),
-        ("调制", ("调制", "Modulation", "modulation")),
-        ("带宽", ("带宽", "Bandwidth", "bandwidth", "RBW", "VBW")),
-        ("载波", ("载波", "Carrier", "carrier")),
-    )
-
-    for display_label, aliases in alias_groups:
-        value = _extract_alias_value(
-            source,
-            list(aliases),
-            excludes=["limit", "range", "uncert", "u(", "误差", "error", "标准值", "reference", "点位", "point"],
-        )
-        value_text = _coerce_text(value)
-        if not value_text:
-            continue
-        normalized_value = value_text.lower()
-        if normalized_value in used_values:
-            if display_label != "频率":
-                continue
-            if _coerce_text(match_value).lower() != normalized_value:
-                continue
-        candidates.append((display_label, value_text, _normalize_key_for_match(display_label)))
-
-    seen_labels = set()
-    parts: List[str] = []
-    for display_label, value_text, label_key in candidates:
-        if label_key in seen_labels:
-            continue
-        seen_labels.add(label_key)
-        parts.append(f"{display_label}: {value_text}")
-    return "; ".join(parts)
-
-
-def _extract_param_measure_value(param: Dict[str, Any]) -> str:
-    contract = _get_parameter_contract(param)
-    contract_measure = contract_source_value(contract, "measure_value")
-    if contract_measure:
-        return contract_measure
-
-    normalized = _get_normalized_mapping(param)
-    parser_meta = _get_parser_meta(param)
-    section_rule = _coerce_text(parser_meta.get("section_rule"))
-    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
-    param_name_lower = param_name.lower()
-    prefers_metric_as_measure = (
-        section_rule in {"modulation_quality", "phase_noise", "spectral_purity"}
-        or any(
-            token in param_name_lower
-            for token in (
-                "signal quality",
-                "信号质量",
-                "phase noise",
-                "相位噪声",
-                "spectral purity",
-                "signal purity",
-                "信号纯度",
-            )
-        )
-    )
-    is_power_like = _is_power_like_param_name(param_name)
-
-    normalized_reference = _coerce_text(normalized.get("reference_value"))
-    normalized_point = _coerce_text(normalized.get("point_value"))
-    normalized_measure = _coerce_text(normalized.get("measure_value"))
-    if (
-        prefers_metric_as_measure
-        and normalized_measure
-        and normalized_reference
-        and _looks_like_condition_frequency_value(normalized_measure)
-        and not _looks_like_condition_frequency_value(normalized_reference)
-    ):
-        return normalized_reference
-    if is_power_like:
-        if (
-            normalized_measure
-            and normalized_reference
-            and _looks_like_condition_frequency_value(normalized_measure)
-            and _looks_like_power_value(normalized_reference)
-        ):
-            return normalized_reference
-        if _looks_like_power_value(normalized_reference):
-            return normalized_reference
-        if _looks_like_power_value(normalized_point):
-            return normalized_point
-    if normalized_measure:
-        return normalized_measure
-    if _point_value_can_serve_as_measure(
-        param,
-        normalized_point,
-        reference_value=normalized_reference,
-        error_value=_coerce_text(normalized.get("error_value")),
-    ):
-        return normalized_point
-
-    source = _get_detail_mapping(param) or param
-    if not isinstance(source, dict):
-        return ""
-
-    is_reference_like = _is_reference_oscillator_param_name(param_name)
-
-    # 先取“实际被测量值”，不要把点位/通道当作测量值。
-    if is_reference_like:
-        value = _extract_reference_oscillator_frequency_value(source)
-        if not value:
-            value = _extract_frequency_token_from_text(param_name)
-        if value:
-            return value
-        preferred_alias_groups = (
-            ["指示值", "Indicated", "indicated", "显示值", "示值"],
-            ["测量值", "Measurement Value", "measured", "Measured", "测量结果", "结果", "输出", "读数"],
-            ["周期", "Period", "时间间隔", "Time Interval"],
-            ["值", "Value"],
-        )
-    else:
-        preferred_alias_groups = (
-            ["标准值", "Reference", "reference", "Nominal", "Nominal Value", "标称值"],
-            ["指示值", "Indicated", "indicated", "显示值", "示值"],
-            ["测量值", "Measurement Value", "measured", "Measured", "测量结果", "结果", "输出", "读数"],
-            ["频率", "Frequency", "输出频率", "测试频率", "测量频率"],
-            ["周期", "Period", "时间间隔", "Time Interval"],
-            ["值", "Value"],
-        )
-    for aliases in preferred_alias_groups:
-        value = _extract_alias_value(
-            source,
-            aliases,
-            excludes=["limit", "range", "uncert", "u(", "channel", "band", "点位", "通道"],
-        )
-        if value and not _is_point_only_value(value):
-            if is_reference_like and any(token in aliases for token in ("频率", "Frequency", "测试频率", "测量频率")):
-                if not _is_plausible_reference_oscillator_frequency(value):
-                    continue
-            return value
-
-    return _extract_alias_value(
-        source,
-        ["测量值", "测量点", "测量结果", "结果", "输出", "值"],
-        excludes=["limit", "range", "uncert", "u(", "channel", "band", "点位", "通道"],
-    )
-
-
-def _header_looks_like_condition_axis(header_text: Any) -> bool:
-    normalized = _normalize_key_for_match(header_text)
-    if not normalized:
-        return False
-    condition_tokens = (
-        "range",
-        "量程",
-        "频率",
-        "frequency",
-        "band",
-        "channel",
-        "通道",
-        "point",
-        "点位",
-        "档位",
-        "port",
-        "gate time",
-        "gatetime",
-        "时间",
-        "time interval",
-        "condition",
-        "signal",
-        "system",
-        "mode",
-        "item",
-        "项目",
-    )
-    return any(token in normalized for token in condition_tokens)
-
-
-def _value_looks_like_condition_axis(text: str) -> bool:
-    value = _coerce_text(text)
-    if not value:
-        return False
-    lowered = value.lower()
-    if any(marker in value for marker in ("~", "～", "至", "—", "–")):
-        return True
-    if any(marker in lowered for marker in (">=", "<=", ">", "<", " to ")):
-        return True
-    if re.search(r"\b(?:ch|channel|band|port)\s*\d+\b", lowered):
-        return True
-    if any(token in lowered for token in ("gate time", "rbw", "vbw")):
-        return True
-    if _parse_frequency_range(value) is not None:
-        return True
-    if re.search(r"\d", value) and any(unit in lowered for unit in ("ps", "ns", "us", "μs", "ms", "min", "h", "hr", "hour")):
-        return True
-    if len(_parse_frequency_point_list(value)) > 1:
-        return True
-    return False
-
-
-def _point_value_can_serve_as_measure(
-    param: Dict[str, Any],
-    point_value: str,
-    *,
-    reference_value: str = "",
-    error_value: str = "",
-) -> bool:
-    point_text = _coerce_text(point_value)
-    if not point_text or _is_point_only_value(point_text):
-        return False
-    if _value_looks_like_condition_axis(point_text):
-        return False
-
-    parser_meta = _get_parser_meta(param)
-    header_rules = parser_meta.get("header_rules") if isinstance(parser_meta, dict) else {}
-    point_header = header_rules.get("point_value") if isinstance(header_rules, dict) else ""
-    if _header_looks_like_condition_axis(point_header):
-        return False
-
-    contract = _get_parameter_contract(param)
-    row_shape = _coerce_text(contract.get("row_shape"))
-    if (
-        row_shape in {"nominal_reference_error_u", "item_nominal_reference_error_u"}
-        and _coerce_text(reference_value)
-        and _coerce_text(error_value)
-    ):
-        return False
-    return True
-
-
-def _extract_param_reference_value(param: Dict[str, Any]) -> str:
-    contract = _get_parameter_contract(param)
-    contract_reference = contract_source_value(contract, "reference_value")
-    if contract_reference:
-        return contract_reference
-
-    normalized = _get_normalized_mapping(param)
-    normalized_reference = _coerce_text(normalized.get("reference_value"))
-    if normalized_reference:
-        return normalized_reference
-
-    source = _get_detail_mapping(param) or param
-    if not isinstance(source, dict):
-        return ""
-
-    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
-    is_reference_like = _is_reference_oscillator_param_name(param_name)
-
-    if is_reference_like:
-        value = _extract_reference_oscillator_frequency_value(source)
-        if not value:
-            value = _extract_frequency_token_from_text(param_name)
-        if value:
-            return value
-        preferred_aliases = (
-            ["标准值", "Reference", "reference"],
-            ["标称值", "Nominal", "nominal", "Nominal Value"],
-            ["周期", "Period", "时间间隔", "Time Interval"],
-        )
-    else:
-        preferred_aliases = (
-            ["标准值", "Reference", "reference"],
-            ["标称值", "Nominal", "nominal", "Nominal Value"],
-            ["频率", "Frequency", "输出频率", "测试频率", "测量频率"],
-            ["周期", "Period", "时间间隔", "Time Interval"],
-        )
-
-    for aliases in preferred_aliases:
-        value = _extract_alias_value(
-            source,
-            aliases,
-            excludes=["limit", "range", "uncert", "u(", "channel", "band", "点位", "通道"],
-        )
-        if value and not _is_point_only_value(value):
-            if is_reference_like and any(token in aliases for token in ("频率", "Frequency", "测试频率", "测量频率")):
-                if not _is_plausible_reference_oscillator_frequency(value):
-                    continue
-            return value
-    return ""
-
-
-def _is_reference_oscillator_param_name(param_name: str) -> bool:
-    text = _coerce_text(param_name).lower()
-    if not text:
-        return False
-    tokens = (
-        "时基",
-        "time base",
-        "timebase",
-        "reference oscillator",
-        "reference",
-        "warm-up",
-        "warm up",
-        "开机特性",
-        "frequency stability",
-        "short-term stability",
-        "relative frequency deviation",
-        "相对频率偏差",
-        "频率稳定度",
-        "短期频率稳定度",
-        "日老化率",
-        "日频率波动",
-        "日频率漂移率",
-        "频率复现性",
-        "内时基",
-        "晶振",
-        "内晶振",
-        "内部晶振",
-        "oscillator",
-    )
-    return any(token in text for token in tokens)
-
-
-def _is_plausible_reference_oscillator_frequency(text: str) -> bool:
-    """Reference oscillator values should usually be in MHz/GHz class, not plain 1 Hz noise."""
-    freq_hz = _extract_frequency_hz_from_text(text)
-    if freq_hz is None:
-        return False
-    return abs(freq_hz) >= 1e5
-
-
-def _extract_frequency_token_from_text(text: str) -> str:
-    raw = _coerce_text(text)
-    if not raw:
-        return ""
-    match = re.search(r"([-+]?\d*\.?\d+\s*(?:THz|GHz|MHz|kHz|Hz))", raw, flags=re.IGNORECASE)
-    if not match:
-        return ""
-    token = match.group(1).strip()
-    return token if _is_plausible_reference_oscillator_frequency(token) else ""
-
-
-def _extract_reference_oscillator_frequency_value(source: Dict[str, Any]) -> str:
-    if not isinstance(source, dict):
-        return ""
-
-    explicit_alias_groups = (
-        ([
-            "内晶振输出频率",
-            "内部晶振输出频率",
-            "晶振频率",
-            "内部晶振频率",
-            "输出频率",
-            "频率输出",
-            "时基频率",
-            "internal crystal output frequency",
-            "internal crystal frequency",
-            "reference oscillator frequency",
-        ], True),
-        ([
-            "标准值",
-            "Reference",
-            "reference",
-            "标称值",
-            "Nominal",
-            "nominal",
-            "Nominal Value",
-        ], True),
-        ([
-            "指示值",
-            "Indicated",
-            "indicated",
-            "显示值",
-            "示值",
-        ], False),
-        ([
-            "测量值",
-            "Measurement Value",
-            "measured",
-            "Measured",
-            "测量结果",
-            "结果",
-            "输出",
-            "读数",
-        ], False),
-        ([
-            "频率",
-            "Frequency",
-            "测试频率",
-            "测量频率",
-        ], True),
-    )
-
-    for aliases, require_plausible in explicit_alias_groups:
-        value = _extract_alias_value(
-            source,
-            aliases,
-            excludes=["limit", "range", "uncert", "u(", "channel", "band", "点位", "通道"],
-        )
-        if value and not _is_point_only_value(value):
-            if require_plausible and not _is_plausible_reference_oscillator_frequency(value):
-                continue
-            return value
-    return ""
-
-
-def _extract_param_error_value(param: Dict[str, Any]) -> str:
-    contract = _get_parameter_contract(param)
-    contract_error = contract_source_value(contract, "error_value")
-    if contract_error:
-        return contract_error
-
-    normalized = _get_normalized_mapping(param)
-    normalized_error = _coerce_text(normalized.get("error_value"))
-    if normalized_error:
-        return normalized_error
-
-    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
-    if _is_power_like_param_name(param_name):
-        derived_power_error = _derive_power_error_from_point_and_reference(param)
-        if derived_power_error:
-            return derived_power_error
-
-    source = _get_detail_mapping(param) or param
-    if not isinstance(source, dict):
-        return ""
-
-    is_reference_like = _is_reference_oscillator_param_name(param_name)
-
-    alias_groups = []
-    if is_reference_like:
-        alias_groups.extend(
-            [
-                ["开机特性", "Warm-up Characteristics", "warm-up characteristics", "warm up characteristics"],
-                ["短期频率稳定度", "Short-Term Stability", "frequency stability", "Stability"],
-                ["相对频率偏差", "Relative Frequency Deviation", "relative frequency deviation"],
-                ["频率复现性", "reproducibility"],
-                ["日老化率", "aging", "ageing"],
-            ]
-        )
-    alias_groups.extend(
-        [
-            ["灵敏度", "Sensitivity"],
-            ["偏差", "Deviation"],
-            ["误差", "Error"],
-            ["测量值", "结果", "输出", "示值", "读数", "值"],
-        ]
-    )
-
-    for aliases in alias_groups:
-        excludes = ["limit", "range", "uncert", "u("]
-        if aliases == ["测量值", "结果", "输出", "示值", "读数", "值"]:
-            excludes.extend(["reference", "标准值", "标称值", "nominal"])
-        value = _extract_alias_value(source, aliases, excludes=excludes)
-        if value:
-            return value
-
-    return ""
-
-
-def _normalize_point_value(value: Any) -> str:
-    text = _coerce_text(value)
-    if not text:
-        return ""
-    ch_match = re.search(r"\bCH\s*([0-9]+)\b", text, flags=re.IGNORECASE)
-    if ch_match:
-        return f"CH{ch_match.group(1)}"
-    return text
-
-
-def _extract_param_point_value(param: Dict[str, Any]) -> str:
-    contract = _get_parameter_contract(param)
-    contract_item = contract_source_value(contract, "item_label")
-    if contract_item:
-        return _normalize_point_value(contract_item)
-
-    normalized = _get_normalized_mapping(param)
-    normalized_point = _coerce_text(normalized.get("point_value"))
-    if normalized_point:
-        return _normalize_point_value(normalized_point)
-
-    source = _get_detail_mapping(param) or param
-    if not isinstance(source, dict):
-        return ""
-
-    parser_meta = _get_parser_meta(param)
-    section_rule = _coerce_text(parser_meta.get("section_rule"))
-    param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
-    param_name_lower = param_name.lower()
-
-    for aliases in (
-        ["点位", "Point", "point"],
-        ["通道", "Channel", "channel"],
-        ["偏置", "Offset", "offset"],
-        ["取样时间", "Gate Time", "gate time", "闸门时间"],
-        ["可调节功率值", "Slider Power value", "slider power value", "设定值", "Setting", "power setting", "set level"],
-        ["Band", "band"],
-        ["档位", "档", "Range", "range"],
-        ["端口", "Port", "port"],
-    ):
-        value = _extract_alias_value(source, aliases)
-        if value:
-            return _normalize_point_value(value)
-
-    if section_rule in {"modulation_quality", "spectral_purity"} or any(
-        token in param_name_lower
-        for token in ("signal quality", "信号质量", "spectral purity", "信号纯度")
-    ):
-        value = _extract_alias_value(
-            source,
-            ["被测量", "Measured", "measured", "参数", "Parameter", "parameter", "项目", "Item", "item"],
-        )
-        if value:
-            return _normalize_point_value(value)
-
-    for key, value in source.items():
-        key_norm = _normalize_key_for_match(key)
-        if any(token in key_norm for token in ("点位", "point", "通道", "channel", "偏置", "offset", "band", "档位", "port")):
-            text = _normalize_point_value(value)
-            if text:
-                return text
-    return ""
-
-
-def _is_power_like_param_name(param_name: str) -> bool:
-    text = _coerce_text(param_name).lower()
-    if not text:
-        return False
-    return any(token in text for token in ("功率", "power", "电平", "level"))
-
-
-def _looks_like_power_value(text: str) -> bool:
-    value = _coerce_text(text).lower()
-    if not value:
-        return False
-    return bool(re.search(r"\b(?:dbm|db|w|mw|uv|mv|v)\b", value))
-
-
-def _looks_like_condition_frequency_value(text: str) -> bool:
-    value = _coerce_text(text).lower()
-    if not value:
-        return False
-    if "dbc/hz" in value or "/hz" in value:
-        return False
-    return bool(re.search(r"[-+]?\d+(?:\.\d+)?\s*(?:g|m|k)?hz\b", value))
-
-
-def _format_delta_value(delta: float, unit: str) -> str:
-    rounded = 0.0 if abs(delta) < 1e-15 else delta
-    return f"{rounded:.12g} {unit}".strip()
-
-
-def _derive_power_error_from_point_and_reference(param: Dict[str, Any]) -> str:
-    point_value = _extract_param_point_value(param)
-    reference_value = _extract_param_reference_value(param)
-    if not point_value or not reference_value:
-        return ""
-
-    point_num, _ = parse_value_with_unit(point_value, keep_sign=True)
-    ref_num, _ = parse_value_with_unit(reference_value, keep_sign=True)
-    if point_num is None or ref_num is None:
-        return ""
-
-    if not (_looks_like_power_value(point_value) and _looks_like_power_value(reference_value)):
-        return ""
-    if re.search(r"\b(?:db|dbm)\b", f"{point_value} {reference_value}", flags=re.IGNORECASE):
-        return _format_delta_value(ref_num - point_num, "dB")
-    return _format_delta_value(ref_num - point_num, "")
-
-
-def _is_point_only_value(value: Any) -> bool:
-    text = _normalize_point_value(value)
-    if not text:
-        return False
-    normalized = _normalize_key_for_match(text)
-    if normalized in {"a", "b", "c", "d", "e", "lower", "upper", "high", "low"}:
-        return True
-    if re.fullmatch(r"(ch|channel|band)\d*", normalized):
-        return True
-    if normalized in {"通道", "channel", "band", "点位", "point"}:
-        return True
-    return False
-
-
-def _extract_param_limit_value(param: Dict[str, Any]) -> str:
-    contract = _get_parameter_contract(param)
-    contract_limit = contract_source_value(contract, "limit_value")
-    if contract_limit:
-        return contract_limit
-
-    normalized = _get_normalized_mapping(param)
-    normalized_limit = _coerce_text(normalized.get("limit_value"))
-    if normalized_limit:
-        return normalized_limit
-
-    source = _get_detail_mapping(param) or param
-    if not isinstance(source, dict):
-        return ""
-
-    return _extract_alias_value(
-        source,
-        [
-            "允许误差",
-            "允许范围",
-            "最大允许误差",
-            "误差限值",
-            "限值",
-            "容差",
-            "允差",
-            "Limit",
-            "limit",
-        ],
-        excludes=["kb"],
-    )
-
-
-def _is_reference_frequency_param(param_name: str, point_text: str, cert_u: str = "") -> bool:
-    text = " ".join(part for part in [str(param_name or ""), str(point_text or ""), str(cert_u or "")] if part).lower()
-    keywords = [
-        "relative frequency deviation",
-        "相对频率偏差",
-        "warm-up",
-        "warm up",
-        "开机特性",
-        "frequency stability",
-        "short-term stability",
-        "频率稳定度",
-        "短期频率稳定度",
-        "crystal",
-        "晶振",
-        "晶振频率",
-        "internal crystal",
-        "internal crystal output frequency",
-        "internal crystal frequency",
-        "内晶振",
-        "内部晶振",
-        "reference oscillator",
-    ]
-    return any(keyword in text for keyword in keywords)
 
 
 def _candidate_matches_frequency_point(point_text: str, kb_source: Dict[str, Any]) -> bool:
@@ -2767,47 +1949,6 @@ def _format_kb_measured_display(kb_measured: str, kb_range: str, capability_targ
     if kb_measured == "频率" and kb_range != "N/A":
         return f"{kb_measured}（{kb_range}）"
     return kb_measured
-
-
-def _extract_param_cert_u(param: Dict[str, Any]) -> str:
-    contract = _get_parameter_contract(param)
-    contract_u = contract_source_value(contract, "cert_u")
-    if contract_u:
-        return _sanitize_cert_u_text(contract_u)
-
-    normalized = _get_normalized_mapping(param)
-    normalized_u = _sanitize_cert_u_text(normalized.get("cert_u"))
-    if normalized_u:
-        return normalized_u
-
-    source = _get_detail_mapping(param) or param
-    if not isinstance(source, dict):
-        return ""
-
-    def _prefix_uncertainty_text(raw: str, prefix: str) -> str:
-        text = _sanitize_cert_u_text(raw)
-        if not text:
-            return ""
-        lower = text.lower()
-        if lower.startswith("urel=") or lower.startswith("u=") or "%" in text:
-            return text
-        return f"{prefix}{text}" if prefix else text
-
-    key_prefix_map = {
-        "不确定度": "",
-        "证书u": "U=",
-        "u(k=2)": "U=",
-        "urel(k=2)": "Urel=",
-        "urel": "Urel=",
-        "u": "U=",
-    }
-    for key, value in source.items():
-        key_norm = _normalize_key_for_match(key)
-        if key_norm in key_prefix_map:
-            text = _prefix_uncertainty_text(value, key_prefix_map[key_norm])
-            if text:
-                return text
-    return ""
 
 
 def _is_plain_cert_u_header(header_text: Any) -> bool:
@@ -3108,6 +2249,7 @@ def _evaluate_selected_kb_results(
     reference_val: str,
     error_val: str,
     cert_u: str,
+    rule_context: Optional[ParameterRuleContext] = None,
 ) -> Dict[str, Any]:
     kb_source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
     kb_range = _coerce_text(kb_source.get("measure_range_text")) or "N/A"
@@ -3143,14 +2285,6 @@ def _evaluate_selected_kb_results(
         param=param,
         reference_val=reference_val,
     )
-    semantic_ambiguity = _evaluate_reference_oscillator_probe_ambiguity(
-        param=param,
-        selected_kb=selected_kb,
-        selected_candidate=selected_candidate,
-        range_probe_value=range_probe_value,
-        reference_val=reference_val,
-        measure_val=measure_val,
-    )
     uncertainty_probe_value = _resolve_uncertainty_probe_value(
         param,
         measure_val,
@@ -3171,25 +2305,19 @@ def _evaluate_selected_kb_results(
         error_val,
     )
 
-    if _is_input_sensitivity_match_item(kb_measured, kb_range):
-        range_result = _verify_input_sensitivity_composite_range(
-            measure_val,
-            error_val,
-            kb_range,
+    semantic_ambiguity, range_result = evaluate_range(
+        RangeEvalContext(
+            param=param,
+            selected_kb=selected_kb,
+            selected_candidate=selected_candidate,
+            range_probe_value=range_probe_value,
+            reference_val=reference_val,
+            measure_val=measure_val,
+            error_val=error_val,
+            kb_measured=kb_measured,
+            kb_range=kb_range,
+            rule_context=rule_context,
         )
-    else:
-        range_result = json.loads(
-            verify_range_logic(range_probe_value, kb_range, selected_candidate=selected_candidate)
-        )
-    range_result = _maybe_override_reference_oscillator_range_result(
-        param=param,
-        selected_kb=selected_kb,
-        selected_candidate=selected_candidate,
-        range_probe_value=range_probe_value,
-        range_result=range_result,
-        semantic_ambiguity=semantic_ambiguity,
-        reference_val=reference_val,
-        measure_val=measure_val,
     )
     error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
     if uncertainty_gate.get("decision") == "review_skip":
@@ -3266,132 +2394,6 @@ def _resolve_selected_kb_status(
     if dict(semantic_ambiguity or {}).get("detected"):
         return "REVIEW"
     return "PASS"
-
-
-def _reference_oscillator_explicit_frequency_probes(
-    *,
-    param: Dict[str, Any],
-    reference_val: str,
-    measure_val: str,
-) -> List[str]:
-    contract = _get_parameter_contract(param)
-    detail_source = _get_detail_mapping(param) or param
-    probes = [
-        _coerce_text(contract_source_value(contract, "condition_value")),
-        _coerce_text(contract_source_value(contract, "nominal_value")),
-        _coerce_text(contract_source_value(contract, "reference_value")) or _coerce_text(reference_val),
-        _coerce_text(contract_source_value(contract, "measure_value")) or _coerce_text(measure_val),
-        _extract_reference_oscillator_frequency_value(detail_source if isinstance(detail_source, dict) else {}),
-    ]
-    normalized: List[str] = []
-    for probe in probes:
-        text = _coerce_text(probe)
-        if text and text not in normalized:
-            normalized.append(text)
-    return normalized
-
-
-def _evaluate_reference_oscillator_probe_ambiguity(
-    *,
-    param: Dict[str, Any],
-    selected_kb: Optional[KbCapability],
-    selected_candidate: Optional[Any],
-    range_probe_value: str,
-    reference_val: str,
-    measure_val: str,
-) -> Dict[str, Any]:
-    if not selected_kb or selected_kb.capability_target != "reference_oscillator":
-        return {"detected": False, "reason": ""}
-
-    source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
-    candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))
-    if not candidate_range or _coerce_text(range_probe_value) != candidate_range:
-        return {"detected": False, "reason": ""}
-
-    explicit_probes = _reference_oscillator_explicit_frequency_probes(
-        param=param,
-        reference_val=reference_val,
-        measure_val=measure_val,
-    )
-    if any(_is_plausible_reference_oscillator_frequency(probe) for probe in explicit_probes if probe):
-        return {"detected": False, "reason": ""}
-
-    return {
-        "detected": True,
-        "reason": (
-            "reference oscillator frequency point is ambiguous: certificate lacks a plausible MHz/GHz probe, "
-            "so range verification cannot safely fall back to KB applicability points"
-        ),
-    }
-
-
-def _maybe_override_reference_oscillator_range_result(
-    *,
-    param: Dict[str, Any],
-    selected_kb: Optional[KbCapability],
-    selected_candidate: Optional[Any],
-    range_probe_value: str,
-    range_result: Dict[str, Any],
-    semantic_ambiguity: Dict[str, Any],
-    reference_val: str,
-    measure_val: str,
-) -> Dict[str, Any]:
-    if not selected_kb or selected_kb.capability_target != "reference_oscillator":
-        return range_result
-    if not dict(semantic_ambiguity or {}).get("detected"):
-        return range_result
-    if _coerce_text(range_result.get("status")) != "PASS":
-        return range_result
-
-    source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
-    candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))
-    if not candidate_range or _coerce_text(range_probe_value) != candidate_range:
-        return range_result
-
-    explicit_probes = _reference_oscillator_explicit_frequency_probes(
-        param=param,
-        reference_val=reference_val,
-        measure_val=measure_val,
-    )
-    low_freq_probe = next(
-        (
-            probe
-            for probe in explicit_probes
-            if probe
-            and _extract_frequency_hz_from_text(probe) is not None
-            and not _is_plausible_reference_oscillator_frequency(probe)
-        ),
-        "",
-    )
-    if not low_freq_probe:
-        return range_result
-
-    return {
-        "status": "REVIEW",
-        "reason": (
-            "范围核验:REVIEW("
-            f"证书仅给出低频显示/输出 {low_freq_probe}，无法确认其对应的认可晶振输出频点；"
-            f"KB适用频点={candidate_range})"
-        ),
-        "calc_type": "range",
-    }
-
-
-def _is_carrier_frequency_error_capability(selected_kb: Optional[KbCapability]) -> bool:
-    if not selected_kb or selected_kb.capability_target != "frequency_accuracy":
-        return False
-    source = selected_kb.source or {}
-    text = " ".join(
-        part
-        for part in (
-            _coerce_text(getattr(selected_kb, "measured", "")),
-            _coerce_text(source.get("measure_range_text")),
-            _coerce_text(source.get("raw")),
-            _coerce_text(source.get("raw_block")),
-        )
-        if part
-    ).lower()
-    return any(token in text for token in ("载波频率偏差", "carrier frequency deviation", "carrier_frequency_deviation"))
 
 
 def _absolute_probe_text(value: str) -> str:
@@ -3520,260 +2522,8 @@ def _resolve_range_probe_value(
     return measure_probe
 
 
-def _is_input_sensitivity_match_item(match_item: str, range_val: str = "") -> bool:
-    semantic_text = " ".join(part for part in [str(match_item or ""), str(range_val or "")] if part).lower()
-    keywords = [
-        "input_sensitivity",
-        "frequency_measurement_range_and_input_sensitivity",
-        "period_measurement_range_and_input_sensitivity",
-        "频率测量范围及输入灵敏度",
-        "周期测量范围及输入灵敏度",
-        "输入灵敏度",
-        "trigger sensitivity",
-        "sensitivity",
-    ]
-    return any(keyword.lower() in semantic_text for keyword in keywords)
-
-
-def _looks_like_garbled_text(text: str) -> bool:
-    s = str(text or "").strip()
-    if not s:
-        return True
-
-    mojibake_markers = [
-        "锝", "鍔", "鏍", "涓", "鐢", "鍙", "绗", "浠", "鑼", "寮", "璇", "璁", "鏃", "鈿", "馃",
-        "鐏", "垫", "晱", "�",
-    ]
-    if any(marker in s for marker in mojibake_markers):
-        return True
-    if "?" in s and re.search(r"[^\x00-\x7F]", s):
-        return True
-    weird_count = sum(s.count(ch) for ch in ["?", "□", "�"])
-    return weird_count >= 2
-
-
-def _is_input_sensitivity_check_param_name(param_name: str) -> bool:
-    text = _coerce_text(param_name).lower()
-    if not text:
-        return False
-    return any(
-        token in text
-        for token in (
-            "input sensitivity",
-            "trigger sensitivity",
-            "frequency measurement and sensitivity",
-            "frequency measurement range and sensitivity",
-            "frequency measurement range and input sensitivity",
-            "period measurement and sensitivity",
-            "period measurement range and sensitivity",
-            "period measurement range and input sensitivity",
-            "输入灵敏度",
-            "触发灵敏度",
-            "灵敏度",
-            "频率测量范围及输入灵敏度",
-            "频率测量范围及灵敏度",
-            "周期测量范围及输入灵敏度",
-            "周期测量范围及灵敏度",
-        )
-    )
-
-
-def _should_auto_pass_input_sensitivity_row(
-    param_name: str,
-    measure_val: str,
-    *,
-    cert_u: str = "",
-    error_val: str = "",
-    limit_val: str = "",
-) -> bool:
-    if not _is_input_sensitivity_check_param_name(param_name):
-        return False
-    measure_text = str(measure_val or "").strip()
-    if not measure_text:
-        return False
-    return not _looks_like_garbled_text(measure_text)
-
-
-def _should_fail_input_sensitivity_row_for_garble(
-    param_name: str,
-    measure_val: str,
-    *,
-    cert_u: str = "",
-    error_val: str = "",
-    limit_val: str = "",
-) -> bool:
-    if not _is_input_sensitivity_check_param_name(param_name):
-        return False
-    measure_text = str(measure_val or "").strip()
-    if not measure_text:
-        return True
-    return _looks_like_garbled_text(measure_text)
-
-
-def _resolve_input_sensitivity_business_override(
-    *,
-    param_name: str,
-    selection_result: Any,
-    measure_val: str,
-    cert_u: str,
-    error_val: str,
-    limit_val: str,
-) -> Optional[Tuple[str, str]]:
-    cert_point = getattr(selection_result, "cert_point", None) if selection_result is not None else None
-    semantic_target = _coerce_text(getattr(cert_point, "semantic_target", ""))
-    if semantic_target != "input_sensitivity" and not _is_input_sensitivity_check_param_name(param_name):
-        return None
-
-    if _should_fail_input_sensitivity_row_for_garble(
-        param_name,
-        measure_val,
-        cert_u=cert_u,
-        error_val=error_val,
-        limit_val=limit_val,
-    ):
-        return (
-            "FAIL",
-            "按业务规则：输入灵敏度类参数仅检查文本是否存在乱码；当前检测到乱码或异常文本，跳过依据核验并判定FAIL",
-        )
-
-    if _should_auto_pass_input_sensitivity_row(
-        param_name,
-        measure_val,
-        cert_u=cert_u,
-        error_val=error_val,
-        limit_val=limit_val,
-    ):
-        return (
-            "PASS",
-            "按业务规则：输入灵敏度类参数仅检查文本是否存在乱码；当前文本正常，跳过依据核验并判定PASS",
-        )
-    return None
-
-
-def _extract_sensitivity_token(text: str) -> str:
-    s = str(text or "")
-    if not s:
-        return ""
-
-    patterns = [
-        r"(?:灵敏度|Sensitivity|trigger level|threshold)[^:：]*[:：]\s*([^,，;\n]+)",
-        r"([-+]?\d*\.?\d+\s*(?:dBmV|dBm|mV|uV|渭V|V|Vrms|Vpp))",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, s, flags=re.IGNORECASE)
-        if not match:
-            continue
-        token = _extract_value_token(match.group(1))
-        if token:
-            return token
-    return ""
-
-
-def _convert_sensitivity_token_for_range(token: str, outer_range: str) -> Tuple[str, List[str]]:
-    notes: List[str] = []
-    if not token:
-        return "", notes
-
-    raw = str(token).strip()
-    num_match = re.search(r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)", raw)
-    if not num_match:
-        return token, notes
-
-    parsed_value = float(num_match.group(1))
-    unit_match = re.search(r"(dBmV|dBm|dB)\b", raw, re.IGNORECASE)
-    token_unit = _normalize_unit_text(unit_match.group(1) if unit_match else "")
-    token_unit_lower = token_unit.lower()
-
-    if token_unit_lower in {"dbm", "dbmv"}:
-        if token_unit_lower == "dbm":
-            power_w = 10 ** (parsed_value / 10.0) / 1000.0
-            vrms = math.sqrt(power_w * 50.0)
-            vpp = vrms * 2.0 * math.sqrt(2.0)
-            notes.append(f"单位换算：{token} -> {vpp:.6g} V")
-            return f"{vpp:.6g} V", notes
-
-        vrms = (10 ** (parsed_value / 20.0)) * 1e-3
-        vpp = vrms * 2.0 * math.sqrt(2.0)
-        notes.append(f"单位换算：{token} -> {vpp:.6g} V")
-        return f"{vpp:.6g} V", notes
-
-    if token_unit_lower in {"db", "dbc", "dbc/hz"}:
-        notes.append(f"保留原值：{token}")
-        return token, notes
-
-    return token, notes
-
-
-def _verify_input_sensitivity_composite_range(
-    frequency_val: str,
-    sensitivity_val: str,
-    range_val: str,
-) -> Dict[str, Any]:
-    range_text = str(range_val or "")
-    outer_range = re.sub(r"\([^)]*\)", "", range_text).strip()
-    axis_match = re.search(r"\(([^)]*)\)", range_text)
-    axis_range = axis_match.group(1).strip() if axis_match else ""
-
-    axis_payload = None
-    amp_payload = None
-
-    if axis_range and frequency_val:
-        axis_payload = json.loads(verify_range_logic(frequency_val, axis_range))
-
-    sensitivity_token = _extract_sensitivity_token(sensitivity_val)
-    if not sensitivity_token:
-        sensitivity_token = _extract_sensitivity_token(frequency_val)
-    converted_token, conversion_notes = _convert_sensitivity_token_for_range(sensitivity_token, outer_range)
-
-    if outer_range and converted_token:
-        converted_numeric, _ = parse_value_with_unit(converted_token, keep_sign=True)
-        outer_parts = [part.strip() for part in re.split(r"[~～,，]", outer_range) if part.strip()]
-        if converted_numeric is not None and len(outer_parts) >= 2:
-            lower_val, _ = parse_value_with_unit(outer_parts[0], keep_sign=True)
-            upper_val, _ = parse_value_with_unit(outer_parts[1], keep_sign=True)
-            if lower_val is not None and upper_val is not None:
-                lower, upper = (lower_val, upper_val) if lower_val <= upper_val else (upper_val, lower_val)
-                tolerance = max(abs(upper - lower) * 0.01, 1e-15)
-                pass_flag = (converted_numeric >= (lower - tolerance)) and (converted_numeric <= (upper + tolerance))
-                amp_payload = {
-                    "status": "PASS" if pass_flag else "FAIL",
-                    "reason": (
-                        f"测量值({converted_token})在范围内 [{outer_parts[0]}, {outer_parts[1]}]"
-                        if pass_flag
-                        else f"测量值({converted_token})不在范围内 [{outer_parts[0]}, {outer_parts[1]}]"
-                    ),
-                    "calc_type": "range",
-                }
-
-        if amp_payload is None:
-            amp_payload = json.loads(verify_range_logic(converted_token, outer_range))
-
-    if axis_payload is None and amp_payload is None:
-        return {
-            "status": "REVIEW",
-            "reason": "复合输入灵敏度范围无法完整解析，需要人工复核",
-            "calc_type": "range",
-        }
-
-    statuses = [p.get("status", "").upper() for p in [axis_payload, amp_payload] if p]
-    if "FAIL" in statuses or "ERROR" in statuses:
-        status = "FAIL"
-    elif "REVIEW" in statuses:
-        status = "REVIEW"
-    else:
-        status = "PASS"
-
-    reason_parts: List[str] = []
-    if axis_payload is not None:
-        reason_parts.append(f"频率范围核验:{axis_payload.get('status')}({axis_payload.get('reason')})")
-    if amp_payload is not None:
-        reason_parts.append(f"电平范围核验:{amp_payload.get('status')}({amp_payload.get('reason')})")
-    reason_parts.extend(conversion_notes)
-    return {
-        "status": status,
-        "reason": "；".join(reason_parts) if reason_parts else "复合输入灵敏度范围核验完成",
-        "calc_type": "range",
-    }
+# 注：input_sensitivity 语义目标的可执行规则（业务 override / 乱码判定 / 复合范围）
+# 已抽至 rule_sets/input_sensitivity_rules.py，并在文件顶部导入。
 
 
 def _fallback_select_kb_entry(
@@ -5404,6 +4154,7 @@ def run_agentic_batch(
                 reference_val=reference_val,
                 error_val=error_val,
                 cert_u=cert_u,
+                rule_context=rule_context,
             )
             kb_source = evaluation["kb_source"]
             kb_range = evaluation["kb_range"]
@@ -5460,6 +4211,7 @@ def run_agentic_batch(
                     reference_val=reference_val,
                     error_val=error_val,
                     cert_u=cert_u,
+                    rule_context=rule_context,
                 )
                 kb_source = evaluation["kb_source"]
                 kb_range = evaluation["kb_range"]

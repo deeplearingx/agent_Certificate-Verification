@@ -11,7 +11,7 @@ are valid for a given instrument family.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping, Sequence, Tuple
+from typing import Any, Iterable, Literal, Mapping, Sequence, Tuple
 
 from ..profiles.base import ProfileMatch
 
@@ -24,6 +24,12 @@ COMMON_VERIFICATION_STAGES: Tuple[str, ...] = (
     "verify_uncertainty",
     "assemble_markdown_report",
 )
+
+# 知识库缺项时的判定口径：
+# - "review": 已有同依据 KB、但单条参数无同能力项候选时进入人工复核（当前通用默认行为）。
+# - "error":  仪器族要求把 KB 缺项视为前置条件失败（如必须有同规程能力项才允许核验）。
+# - "fail":   仪器族要求把 KB 缺项直接判不合格（极少用，需谨慎）。
+KbGapPolicy = Literal["review", "error", "fail"]
 
 
 def unique_ordered(values: Iterable[str]) -> Tuple[str, ...]:
@@ -50,9 +56,26 @@ class InstrumentRuleSet:
     common_stages: Tuple[str, ...] = COMMON_VERIFICATION_STAGES
     special_policies: Mapping[str, str] = field(default_factory=dict)
     owner_hint: str = ""
+    # ---- 阶段 A：仪器专属策略字段（默认空 = 走通用路径，不改变现有行为）----
+    # subtype -> 字段提取策略名（如 GNSS 的 IQ 偏置探针、秒表的日差探针）。
+    field_probes: Mapping[str, str] = field(default_factory=dict)
+    # subtype -> 范围/误差比较模式（如频标稳定度用 Allan、普通频率用相对误差）。
+    comparison_modes: Mapping[str, str] = field(default_factory=dict)
+    # 知识库缺项时的判定口径，默认 "review"（与当前通用行为一致）。
+    kb_gap_policy: KbGapPolicy = "review"
+    # 仪器专属 LLM 提示词增量，默认空字符串 = 不追加。
+    llm_context_hint: str = ""
 
     def semantic_whitelist(self) -> Tuple[str, ...]:
         return unique_ordered(self.semantic_targets)
+
+    def probe_for(self, subtype: str) -> str:
+        """返回某 subtype 的字段提取策略名；未配置则返回空串（走通用探针）。"""
+        return self.field_probes.get(subtype, "")
+
+    def comparison_mode_for(self, subtype: str) -> str:
+        """返回某 subtype 的比较模式名；未配置则返回空串（走通用比较器）。"""
+        return self.comparison_modes.get(subtype, "")
 
     def to_summary(self) -> dict[str, Any]:
         return {
@@ -64,6 +87,10 @@ class InstrumentRuleSet:
             "common_stages": list(self.common_stages),
             "special_policies": dict(self.special_policies),
             "owner_hint": self.owner_hint,
+            "field_probes": dict(self.field_probes),
+            "comparison_modes": dict(self.comparison_modes),
+            "kb_gap_policy": self.kb_gap_policy,
+            "llm_context_hint": self.llm_context_hint,
         }
 
 
@@ -81,6 +108,20 @@ class ParameterRuleContext:
     @property
     def profile_ids(self) -> Tuple[str, ...]:
         return tuple(match.profile.profile_id for match in self.profile_matches)
+
+    @property
+    def kb_gap_policy(self) -> KbGapPolicy:
+        return self.rule_set.kb_gap_policy
+
+    @property
+    def llm_context_hint(self) -> str:
+        return self.rule_set.llm_context_hint
+
+    def probe_for(self, subtype: str) -> str:
+        return self.rule_set.probe_for(subtype)
+
+    def comparison_mode_for(self, subtype: str) -> str:
+        return self.rule_set.comparison_mode_for(subtype)
 
     def to_trace(self) -> dict[str, Any]:
         return {

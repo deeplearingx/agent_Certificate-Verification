@@ -84,7 +84,7 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 
 ## 5. 落地进展与后续步骤
 
-### 5.1 已完成（截至 2026-06-24）
+### 5.1 已完成（截至 2026-06-25）
 
 - profile 数据结构（`InstrumentProfile`、`ProfileMatch`、`PROFILE_REGISTRY`）。
 - 第一批 profile：time_frequency 五类、rf_microwave、scope_function 两类、generic.default。
@@ -92,6 +92,36 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 - 路由器 `rule_sets/router.py::resolve_parameter_rule_context`。
 - 主流程接入：`parameter.py` 已 import router，`selector.py` / `semantic.py` 已接受 `semantic_whitelist` 参数过滤候选 target。
 - 防御断言：router 出口拒绝非通用类型的空 `semantic_targets`，避免新仪器类型忘列 targets 时静默放行所有规则。
+- **阶段 A 骨架（2026-06-25）**：`InstrumentRuleSet` 已新增四个向后兼容字段
+  `field_probes` / `comparison_modes` / `kb_gap_policy`（默认 `"review"`）/ `llm_context_hint`（默认空），
+  并提供 `probe_for()` / `comparison_mode_for()` 访问器与 `ParameterRuleContext` 透传属性；
+  `to_summary()` 已纳入四字段。默认值等价于通用路径，现有仪器行为不变。
+  回归测试见 `tests/test_parameter_rule_sets.py`。
+
+- **按仪器/语义解耦（2026-06-25，行为等价）**：把 `parameter.py` 内仪器/语义专属逻辑物理下沉，
+  并把核心范围评估改为注册表派发。`parameter.py` 6252 → ~5000 行。新增模块：
+
+  ```text
+  checks/parameter/
+    text_utils.py                共享 coerce_text（最低层，无依赖）
+    param_access.py              参数 dict 访问器：contract/detail/normalized/parser_meta + 别名匹配
+    param_fields.py              字段提取层：measure/reference/error/point/limit/cert_u/condition + 功率误差推导
+    rule_sets/
+      input_sensitivity_rules.py 输入灵敏度业务 override / 乱码判定 / 复合范围
+      reference_oscillator_rules.py 频标探针歧义、范围 override、频率值探针
+      power_rules.py             功率类叶子谓词
+      semantic_rules/            语义范围派发层（base/registry + input_sensitivity/reference_oscillator handler）
+  ```
+
+  `_evaluate_selected_kb_results` 不再内联点名仪器，改为构造 `RangeEvalContext` 调用
+  `semantic_rules.evaluate_range`；`field_probes`/`comparison_modes` 已在 `time_frequency` builder 声明并可经
+  `rule_context` 读取（当前行为中性，供诊断与后续按 subtype 分流）。各模块均有合成单测：
+  `tests/test_param_fields.py`、`test_reference_oscillator_rules.py`、`test_power_rules.py`、
+  `test_input_sensitivity_rules.py`、`test_semantic_rule_dispatch.py`。
+  依赖方向严格单向：rule_sets/param_fields → param_access/text_utils/底层 parser，绝不反向 import parameter.py。
+
+  > 注：`param_fields` 等字段提取逻辑被数据驱动测试覆盖，但当前 worktree 缺 `local_md` 样本与 `chromadb`，
+  > 这类测试无法在此运行；合并前需在主仓库环境补跑确认。
 
 ### 5.2 下一步：每人负责一类仪器的规则开发
 
@@ -104,16 +134,16 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 | C | `scope_function` | `profiles/oscilloscope_function.py`、`rule_sets/oscilloscope_function.py` |
 | D | 集成 + `generic` | `profiles/general.py`、`rule_sets/generic.py`、`registry.py`、`router.py`、家族冲突仲裁 |
 
-#### 阶段 A：公共扩展（D 牵头一次性 PR）
+#### 阶段 A：公共扩展（D 牵头一次性 PR）✅ 已落地
 
 为支撑"按仪器开发不同核验规则"，给 `InstrumentRuleSet` 加四个向后兼容字段：
 
 - `field_probes: Mapping[str, str]` — subtype → 字段提取策略名（GNSS 的 IQ 偏置探针、秒表的日差探针等）。
 - `comparison_modes: Mapping[str, str]` — subtype → 范围/误差比较模式（如频标稳定度用 Allan、普通频率用相对误差）。
-- `kb_gap_policy: Literal["review", "error", "fail"]` — 知识库缺项时的判定口径。
-- `llm_context_hint: str` — 仪器专属 LLM 提示词增量。
+- `kb_gap_policy: Literal["review", "error", "fail"]` — 知识库缺项时的判定口径，默认 `"review"`。
+- `llm_context_hint: str` — 仪器专属 LLM 提示词增量，默认空。
 
-默认空 = 走通用路径，已有仪器类型无需修改。
+默认空 = 走通用路径，已有仪器类型无需修改。**字段已加入 `rule_sets/common.py`**；下一步（阶段 B）才是各仪器族在自己的 builder 里填这些字段，并由 `parameter.py` 在对应核验阶段读取 `context.probe_for()` / `context.comparison_mode_for()` / `context.kb_gap_policy` / `context.llm_context_hint` 真正消费它们。
 
 #### 阶段 B：各仪器类型补充内容（A/B/C/D 并行）
 
