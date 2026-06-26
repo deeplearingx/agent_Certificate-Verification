@@ -173,20 +173,26 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 
 ## 6. 规范化解耦后的模块地图与扩展契约（2026-06）
 
-经多轮解耦，`parameter.py` 从 6252 行降至约 4000 行，仪器/语义专属逻辑、字段提取、探针解析、KB 适配、报告渲染均已拆为单向依赖、可单测的模块。
+经多轮解耦，`parameter.py` 从 6252 行降至约 1000 行（仅余顶层入口 `check_parameters` /
+`parameter_check_wrapper` / `run_llm_mode`、运行时重绑定基础设施与版本戳）；仪器/语义专属逻辑、
+字段提取、探针解析、KB 适配、报告渲染、单行评估、LLM 辅助调度、批处理编排均已拆为单向依赖、可单测的模块。
 
 ### 6.1 分层（依赖严格自底向上，下层绝不反向 import `parameter.py`）
 
 ```
-L0 基础   text_utils · param_access · contracts · (param_types 计划中)
+L0 基础   text_utils · param_access · contracts · param_types
 L1 解析   parser_core · parser_domain · parser_io · param_fields
 L2 检索/语义/选择  retrieval · semantic · rules · selector · kb_adapter
 L3 识别/准入       profiles/ · rule_sets/{common,router,<family>}
 L4 判定           validator · probe_resolution · rule_sets/<family>_rules · rule_sets/semantic_rules/
-L5 评估/记录      (evaluation 计划中；当前在 parameter.py)
-L6 LLM 辅助       (llm_assist/ 计划中；当前在 parameter.py)
-L7 编排/报告/入口  report_render · reporter · (batch 计划中) · parameter.py(入口)
+L5 评估/记录      evaluation
+L6 LLM 辅助       llm_assist/runtime（planner / semantic-auditor 调度）
+L7 编排/报告/入口  batch（run_agentic_batch + 行合并/收集）· report_render · reporter · parameter.py(入口)
 ```
+
+> 运行时热重载边界：`parameter._refresh_runtime_dependency_bindings()` 的快路径只刷新
+> parameter.py 自身对深层依赖的绑定；已抽出的同级模块（batch / evaluation / llm_assist.runtime
+> 等）在各自 import 时绑定深层依赖，长驻进程改其内部逻辑需整进程重启（详见该函数 docstring）。
 
 ### 6.2 仪器族扩展契约（加/改一类仪器只动这 5 类文件）
 

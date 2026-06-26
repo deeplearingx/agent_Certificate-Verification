@@ -1,4 +1,5 @@
 from langchain_app.checks.parameter import parameter as parameter_module
+from langchain_app.checks.parameter import batch as batch_module
 
 
 def _make_row(*, basis_code: str, status: str, reason: str) -> parameter_module.ParamCheckRow:
@@ -62,7 +63,7 @@ def test_build_merged_reason_reports_review_categories():
         _make_row(basis_code="JJF 1931-2021", status="REVIEW", reason="`待人工核验` missing required fields: error_value"),
     ]
 
-    merged_reason = parameter_module._build_merged_reason(
+    merged_reason = batch_module._build_merged_reason(
         rows,
         final_status="REVIEW",
         final_rationale="没有 PASS，但存在 REVIEW，因此最终按 REVIEW 归并",
