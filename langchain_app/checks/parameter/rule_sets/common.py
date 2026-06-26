@@ -139,10 +139,24 @@ class ParameterRuleContext:
     def report_lines(self) -> list[str]:
         profile_text = ", ".join(self.profile_ids) or "generic.default"
         targets = ", ".join(self.semantic_whitelist)
-        return [
+        lines = [
             f"- 参数核验规则包: {self.rule_set.display_name} ({self.rule_set.rule_set_id})",
             f"- 匹配仪器 profile: {profile_text}",
             f"- 本次启用参数语义: {targets}",
             f"- 通用复用阶段: {', '.join(self.rule_set.common_stages)}",
         ]
+        # Stage A 策略字段：声明即在报告 trace 中可见，便于族 owner 确认其声明已生效。
+        # 仅展示非默认值，不改变任何判定（默认 kb_gap_policy=review / 空提示词 = 现有行为）。
+        rs = self.rule_set
+        if rs.field_probes:
+            probes = ", ".join(f"{k}={v}" for k, v in sorted(rs.field_probes.items()))
+            lines.append(f"- 字段探针(field_probes): {probes}")
+        if rs.comparison_modes:
+            modes = ", ".join(f"{k}={v}" for k, v in sorted(rs.comparison_modes.items()))
+            lines.append(f"- 比较模式(comparison_modes): {modes}")
+        if rs.kb_gap_policy and rs.kb_gap_policy != "review":
+            lines.append(f"- KB缺项口径(kb_gap_policy): {rs.kb_gap_policy}")
+        if rs.llm_context_hint:
+            lines.append(f"- LLM提示增量(llm_context_hint): {rs.llm_context_hint}")
+        return lines
 

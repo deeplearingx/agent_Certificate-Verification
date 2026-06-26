@@ -79,6 +79,21 @@ def test_selector_accepts_semantic_target_inside_current_rule_set():
 
 # ---- 阶段 A：仪器专属策略字段的向后兼容默认值 ----
 
+def test_report_lines_surface_declared_stage_a_fields():
+    # time_frequency 声明了 field_probes/comparison_modes → 应出现在报告 trace
+    tf = resolve_parameter_rule_context(instrument_name="GNSS signal simulator")
+    tf_text = "\n".join(tf.report_lines())
+    assert "字段探针(field_probes)" in tf_text
+    assert "比较模式(comparison_modes)" in tf_text
+
+    # generic 未声明 → 不应出现这些行（默认 kb_gap_policy=review 也不展示，避免噪声）
+    gen = resolve_parameter_rule_context(instrument_name="完全未知的奇怪仪器XYZ")
+    gen_text = "\n".join(gen.report_lines())
+    assert "field_probes" not in gen_text
+    assert "comparison_modes" not in gen_text
+    assert "kb_gap_policy" not in gen_text
+
+
 def test_rule_set_stage_a_fields_default_to_common_path():
     """未声明专属策略的族（generic），四个字段应取空/通用默认，不改变现有行为。"""
     # 用无法识别的仪器名 → 落到 generic.default（未声明 field_probes/comparison_modes）
