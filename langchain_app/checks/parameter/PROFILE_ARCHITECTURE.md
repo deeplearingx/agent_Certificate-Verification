@@ -171,3 +171,46 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 - **selector 空白名单兜底**：`_target_allowed` 当 `semantic_whitelist` 为空时放行所有 target。已通过 router 出口断言保证非通用类型必定有 targets；兜底仅作为通用路径和未经 router 的旧调用方的保底。
 - **测试 fixture 准备**：没有真实证书 JSON，规则改动无法回归。阶段 C 启动前每人先准备好基线。
 
+## 6. 规范化解耦后的模块地图与扩展契约（2026-06）
+
+经多轮解耦，`parameter.py` 从 6252 行降至约 4000 行，仪器/语义专属逻辑、字段提取、探针解析、KB 适配、报告渲染均已拆为单向依赖、可单测的模块。
+
+### 6.1 分层（依赖严格自底向上，下层绝不反向 import `parameter.py`）
+
+```
+L0 基础   text_utils · param_access · contracts · (param_types 计划中)
+L1 解析   parser_core · parser_domain · parser_io · param_fields
+L2 检索/语义/选择  retrieval · semantic · rules · selector · kb_adapter
+L3 识别/准入       profiles/ · rule_sets/{common,router,<family>}
+L4 判定           validator · probe_resolution · rule_sets/<family>_rules · rule_sets/semantic_rules/
+L5 评估/记录      (evaluation 计划中；当前在 parameter.py)
+L6 LLM 辅助       (llm_assist/ 计划中；当前在 parameter.py)
+L7 编排/报告/入口  report_render · reporter · (batch 计划中) · parameter.py(入口)
+```
+
+### 6.2 仪器族扩展契约（加/改一类仪器只动这 5 类文件）
+
+| 文件 | 内容 |
+| --- | --- |
+| `profiles/<family>.py` | 别名（仪器名 / 规程号 / PDF 目录）+ `semantic_targets` |
+| `rule_sets/<family>.py` | builder：白名单 + `field_probes` + `comparison_modes` + `kb_gap_policy` + `llm_context_hint` |
+| `rule_sets/<family>_rules.py` | 该族专属判定函数（纯函数，仅依赖底层 L0–L2） |
+| `rule_sets/semantic_rules/<semantic>.py` | handler：`range_strategy` / `range_ambiguity` / `range_override` |
+| `tests/fixtures/parameter/<family>/` + 测试 | PASS / FAIL / REVIEW 合成参数行各 ≥1 |
+
+**必须在三处注册一致**（集成 owner 评审）：`profiles/registry.py::PROFILE_REGISTRY`、`rule_sets/router.py::_FAMILY_BUILDERS`、`rule_sets/semantic_rules/registry.py::SEMANTIC_RANGE_HANDLERS`。
+一致性由 `tests/test_family_registration_consistency.py` 守护——三处漂移（如新 family 漏注册、被 router 静默回落 generic）会被该测试拦截。
+
+### 6.3 分工地图
+
+| 组 | 负责文件 | 契约边界 |
+| --- | --- | --- |
+| PDF 解析组 | `parser_*` · `param_fields` · `contracts` | 交付 ParameterContractV2 + 字段 |
+| RAG 组 | `retrieval` · `kb_adapter` | 交付 KB 候选 dict（字段完整 + source/distance） |
+| 仪器族 owner A/B/C/D | `profiles/<family>` · `rule_sets/<family>` · `<family>_rules` · `semantic_rules/<semantic>` · `fixtures/<family>` | 消费 RuleContext + KB 候选；交付判定 handler |
+| 核心/集成组 | `param_types` · `evaluation` · `llm_assist/` · `batch` · `parameter` · `report_render` · `reporter` · `router` · `semantic_rules/registry` · `selector` · `semantic` · `rules` · `validator` | 维护核心契约与编排，评审注册 |
+
+### 6.4 验证铁律
+
+每次抽取/改动遵守：① AST 未定义名检查（防遗漏导入）② 合成单测覆盖每个被抽函数 ③ import 冒烟（无循环依赖）④ stash 基线比对全量参数测试（worktree 恒为 9 个预存 chromadb/local_md 失败，新增 0）⑤ 合并前主仓库环境补跑数据驱动测试。
+

@@ -1,0 +1,16 @@
+[
+  {
+    "__expected": {"intent": "pass", "semantic_target": "frequency_accuracy", "note": "未识别仪器，走通用频率准确度"},
+    "项目名称": "频率准确度",
+    "数据明细": {"标准值": "10 MHz", "测量值": "10.0000001 MHz", "允许误差": "±2×10^-7", "U(k=2)": "5×10^-8"},
+    "__normalized_fields": {"reference_value": "10 MHz", "measure_value": "10.0000001 MHz", "limit_value": "±2×10^-7", "cert_u": "5×10^-8"},
+    "__parameter_contract": {"semantic_target": "frequency_accuracy", "unit_family": "frequency", "reference_value": "10 MHz", "measure_value": "10.0000001 MHz", "limit_value": "±2×10^-7", "cert_u": "5×10^-8"}
+  },
+  {
+    "__expected": {"intent": "review", "semantic_target": "frequency_accuracy", "note": "缺测量值，应进入复核（字段缺口）"},
+    "项目名称": "频率准确度",
+    "数据明细": {"标准值": "10 MHz", "U(k=2)": "5×10^-8"},
+    "__normalized_fields": {"reference_value": "10 MHz", "cert_u": "5×10^-8"},
+    "__parameter_contract": {"semantic_target": "frequency_accuracy", "unit_family": "frequency", "reference_value": "10 MHz", "cert_u": "5×10^-8"}
+  }
+]

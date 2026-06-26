@@ -1,0 +1,16 @@
+[
+  {
+    "__expected": {"intent": "pass", "semantic_target": "frequency_accuracy", "note": "函数发生器输出频率准确度"},
+    "项目名称": "频率准确度(Frequency Accuracy)",
+    "数据明细": {"设定频率 (Setting)": "1 MHz", "测量频率 (Measured)": "1.0000002 MHz", "允许误差 (Limit)": "±5×10^-6", "U (k=2)": "1×10^-6"},
+    "__normalized_fields": {"measure_value": "1 MHz", "error_value": "2×10^-7", "limit_value": "±5×10^-6", "cert_u": "1×10^-6"},
+    "__parameter_contract": {"semantic_target": "frequency_accuracy", "unit_family": "frequency", "measure_value": "1 MHz", "error_value": "2×10^-7", "limit_value": "±5×10^-6", "cert_u": "1×10^-6"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "period_accuracy", "note": "示波器时基/周期准确度"},
+    "项目名称": "时基准确度(Timebase Accuracy)",
+    "数据明细": {"标称周期 (Nominal)": "1 ms", "测量周期 (Measured)": "1.00001 ms", "允许误差 (Limit)": "±0.01%", "U (k=2)": "0.002%"},
+    "__normalized_fields": {"reference_value": "1 ms", "measure_value": "1.00001 ms", "limit_value": "±0.01%", "cert_u": "0.002%"},
+    "__parameter_contract": {"semantic_target": "period_accuracy", "unit_family": "time", "reference_value": "1 ms", "measure_value": "1.00001 ms", "limit_value": "±0.01%", "cert_u": "0.002%"}
+  }
+]

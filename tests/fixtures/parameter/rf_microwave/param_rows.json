@@ -1,0 +1,16 @@
+[
+  {
+    "__expected": {"intent": "pass", "semantic_target": "power_accuracy", "note": "输出功率准确度"},
+    "项目名称": "输出功率准确度(Output Power Accuracy)",
+    "数据明细": {"频率 (Frequency)": "1 GHz", "设定值 (Setting)": "0 dBm", "测量值 (Measured)": "0.1 dBm", "允许误差 (Limit)": "±0.5 dB", "U (k=2)": "0.15 dB"},
+    "__normalized_fields": {"measure_value": "0 dBm", "error_value": "0.1 dB", "limit_value": "±0.5 dB", "cert_u": "0.15 dB"},
+    "__parameter_contract": {"semantic_target": "power_accuracy", "unit_family": "voltage_power", "condition_axis": "carrier_frequency", "condition_value": "1 GHz", "measure_value": "0 dBm", "error_value": "0.1 dB", "limit_value": "±0.5 dB", "cert_u": "0.15 dB"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "phase_noise", "note": "相位噪声，offset 作为点位"},
+    "项目名称": "相位噪声(Phase Noise)",
+    "数据明细": {"频率偏移 (Offset)": "10 kHz", "相位噪声 (Phase Noise)": "-110 dBc/Hz", "允许范围 (Limit)": "≤-100 dBc/Hz", "U (k=2)": "2 dB"},
+    "__normalized_fields": {"point_value": "10 kHz", "error_value": "-110 dBc/Hz", "limit_value": "≤-100 dBc/Hz", "cert_u": "2 dB"},
+    "__parameter_contract": {"semantic_target": "phase_noise", "unit_family": "ratio", "condition_axis": "offset_frequency", "condition_value": "10 kHz", "error_value": "-110 dBc/Hz", "limit_value": "≤-100 dBc/Hz", "cert_u": "2 dB"}
+  }
+]
