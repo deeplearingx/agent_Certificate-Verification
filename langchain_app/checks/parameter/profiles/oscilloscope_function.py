@@ -19,15 +19,16 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
             "frequency_accuracy",
             "period_accuracy",
             "dynamic_range",
-            # 示波器专属单边限目标（样板）：频带宽度 ≥下限、上升时间 ≤上限。
+            # 示波器单边限目标：频带宽度 ≥下限、上升时间 ≤上限、过冲 <上限。
             "frequency_bandwidth",
             "rise_time",
+            "overshoot",
         ),
         special_policies={
             "gap": "幅度、垂直偏转、直流偏置、输入阻抗、触发灵敏度等仍待建模；"
-                   "frequency_bandwidth/rise_time 已接入语义识别和单边限判定。",
+                   "frequency_bandwidth/rise_time/overshoot 已接入语义识别和单边限判定。",
         },
-        verification_notes=("已纳入通用 frequency/period/dynamic_range + 示波器单边限 bandwidth/rise_time 样板。",),
+        verification_notes=("已纳入通用 frequency/period/dynamic_range + 示波器单边限 bandwidth/rise_time/overshoot。",),
         priority=60,
     ),
     InstrumentProfile(
@@ -35,11 +36,21 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
         display_name="函数/任意波形发生器",
         family="scope_function",
         instrument_aliases=("函数", "函数发生器", "任意波形", "function generator"),
+        criterion_aliases=("JJG840", "JJG 840"),
         pdf_category_aliases=("函数",),
-        semantic_targets=("frequency_accuracy", "period_accuracy", "power_accuracy"),
+        semantic_targets=(
+            "frequency_accuracy",   # 输出频率（±对称限，通用误差判定）
+            "period_accuracy",
+            "power_accuracy",       # 正弦/方波/三角/斜波 输出幅度、幅度平坦度（Vp-p，通用误差判定）
+            # 函数发生器单边限目标：方波上升时间 ≤上限（复用 rise_time）、过冲 <上限。
+            "rise_time",
+            "overshoot",
+        ),
         special_policies={
-            "gap": "幅度准确度、失真、波形参数等后续应新增专属 semantic target。",
+            "gap": "占空比/失真/对称度等后续可继续按 scope_function 族范式新增；"
+                   "rise_time(方波上升时间)/overshoot 已接入单边限判定，幅度走通用 power_accuracy。",
         },
+        verification_notes=("JJG 840-2015 函数发生器：频率/幅度走通用误差，rise_time/overshoot 走族单边限判定。",),
         priority=65,
     ),
 )

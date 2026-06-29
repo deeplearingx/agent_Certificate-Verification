@@ -21,8 +21,8 @@ from typing import Any, Dict, Optional
 from ..parsing.parser_core import parse_value_with_unit
 
 
-_LOWER_BOUND_RE = re.compile(r"[≥⩾]|>=|不小于|不低于")
-_UPPER_BOUND_RE = re.compile(r"[≤⩽]|<=|不大于|不高于")
+_LOWER_BOUND_RE = re.compile(r"[≥⩾]|>=|>|不小于|不低于")
+_UPPER_BOUND_RE = re.compile(r"[≤⩽]|<=|<|不大于|不高于")
 _UNIT_TOKEN_RE = re.compile(r"[A-Za-zΩμ%]")
 
 

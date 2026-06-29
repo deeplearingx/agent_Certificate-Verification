@@ -283,6 +283,11 @@ def _field_present(value: Any) -> bool:
 _SEMANTIC_RULE_PRIORITY = {
     "reference_oscillator": 500,
     "input_sensitivity": 450,
+    # scope_function 族单边限目标：别名很具体（频带宽度/上升时间/过冲），命中时应优先于
+    # 通用的 frequency/period accuracy/range，否则 "上升时间" 会被 period_range(300) 抢走。
+    "frequency_bandwidth": 430,
+    "rise_time": 430,
+    "overshoot": 430,
     "frequency_accuracy": 420,
     "period_accuracy": 420,
     "count_accuracy": 400,

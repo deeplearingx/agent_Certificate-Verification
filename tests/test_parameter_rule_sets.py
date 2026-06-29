@@ -39,9 +39,15 @@ def test_function_generator_does_not_enable_oscilloscope_only_targets():
     context = resolve_parameter_rule_context(instrument_name="函数发生器")
 
     assert context.rule_set.rule_set_id == "rule_set.scope_function.function_generator"
+    # frequency_bandwidth 是示波器专属，函数发生器不启用，也不暴露其比较模式。
     assert "frequency_bandwidth" not in context.semantic_whitelist
-    assert "rise_time" not in context.semantic_whitelist
     assert context.comparison_mode_for("frequency_bandwidth") == ""
+    # rise_time(方波上升时间)/overshoot(过冲) 是 scope_function 族共享目标，
+    # JJG 840-2015 函数发生器证书确有这两项，应启用并具备单边上限比较模式。
+    assert "rise_time" in context.semantic_whitelist
+    assert "overshoot" in context.semantic_whitelist
+    assert context.comparison_mode_for("rise_time") == "one_sided_upper"
+    assert context.comparison_mode_for("overshoot") == "one_sided_upper"
 
 
 def test_rule_router_selects_gnss_flow_from_criterion():

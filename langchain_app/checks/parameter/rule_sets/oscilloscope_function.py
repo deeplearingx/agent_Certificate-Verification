@@ -8,10 +8,12 @@ from ..profiles.base import InstrumentProfile
 from .common import InstrumentRuleSet, unique_ordered
 
 
-# Stage A 比较模式：声明示波器单边限目标的比较口径（下限 / 上限），随报告 trace 可见。
+# Stage A 比较模式：声明 scope_function 族单边限目标的比较口径（下限 / 上限），随报告 trace 可见。
+# 仅当对应 profile 的 semantic_targets 声明了该目标时才生效（builder 内按白名单过滤）。
 OSCILLOSCOPE_FUNCTION_COMPARISON_MODES = {
-    "frequency_bandwidth": "one_sided_lower",
-    "rise_time": "one_sided_upper",
+    "frequency_bandwidth": "one_sided_lower",  # 示波器
+    "rise_time": "one_sided_upper",            # 示波器 + 函数发生器(方波上升时间)
+    "overshoot": "one_sided_upper",            # 函数发生器 + 示波器(过冲)
 }
 
 

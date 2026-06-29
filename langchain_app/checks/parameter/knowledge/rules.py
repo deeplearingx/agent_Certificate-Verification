@@ -334,6 +334,20 @@ SEMANTIC_CATALOG = OrderedDict(
             },
         ),
         (
+            "overshoot",
+            {
+                "task_intent": "range_check",
+                "primary_quantity": "ratio",
+                "unit_family": "ratio",
+                "condition_axis": None,
+                "allowed_units": {"ratio", "unknown"},
+                "required_fields": ("measure_value", "limit_value"),
+                "column_requirements": (("measure_value", "limit_value"),),
+                "section_aliases": ("overshoot", "过冲"),
+                "kb_measured_aliases": ("overshoot", "过冲"),
+            },
+        ),
+        (
             "reference_oscillator",
             {
                 "task_intent": "reference_check",

@@ -43,4 +43,10 @@ class FrequencyBandwidthRangeHandler(_OneSidedTargetHandler):
 
 
 class RiseTimeRangeHandler(_OneSidedTargetHandler):
+    # 示波器 + 函数发生器共用：方波上升时间 ≤上限。
     name = "rise_time"
+
+
+class OvershootRangeHandler(_OneSidedTargetHandler):
+    # 函数发生器/示波器过冲 <上限（单位多为 %）。
+    name = "overshoot"

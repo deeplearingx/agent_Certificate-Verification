@@ -54,5 +54,26 @@
     "数据明细": {"通道 (Channel)": "CH1", "指示值 (Indicated)": "2.33 ns", "允许范围 (Limit)": "见技术说明", "U (k=2)": "0.23 ns"},
     "__normalized_fields": {"measure_value": "2.33 ns", "limit_value": "见技术说明", "cert_u": "0.23 ns"},
     "__parameter_contract": {"semantic_target": "rise_time", "unit_family": "time", "measure_value": "2.33 ns", "limit_value": "见技术说明", "cert_u": "0.23 ns"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "rise_time", "note": "函数发生器方波上升时间复用 rise_time：2.6ns ≤4 → PASS（JJG840样例）"},
+    "项目名称": "方波上升时间(Square Wave Rise Time)",
+    "数据明细": {"频率 (Frequency)": "1 MHz", "通道 (Channel)": "CH1", "标准值 (Reference)": "2.6 ns", "允许误差 (Limit)": "≤4", "U (k=2)": "0.1 ns"},
+    "__normalized_fields": {"measure_value": "2.6 ns", "limit_value": "≤4", "cert_u": "0.1 ns"},
+    "__parameter_contract": {"semantic_target": "rise_time", "unit_family": "time", "measure_value": "2.6 ns", "limit_value": "≤4", "cert_u": "0.1 ns"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "overshoot", "note": "函数发生器过冲单边上限：2.4% < 4 → PASS（JJG840样例）"},
+    "项目名称": "过冲(Overshoot)",
+    "数据明细": {"频率 (Frequency)": "1 MHz", "通道 (Channel)": "CH1", "标准值 (Reference)": "2.4 %", "允许误差 (Limit)": "<4", "U (k=2)": "0.5 %"},
+    "__normalized_fields": {"measure_value": "2.4 %", "limit_value": "<4", "cert_u": "0.5 %"},
+    "__parameter_contract": {"semantic_target": "overshoot", "unit_family": "ratio", "measure_value": "2.4 %", "limit_value": "<4", "cert_u": "0.5 %"}
+  },
+  {
+    "__expected": {"intent": "fail", "semantic_target": "overshoot", "note": "过冲超上限：5% < 4 不成立 → FAIL"},
+    "项目名称": "过冲(Overshoot)",
+    "数据明细": {"频率 (Frequency)": "1 MHz", "通道 (Channel)": "CH2", "标准值 (Reference)": "5 %", "允许误差 (Limit)": "<4", "U (k=2)": "0.5 %"},
+    "__normalized_fields": {"measure_value": "5 %", "limit_value": "<4", "cert_u": "0.5 %"},
+    "__parameter_contract": {"semantic_target": "overshoot", "unit_family": "ratio", "measure_value": "5 %", "limit_value": "<4", "cert_u": "0.5 %"}
   }
 ]

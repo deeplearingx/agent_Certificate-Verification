@@ -1016,6 +1016,12 @@ def _scope_function_range_target(
         ("rise time", "rising time", "上升时间"),
     ):
         return "rise_time"
+    # 过冲(overshoot)：函数发生器/示波器的单边上限项，单位多为 %，不按 unit_family 收口。
+    if _contains_any_text(
+        title_context,
+        ("overshoot", "过冲"),
+    ):
+        return "overshoot"
     return ""
 
 
