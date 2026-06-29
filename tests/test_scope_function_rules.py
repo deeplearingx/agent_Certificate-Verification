@@ -6,6 +6,8 @@
 无需 chromadb / 真实数据。
 """
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from langchain_app.checks.parameter.rule_sets.scope_function_rules import (
@@ -99,3 +101,28 @@ def test_dispatch_scope_target_but_symmetric_spec_falls_back():
         measure_val="5", kb_range="0~10",
     ))
     assert rr["status"] == "PASS"
+
+
+def test_scope_function_fixtures_cover_and_execute_all_three_statuses():
+    fixture_path = Path(__file__).parent / "fixtures" / "parameter" / "scope_function" / "param_rows.json"
+    rows = json.loads(fixture_path.read_text(encoding="utf-8"))
+    covered = {"frequency_bandwidth": set(), "rise_time": set()}
+
+    for row in rows:
+        expected = row["__expected"]
+        target = expected["semantic_target"]
+        if target not in covered:
+            continue
+        fields = row["__normalized_fields"]
+        result = verify_oscilloscope_one_sided(
+            fields.get("measure_value", ""),
+            fields.get("limit_value", ""),
+        )
+        expected_status = expected["intent"].upper()
+        assert result["status"] == expected_status, expected["note"]
+        covered[target].add(expected_status)
+
+    assert covered == {
+        "frequency_bandwidth": {"PASS", "FAIL", "REVIEW"},
+        "rise_time": {"PASS", "FAIL", "REVIEW"},
+    }

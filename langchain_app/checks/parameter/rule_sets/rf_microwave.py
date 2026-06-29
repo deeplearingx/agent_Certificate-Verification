@@ -8,20 +8,8 @@ from ..profiles.base import InstrumentProfile
 from .common import InstrumentRuleSet, unique_ordered
 
 
-RF_MICROWAVE_COMMON_TARGETS = (
-    "frequency_accuracy",
-    "power_accuracy",
-    "phase_noise",
-    "modulation_quality",
-    "spectral_purity",
-    "dynamic_range",
-    "vswr_accuracy",
-    "impedance_accuracy",
-)
-
-
 def build_rf_microwave_rule_set(profile: InstrumentProfile) -> InstrumentRuleSet:
-    semantic_targets = unique_ordered((*profile.semantic_targets, *RF_MICROWAVE_COMMON_TARGETS))
+    semantic_targets = unique_ordered(profile.semantic_targets)
     return InstrumentRuleSet(
         rule_set_id=f"rule_set.{profile.profile_id}",
         display_name=f"射频微波核验流程 / {profile.display_name}",

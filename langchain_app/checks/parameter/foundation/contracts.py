@@ -995,6 +995,30 @@ def _looks_like_frequency_range_context(
     return bool(reference_value or measure_value or limit_value or cert_u)
 
 
+def _scope_function_range_target(
+    *,
+    project_title: str,
+    item_label: str,
+    unit_family: str,
+    limit_value: str,
+) -> str:
+    if not limit_value:
+        return ""
+    title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
+    family = _coerce_text(unit_family).lower()
+    if family == "frequency" and _contains_any_text(
+        title_context,
+        ("frequency bandwidth", "bandwidth", "频带宽度", "带宽"),
+    ):
+        return "frequency_bandwidth"
+    if family == "time" and _contains_any_text(
+        title_context,
+        ("rise time", "rising time", "上升时间"),
+    ):
+        return "rise_time"
+    return ""
+
+
 def _looks_like_count_accuracy_context(
     *,
     project_title: str,
@@ -1171,6 +1195,15 @@ def _infer_semantic_target_from_evidence(
 ) -> str:
     hinted_target = _target_from_section_rule(section_rule) or "unknown"
     title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
+
+    scope_range_target = _scope_function_range_target(
+        project_title=project_title,
+        item_label=item_label,
+        unit_family=unit_family,
+        limit_value=limit_value,
+    )
+    if scope_range_target:
+        return scope_range_target
 
     if _looks_like_reference_oscillator_context(
         project_title=project_title,

@@ -11,6 +11,8 @@ def test_rule_router_selects_gnss_flow_with_signal_quality_targets():
     assert "modulation_quality" in context.semantic_whitelist
     assert "position_consistency" in context.semantic_whitelist
     assert "impedance_accuracy" not in context.semantic_whitelist
+    assert "input_sensitivity" not in context.semantic_whitelist
+    assert "period_accuracy" not in context.semantic_whitelist
 
 
 def test_time_frequency_rule_set_declares_stage_a_field_probes():
@@ -19,17 +21,34 @@ def test_time_frequency_rule_set_declares_stage_a_field_probes():
     context = resolve_parameter_rule_context(instrument_name="GNSS signal simulator")
     assert context.rule_set.family == "time_frequency"
     assert context.probe_for("reference_oscillator") == "reference_oscillator_frequency_probe"
-    assert context.probe_for("input_sensitivity") == "sensitivity_composite_probe"
-    assert context.comparison_mode_for("input_sensitivity") == "input_sensitivity_composite_range"
+    assert context.probe_for("input_sensitivity") == ""
+    assert context.comparison_mode_for("input_sensitivity") == ""
     # 未声明的 subtype 回落空串（走通用）
     assert context.probe_for("frequency_accuracy") == ""
 
 
-def test_rule_router_selects_rf_microwave_flow_from_criterion():
+def test_counter_profile_keeps_input_sensitivity_probe():
+    context = resolve_parameter_rule_context(instrument_name="微波频率计数器")
+
+    assert context.rule_set.rule_set_id == "rule_set.time_frequency.counter"
+    assert context.probe_for("input_sensitivity") == "sensitivity_composite_probe"
+    assert context.comparison_mode_for("input_sensitivity") == "input_sensitivity_composite_range"
+
+
+def test_function_generator_does_not_enable_oscilloscope_only_targets():
+    context = resolve_parameter_rule_context(instrument_name="函数发生器")
+
+    assert context.rule_set.rule_set_id == "rule_set.scope_function.function_generator"
+    assert "frequency_bandwidth" not in context.semantic_whitelist
+    assert "rise_time" not in context.semantic_whitelist
+    assert context.comparison_mode_for("frequency_bandwidth") == ""
+
+
+def test_rule_router_selects_gnss_flow_from_criterion():
     context = resolve_parameter_rule_context(criterion="JJF 1471 calibration specification")
 
-    assert context.rule_set.family == "rf_microwave"
-    assert context.rule_set.rule_set_id == "rule_set.rf_microwave.signal_source"
+    assert context.rule_set.family == "time_frequency"
+    assert context.rule_set.rule_set_id == "rule_set.time_frequency.gnss"
     assert "phase_noise" in context.semantic_whitelist
     assert "power_accuracy" in context.semantic_whitelist
 

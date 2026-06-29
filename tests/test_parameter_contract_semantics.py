@@ -165,7 +165,7 @@ def test_build_parameter_contract_prefers_period_accuracy_for_single_pulse_width
     assert contract["unit_family"] == "time"
 
 
-def test_build_parameter_contract_prefers_frequency_range_for_bandwidth_rows():
+def test_build_parameter_contract_prefers_frequency_bandwidth_for_bandwidth_rows():
     contract = build_parameter_contract(
         project_title="4 频带宽度(Frequecy Bandwidth)(DC Coupled)",
         details={
@@ -176,8 +176,23 @@ def test_build_parameter_contract_prefers_frequency_range_for_bandwidth_rows():
         section_rule="unknown",
     )
 
-    assert contract["semantic_target"] == "frequency_range"
+    assert contract["semantic_target"] == "frequency_bandwidth"
     assert contract["unit_family"] == "frequency"
+
+
+def test_build_parameter_contract_prefers_rise_time_for_scope_rows():
+    contract = build_parameter_contract(
+        project_title="5 上升时间(Rise Time)",
+        details={
+            "指示值 (Indicated)": "2.33 ns",
+            "允许范围 (Limit)": "≤3.5 ns",
+            "U (k=2)": "0.23 ns",
+        },
+        section_rule="unknown",
+    )
+
+    assert contract["semantic_target"] == "rise_time"
+    assert contract["unit_family"] == "time"
 
 
 def test_build_parameter_contract_prefers_frequency_accuracy_for_output_frequency_rows():

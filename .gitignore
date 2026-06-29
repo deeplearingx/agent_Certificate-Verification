@@ -105,8 +105,15 @@ langchain_app/test.pdf
 
 # Backups and obsolete experiment folders
 backups/
-CNAS解析/
-pdf_md_json/
+
+# CNAS 解析脚本 与 PDF→JSON 流水线：保留 .py / .md 源码，
+# 其 PDF/缓存/临时产物由全局规则忽略（*.pdf、__pycache__/）。
+CNAS解析/.tmp_work/
+CNAS解析/**/*.pdf
+pdf_md_json/__pycache__/
+
+# 历史/无关实验目录（不纳入新仓库）
+无关/
 
 # Legacy root Streamlit apps and migration experiments
 /app1.py

@@ -13,6 +13,7 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
         display_name="示波器",
         family="scope_function",
         instrument_aliases=("示波器", "oscilloscope"),
+        criterion_aliases=("GJB7691", "GJB 7691"),
         pdf_category_aliases=("示波器",),
         semantic_targets=(
             "frequency_accuracy",
@@ -24,8 +25,7 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
         ),
         special_policies={
             "gap": "幅度、垂直偏转、直流偏置、输入阻抗、触发灵敏度等仍待建模；"
-                   "frequency_bandwidth/rise_time 已接入单边限判定样板，"
-                   "其语义识别(SEMANTIC_CATALOG 路由)仍需 scope owner 补齐。",
+                   "frequency_bandwidth/rise_time 已接入语义识别和单边限判定。",
         },
         verification_notes=("已纳入通用 frequency/period/dynamic_range + 示波器单边限 bandwidth/rise_time 样板。",),
         priority=60,

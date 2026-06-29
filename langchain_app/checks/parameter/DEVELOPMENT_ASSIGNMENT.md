@@ -2,6 +2,7 @@
 
 > 本文回答两件事：**谁负责哪类仪器** + **后续如何按仪器类别开发一条核验规则流程**。
 > 配套：种类清单见 [DOC_TYPE_TAXONOMY.md](./DOC_TYPE_TAXONOMY.md)；分层架构见 [PROFILE_ARCHITECTURE.md](./PROFILE_ARCHITECTURE.md) §6。
+> 完整开发规范与可执行示例见 [INSTRUMENT_RULE_DEVELOPMENT_GUIDE.md](./INSTRUMENT_RULE_DEVELOPMENT_GUIDE.md)。
 > **可照抄的样板**：示波器单边限判定（commit `b89ee25`），下文以它作为贯穿实例。
 
 ---
@@ -11,24 +12,24 @@
 | owner | 负责大类 (family) | 拥有目录 | 已就绪 | 本期空档（开发目标） |
 |---|---|---|---|---|
 | **时间频率 owner** | `time_frequency` | `profiles/time_frequency.py` · `rule_sets/time_frequency.py` · `rule_sets/{reference_oscillator,input_sensitivity}_rules.py` · `semantic_rules/{reference_oscillator,input_sensitivity}.py` · `fixtures/time_frequency/` | counter / time_interval / stopwatch_timer / frequency_standard 识别+判定齐全 | **GNSS 专属判定**（信号模拟/转发/采集回放）；period/count fixtures 固化 |
-| **示波器/函数 owner** | `scope_function` | `profiles/oscilloscope_function.py` · `rule_sets/oscilloscope_function.py` · `rule_sets/scope_function_rules.py` · `semantic_rules/scope_function.py` · `fixtures/scope_function/` | 识别就绪 + **单边限样板（bandwidth/rise_time）** | 语义识别路由（见 §4 缺口）；幅度准确度/直流偏置/输入阻抗/触发灵敏度 |
+| **示波器/函数 owner** | `scope_function` | `profiles/oscilloscope_function.py` · `rule_sets/oscilloscope_function.py` · `rule_sets/scope_function_rules.py` · `semantic_rules/scope_function.py` · `fixtures/scope_function/` | **bandwidth/rise_time 语义识别 + 单边限判定 + 三态 fixture** | 幅度准确度/直流偏置/输入阻抗/触发灵敏度 |
 | **射频微波 owner** | `rf_microwave` | `profiles/rf_microwave.py` · `rule_sets/rf_microwave.py` · `fixtures/rf_microwave/` | profile 白名单 | 数据到位后建 `semantic_rules/{power,vswr,impedance}.py` + rules + fixtures |
-| **核心/集成组** | `generic` + 公共层 | `parameter.py` · `judgment/` · `foundation/` · `reporting/` · `llm_assist/` · `router`/各 `registry` | 通用 range/error/U 引擎、契约、编排 | 维护跨族契约；评审三处注册一致性 |
+| **核心/集成组** | `generic` + 公共层 | `parameter.py` · `judgment/` · `foundation/` · `reporting/` · `llm_assist/` · `router`/各 `registry` | 通用 range/error/U 引擎、契约、编排 | 维护跨族契约；评审所需的条件注册一致性 |
 
 **边界铁律**：下层只交付数据结构、上层只消费；任何模块不反向 `import parameter.py`；族 owner 不动 `foundation/`、`knowledge/`、`judgment/`、`reporting/`。
 
 ---
 
-## 2. 一类仪器的标准开发流程（5 文件 + 3 注册）
+## 2. 一类仪器的标准开发流程（5 类文件 + 条件注册）
 
-新增/扩展一类仪器，**只动这 5 类文件**，并在 **3 处注册**，PR 几乎零冲突：
+新增/扩展一类仪器，优先只动以下 5 类文件；注册位置取决于是否新增 profile 文件、family 或专属 handler：
 
 ```
 识别 profiles/<family>.py
   → 准入 rule_sets/<family>.py（白名单 + field_probes + comparison_modes + kb_gap_policy + llm_context_hint）
   → 专属判定 rule_sets/<family>_rules.py（纯函数）+ rule_sets/semantic_rules/<sem>.py（handler）
   → 数据 tests/fixtures/parameter/<family>/param_rows.json
-注册三处：profiles/registry.py · rule_sets/router.py::_FAMILY_BUILDERS · semantic_rules/registry.py
+条件注册：新 profile 文件→profiles/registry.py；新 family→router.py::_FAMILY_BUILDERS；新 range handler→semantic_rules/registry.py
 ```
 
 ### 开发步骤（RED → GREEN → 验证）
@@ -59,20 +60,20 @@
 | `semantic_rules/registry.py` | 把两个 handler 加进 `SEMANTIC_RANGE_HANDLERS` |
 | `rule_sets/oscilloscope_function.py` | 白名单加两目标；声明 `comparison_modes={frequency_bandwidth:one_sided_lower, rise_time:one_sided_upper}` |
 | `profiles/oscilloscope_function.py` | profile `semantic_targets` 加两目标；更新 `gap` note |
-| `tests/fixtures/.../scope_function/param_rows.json` | 频带宽度 150MHz≥100、上升时间 2.33ns≤3.5 两条真实 PASS 样例 |
-| `tests/test_scope_function_rules.py` | 纯函数 PASS/FAIL/REVIEW + 派发命中 + 非目标回落 + 对称限回落，共 10 例 |
+| `tests/fixtures/.../scope_function/param_rows.json` | 频带宽度、上升时间各自的 PASS/FAIL/REVIEW 样例 |
+| `tests/test_scope_function_rules.py` | 纯函数、派发、通用回落及 fixture 三态执行测试 |
 
-**零副作用要点**（务必照搬）：handler 用**新语义目标名做门控**。这些目标在现有数据里不会出现，所以接入后对存量用例零影响——全量测试从 444→454（只多了新测试，旧的全过）。
+**隔离要点**（务必照搬）：handler 用**新语义目标名做门控**，并只在对应 profile 白名单内启用。函数发生器不会继承示波器的 bandwidth/rise_time 规则。
 
 ---
 
-## 4. 已知缺口：语义识别层路由（示波器样板的下一步）
+## 4. 语义识别层路由（已补齐）
 
-判定骨架已就位，但要让真实证书的"频带宽度/上升时间"行**自动归类**到 `frequency_bandwidth`/`rise_time`，还需在**语义识别层**（`knowledge/semantic.py` 的 `infer_param_semantics` / SEMANTIC_CATALOG）建模这两个目标的识别特征（参数名/单位/列头模式）。
+真实证书的“频带宽度/上升时间”行已能自动归类到 `frequency_bandwidth`/`rise_time`：
 
-- 这一步属**语义/选择组 + 族 owner 协作**（跨 `knowledge/`，不在 5 文件契约内，需核心评审）。
-- 在补齐前，handler 可被单测直接驱动（构造 `RangeEvalContext`），但不会在生产流水线自动触发。
-- 同理，新族若引入全新语义目标，都要走这一步识别层建模。
+- `knowledge/rules.py::SEMANTIC_CATALOG` 声明别名、单位族和必需字段。
+- `foundation/contracts.py` 将参数行合同推断到专属目标。
+- 新族若引入全新语义目标，也必须同步完成这两层建模，并增加生产路由测试。
 
 ---
 
@@ -95,6 +96,6 @@
 - [ ] 每个声明的 semantic_target 都有判定路径（专属 handler，或显式确认走通用）
 - [ ] 若引入新目标：语义识别层已能路由（§4）
 - [ ] `fixtures/<family>/` 每个目标 PASS/FAIL/REVIEW 各 ≥1 + 单测
-- [ ] 三处注册登记，`test_family_registration_consistency` 通过
+- [ ] 按变更类型完成必要注册，`test_family_registration_consistency` 通过
 - [ ] 主仓库全量测试全绿（新增 0 失败）
 - [ ] 在 `DOC_TYPE_TAXONOMY.md` 对应大类更新覆盖状态

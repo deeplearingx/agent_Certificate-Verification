@@ -84,6 +84,7 @@ TIME_FREQUENCY_PROFILES = (
         display_name="GNSS 信号模拟/转发/采集回放类",
         family="time_frequency",
         instrument_aliases=("GNSS", "全球导航卫星系统", "导航信号", "信号模拟器", "信号转发器", "采集回放仪"),
+        criterion_aliases=("JJF1471", "JJF 1471"),
         pdf_category_aliases=("GNSS导航信号采集回放仪", "全球导航卫星系统", "信号模拟器", "信号转发器"),
         semantic_targets=(
             "frequency_accuracy",

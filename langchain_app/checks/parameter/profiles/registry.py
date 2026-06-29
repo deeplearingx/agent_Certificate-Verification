@@ -13,6 +13,13 @@ from .rf_microwave import RF_MICROWAVE_PROFILES
 from .time_frequency import TIME_FREQUENCY_PROFILES
 
 
+_MATCH_REASON_PRIORITY = {
+    "instrument_alias": 0,
+    "pdf_category_alias": 1,
+    "criterion_alias": 2,
+}
+
+
 PROFILE_REGISTRY: tuple[InstrumentProfile, ...] = tuple(
     sorted(
         (
@@ -60,7 +67,18 @@ def match_profiles(
                     ),
                 )
             )
-    if include_generic and not matches:
+    if matches:
+        # Criterion numbers are fallback evidence. A stale or wrongly parsed
+        # criterion must not override an explicit instrument or PDF category.
+        strongest_rank = min(
+            _MATCH_REASON_PRIORITY.get(match.reason, 99) for match in matches
+        )
+        matches = [
+            match
+            for match in matches
+            if _MATCH_REASON_PRIORITY.get(match.reason, 99) == strongest_rank
+        ]
+    elif include_generic:
         matches.append(ProfileMatch(profile=get_profile("generic.default"), reason="fallback"))
     return matches
 

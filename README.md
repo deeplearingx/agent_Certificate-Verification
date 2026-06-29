@@ -82,9 +82,11 @@ document-verification-master/
 - `docs/模块需求归纳.md`
 - `docs/基础核验模块需求说明.md`
 - `docs/参数核验模块需求说明.md`
-- `langchain_app/DEVELOPMENT_ASSIGNMENT.md`
 - `langchain_app/ROOT_DIRECTORY_CLASSIFICATION.md`
-- `langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md`
+- `langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md` — 参数核验分层架构与扩展契约
+- `langchain_app/checks/parameter/DOC_TYPE_TAXONOMY.md` — 待核验文档（仪器）种类分类表
+- `langchain_app/checks/parameter/DEVELOPMENT_ASSIGNMENT.md`（含 `.docx`）— 按仪器类别分工与开发指南
+- `langchain_app/checks/parameter/INSTRUMENT_RULE_DEVELOPMENT_GUIDE.md` — 新仪器规则开发的完整步骤与示例
 
 ## 环境准备
 
@@ -168,6 +170,32 @@ REPORTS_DIR=./reports
 - `reports/`
 - `vector_db/`
 - `models/`
+
+> 说明：`models/`（嵌入模型权重，约 GB 级）、`vector_db/`（Chroma 知识库）、`pdf/`、`local_*` 等
+> 数据/产物目录**不纳入版本库**（见 `.gitignore`），需按下文「知识库构建」自行准备或下载。
+
+## 知识库构建（首次部署必做）
+
+参数/依据/周期/地点等核验依赖本地向量知识库。建库与 CNAS 范围解析脚本随仓库一起提供：
+
+```text
+scripts_by_part/03_vector_db_builders/   # 向量知识库搭建脚本
+  ├── CNSA数据库搭建.py                   # CNAS/CNSA 校准能力库
+  ├── 通用周期向量数据库搭建.py            # 通用建议校准周期库
+  ├── 华为周期向量数据库搭建.py            # 华为周期库
+  ├── 温度向量数据库搭建.py                # 环境温度要求库
+  └── 校准地点向量数据库搭建.py            # 校准地点库
+CNAS解析/                                 # CNAS 认可范围 PDF/Markdown → 结构化文本
+  ├── md_to_cnas_txt.py
+  └── html_table_to_txt_full.py
+```
+
+步骤：
+
+1. 准备本地嵌入模型到 `EMBED_MODEL_PATH`（默认 `./models`）。
+2. （如需）用 `CNAS解析/` 把 CNAS 认可范围 PDF 解析为结构化文本。
+3. 运行 `scripts_by_part/03_vector_db_builders/` 下对应脚本，生成 `vector_db/<collection>`。
+4. 确认 `.env` 中各 `*_DB_DIR` 指向生成的向量库目录。
 
 ## 运行方式
 
@@ -285,7 +313,7 @@ python -m pytest -m integration
 当前整理后的默认测试状态：
 
 ```text
-379 passed, 5 deselected, 2 xfailed, 1 warning, 8 subtests passed
+464 passed, 5 deselected, 2 xfailed, 1 warning, 8 subtests passed
 ```
 
 其中两个 `xfail` 是保留的待确认规则点：

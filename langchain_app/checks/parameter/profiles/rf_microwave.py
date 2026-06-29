@@ -13,7 +13,6 @@ RF_MICROWAVE_PROFILES = (
         display_name="射频/微波信号源与相关仪器",
         family="rf_microwave",
         instrument_aliases=("射频", "微波", "信号源", "信号发生器", "矢量信号", "频谱", "网络分析"),
-        criterion_aliases=("JJF1471", "JJF 1471"),
         semantic_targets=(
             "frequency_accuracy",
             "power_accuracy",

@@ -253,6 +253,8 @@ def _resolve_selected_kb_status(
     }
     if "FAIL" in statuses:
         return "FAIL"
+    if "ERROR" in statuses:
+        return "ERROR"
     if "REVIEW" in statuses:
         return "REVIEW"
     if source_anomaly.get("detected"):

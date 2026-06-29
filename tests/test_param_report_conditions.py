@@ -574,6 +574,28 @@ def test_source_anomaly_does_not_override_real_fail():
     assert status == "FAIL"
 
 
+def test_validator_error_is_not_downgraded_to_pass():
+    status = _resolve_selected_kb_status(
+        {"status": "PASS"},
+        {"status": "ERROR"},
+        {"status": "PASS"},
+        {"detected": False},
+    )
+
+    assert status == "ERROR"
+
+
+def test_real_fail_takes_priority_over_validator_error():
+    status = _resolve_selected_kb_status(
+        {"status": "FAIL"},
+        {"status": "ERROR"},
+        {"status": "PASS"},
+        {"detected": False},
+    )
+
+    assert status == "FAIL"
+
+
 def test_summarize_check_result_prefers_short_human_readable_text():
     assert (
         _summarize_check_result("范围", {"status": "PASS", "reason": "范围核验:PASS(10 MHz 在 [1 MHz, 20 MHz])"})

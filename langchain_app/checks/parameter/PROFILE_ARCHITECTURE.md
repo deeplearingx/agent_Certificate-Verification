@@ -34,7 +34,7 @@
 | `time_frequency.frequency_standard` | 铷原子频率标准、石英晶体频率标准、石英晶体振荡器、频标比对器 | `reference_oscillator`、`frequency_accuracy`、`frequency_range` | 开机特性、频率稳定度、日老化率、复现性不能当普通频率误差 |
 | `time_frequency.gnss` | GNSS 信号模拟器、信号转发器、采集回放仪 | `frequency_accuracy`、`power_accuracy`、`phase_noise`、`modulation_quality`、`spectral_purity`、`dynamic_range`、`cnr_consistency`、`position_consistency` | 载波频率、EVM、相位误差、IQ 偏置、伪距/位置一致性都是特殊规则 |
 | `rf_microwave.signal_source` | 射频/微波信号源、频谱/网络分析相关仪器 | `power_accuracy`、`phase_noise`、`modulation_quality`、`spectral_purity`、`dynamic_range`、`vswr_accuracy`、`impedance_accuracy` | 功率、相位噪声、调制质量不能套普通频率/时间规则 |
-| `scope_function.oscilloscope` | 示波器 | 当前先启用 `frequency_accuracy`、`period_accuracy`、`dynamic_range` | 幅度、垂直偏转、时基等目标尚待补 semantic target |
+| `scope_function.oscilloscope` | 示波器 | `frequency_accuracy`、`period_accuracy`、`dynamic_range`、`frequency_bandwidth`、`rise_time` | bandwidth/rise_time 已专属判定；幅度、垂直偏转、触发等目标尚待补 |
 | `scope_function.function_generator` | 函数/任意波形发生器 | 当前先启用 `frequency_accuracy`、`period_accuracy`、`power_accuracy` | 幅度准确度、失真、波形参数后续单独建模 |
 | `generic.default` | 未识别仪器 | 全部通用 semantic target | 只走通用规则，不做仪器专属修正 |
 
@@ -125,7 +125,7 @@ Profile 是声明式配置，不直接执行判定。核心字段：
 
 ### 5.2 下一步：每人负责一类仪器的规则开发
 
-参数核验后续按仪器类型分给不同成员，每人只改自己那类仪器的两个文件，PR 几乎不冲突：
+参数核验后续按仪器类型分给不同成员。简单 alias/白名单变更主要修改 profile 与 family rule_set；新增专属判定时还需修改该族纯函数、handler 和 fixtures：
 
 | 成员 | 仪器类型 | 负责文件 |
 | --- | --- | --- |
@@ -212,8 +212,9 @@ parameter/
 | `rule_sets/semantic_rules/<semantic>.py` | handler：`range_strategy` / `range_ambiguity` / `range_override` |
 | `tests/fixtures/parameter/<family>/` + 测试 | PASS / FAIL / REVIEW 合成参数行各 ≥1 |
 
-**必须在三处注册一致**（集成 owner 评审）：`profiles/registry.py::PROFILE_REGISTRY`、`rule_sets/router.py::_FAMILY_BUILDERS`、`rule_sets/semantic_rules/registry.py::SEMANTIC_RANGE_HANDLERS`。
-一致性由 `tests/test_family_registration_consistency.py` 守护——三处漂移（如新 family 漏注册、被 router 静默回落 generic）会被该测试拦截。
+**按变更类型注册**（集成 owner 评审）：新增 profile 文件才改 `PROFILE_REGISTRY`，新增 family 才改 `_FAMILY_BUILDERS`，新增专属 range handler 才改 `SEMANTIC_RANGE_HANDLERS`。注册一致性由 `tests/test_family_registration_consistency.py` 守护。
+
+匹配证据优先级固定为：**仪器名 > PDF 分类 > 规程号**。规程号仅在前两类证据均未命中时兜底，且只有能与仪器类别稳定一一对应的编号才允许写入 `criterion_aliases`。
 
 ### 6.3 分工地图
 
@@ -227,4 +228,3 @@ parameter/
 ### 6.4 验证铁律
 
 每次抽取/改动遵守：① AST 未定义名检查（防遗漏导入）② 合成单测覆盖每个被抽函数 ③ import 冒烟（无循环依赖）④ stash 基线比对全量参数测试（worktree 恒为 9 个预存 chromadb/local_md 失败，新增 0）⑤ 合并前主仓库环境补跑数据驱动测试。
-

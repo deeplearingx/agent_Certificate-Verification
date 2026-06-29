@@ -290,6 +290,50 @@ SEMANTIC_CATALOG = OrderedDict(
             },
         ),
         (
+            "frequency_bandwidth",
+            {
+                "task_intent": "range_check",
+                "primary_quantity": "frequency",
+                "unit_family": "frequency",
+                "condition_axis": None,
+                "allowed_units": {"frequency"},
+                "required_fields": ("measure_value", "limit_value"),
+                "column_requirements": (("measure_value", "limit_value"),),
+                "section_aliases": (
+                    "frequency bandwidth",
+                    "bandwidth",
+                    "频带宽度",
+                    "带宽",
+                ),
+                "kb_measured_aliases": (
+                    "frequency_bandwidth",
+                    "frequency bandwidth",
+                    "bandwidth",
+                    "频带宽度",
+                    "带宽",
+                ),
+            },
+        ),
+        (
+            "rise_time",
+            {
+                "task_intent": "range_check",
+                "primary_quantity": "time",
+                "unit_family": "time",
+                "condition_axis": None,
+                "allowed_units": {"time"},
+                "required_fields": ("measure_value", "limit_value"),
+                "column_requirements": (("measure_value", "limit_value"),),
+                "section_aliases": ("rise time", "rising time", "上升时间"),
+                "kb_measured_aliases": (
+                    "rise_time",
+                    "rise time",
+                    "rising time",
+                    "上升时间",
+                ),
+            },
+        ),
+        (
             "reference_oscillator",
             {
                 "task_intent": "reference_check",

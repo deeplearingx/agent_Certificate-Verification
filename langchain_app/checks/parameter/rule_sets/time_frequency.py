@@ -8,19 +8,9 @@ from ..profiles.base import InstrumentProfile
 from .common import InstrumentRuleSet, unique_ordered
 
 
-TIME_FREQUENCY_COMMON_TARGETS = (
-    "frequency_accuracy",
-    "frequency_range",
-    "period_accuracy",
-    "period_range",
-    "count_accuracy",
-    "input_sensitivity",
-    "reference_oscillator",
-)
-
 # 时间频率族的字段探针 / 比较模式声明（subtype -> 策略名）。
-# 当前由 semantic_rules handler 经 rule_context 读取，用于诊断与后续按 subtype 分流；
-# 行为上仍复用通用判定，声明本身不改变 PASS/FAIL 结论。
+# 当前仅通过 rule_context / trace 暴露；现有 handler 尚未消费这些声明。
+# 声明本身不改变 PASS/FAIL 结论，接入实际判定时必须同步实现消费方与测试。
 TIME_FREQUENCY_FIELD_PROBES = {
     "reference_oscillator": "reference_oscillator_frequency_probe",
     "input_sensitivity": "sensitivity_composite_probe",
@@ -32,7 +22,7 @@ TIME_FREQUENCY_COMPARISON_MODES = {
 
 
 def build_time_frequency_rule_set(profile: InstrumentProfile) -> InstrumentRuleSet:
-    semantic_targets = unique_ordered((*profile.semantic_targets, *TIME_FREQUENCY_COMMON_TARGETS))
+    semantic_targets = unique_ordered(profile.semantic_targets)
     return InstrumentRuleSet(
         rule_set_id=f"rule_set.{profile.profile_id}",
         display_name=f"时间频率核验流程 / {profile.display_name}",
@@ -44,7 +34,15 @@ def build_time_frequency_rule_set(profile: InstrumentProfile) -> InstrumentRuleS
             **dict(profile.special_policies),
         },
         owner_hint="time_frequency",
-        field_probes=dict(TIME_FREQUENCY_FIELD_PROBES),
-        comparison_modes=dict(TIME_FREQUENCY_COMPARISON_MODES),
+        field_probes={
+            key: value
+            for key, value in TIME_FREQUENCY_FIELD_PROBES.items()
+            if key in semantic_targets
+        },
+        comparison_modes={
+            key: value
+            for key, value in TIME_FREQUENCY_COMPARISON_MODES.items()
+            if key in semantic_targets
+        },
     )
 

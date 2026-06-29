@@ -7,9 +7,8 @@
   - frequency_bandwidth：允许范围 ≥下限（指示值不低于下限即合格）
   - rise_time：          允许范围 ≤上限（指示值不高于上限即合格）
 
-门控在这两个示波器专属目标上——当前数据不会产生它们（待 scope owner 在语义识别层
-建模后才会被路由到），因此对现有全部用例**零副作用**；命中且为单边限规格时给出判定，
-否则（含对称限/无法解析）返回 None 交回通用 verify_range_logic。
+门控在这两个示波器专属目标上；语义目录和合同推断已能自动路由。命中且为单边限规格时
+给出判定，否则（含对称限/无法解析）返回 None 交回通用 verify_range_logic。
 
 scope owner 扩展指引：新增单边/复合判据 → 往 scope_function_rules.py 加纯函数，
 按本文件范式再加一个 handler（name=语义目标），并在 registry.py 登记。
