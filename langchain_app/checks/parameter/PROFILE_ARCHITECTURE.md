@@ -228,3 +228,22 @@ parameter/
 ### 6.4 验证铁律
 
 每次抽取/改动遵守：① AST 未定义名检查（防遗漏导入）② 合成单测覆盖每个被抽函数 ③ import 冒烟（无循环依赖）④ stash 基线比对全量参数测试（worktree 恒为 9 个预存 chromadb/local_md 失败，新增 0）⑤ 合并前主仓库环境补跑数据驱动测试。
+
+### 6.5 L6 LLM 辅助层：确定性优先 + agent 兜底 + 反哺回路
+
+语义目标路由（`knowledge/semantic.py` 的加权打分）是**确定性主判定**——快、零成本、可复现、可单测、可审计，处理 90%+ 清晰行。LLM agent 只兜长尾，**绝不取代主判定**。计量核验是高合规场景，确定性规则是资产。
+
+```
+确定性打分(主判定)
+  → 低置信/可疑 → 触发 agent(planner/auditor 兜底)   [llm_assist/runtime.py]
+  → agent 决策写入 trace(sidecar JSON)
+  → feedback 聚合成确定性规则提案                      [llm_assist/feedback.py]
+  → 人工 review 并入 SEMANTIC_CATALOG / _SEMANTIC_RULE_PRIORITY
+  → 下次确定性直接命中(不再惊动 agent) ── 覆盖面自扩、对 agent 依赖下降
+```
+
+**触发结构化**（`llm_assist/trigger_policy.py`）：semantic-auditor 的可疑信号收口为声明式检测器表 `AUDITOR_SIGNAL_DETECTORS` + 类型化 `TriggerSignal`/`TriggerDecision`。加/调触发信号只动检测器表；`runtime.py` 委托调用，行为等价。
+
+**反哺回路**（`llm_assist/feedback.py`）：把 planner/auditor trace 里 agent 接管/建议的 `(语义目标, 标题)` 聚合成规则提案，**自动过滤**已被现有 `section_aliases` 识别的标题，标注未登记 `_SEMANTIC_RULE_PRIORITY` 的目标（⚠ 易被通用目标抢路由）。离线、不调 LLM：`python -m langchain_app.checks.parameter.llm_assist.feedback <trace_dir>`。
+
+> 路由优先级铁律：单边限/专属目标（别名很具体）在 `_SEMANTIC_RULE_PRIORITY` 中须高于通用 accuracy/range，否则会被 `period_range`/`frequency_range` 抢走（参见 rise_time/overshoot 的 430）。新增专属目标务必同步登记优先级——这也是 feedback 提案 ⚠ 标记要提示的点。

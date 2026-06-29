@@ -73,7 +73,12 @@
 
 - `knowledge/rules.py::SEMANTIC_CATALOG` 声明别名、单位族和必需字段。
 - `foundation/contracts.py` 将参数行合同推断到专属目标。
-- 新族若引入全新语义目标，也必须同步完成这两层建模，并增加生产路由测试。
+- **专属目标务必同步登记 `knowledge/semantic.py::_SEMANTIC_RULE_PRIORITY`**（别名具体的单边限目标要高于通用 accuracy/range，否则被 `period_range`/`frequency_range` 抢路由，rise_time/overshoot 取 430）。
+- 新族若引入全新语义目标，也必须同步完成这两层建模，并增加**端到端识别路由测试**（不要只测判定、绕过识别层）。
+
+> 找新别名不必靠猜：运行期 planner/auditor 的 agent 决策会沉淀进 trace，
+> `python -m langchain_app.checks.parameter.llm_assist.feedback <trace_dir>` 会聚合成
+> "建议新增别名 + 优先级缺口"的提案，人工 review 后并入 catalog（详见 PROFILE_ARCHITECTURE §6.5）。
 
 ---
 
