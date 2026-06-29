@@ -46,7 +46,7 @@
 | `md_parser_no_llm.py` | 解析组 | 当前 Markdown -> JSON 解析入口之一 |
 | `pytest.ini` | 核验组/集成协调 | 默认测试收口配置，排除 legacy 和 integration |
 | `requirements.txt` | 核验组/集成协调 | 通用依赖 |
-| `requirements_langchain.txt` | 核验组/集成协调 | LangGraph/LangChain 版本依赖 |
+| `requirements.txt` | 核验组/集成协调 | LangGraph/LangChain 版本依赖 |
 | `Dockerfile.api` | 核验组/集成协调 | API 镜像 |
 | `Dockerfile.streamlit` | 核验组/集成协调 | Streamlit 镜像 |
 | `docker-compose.yml` | 核验组/集成协调 | 本地 compose |

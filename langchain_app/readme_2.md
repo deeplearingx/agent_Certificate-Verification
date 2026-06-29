@@ -34,7 +34,7 @@
 
 ```bash
 conda activate langchain_env
-pip install -r requirements_langchain.txt
+pip install -r requirements.txt
 ```
 
 ### 2. 配置环境变量

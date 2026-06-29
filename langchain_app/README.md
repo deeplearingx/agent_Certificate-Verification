@@ -207,7 +207,7 @@ report = agent.run_verification("path/to/certificate.pdf")
 conda activate langchain_env
 
 # 安装依赖
-pip install -r requirements_langchain.txt
+pip install -r requirements.txt
 ```
 
 ### 2. 运行示例应用

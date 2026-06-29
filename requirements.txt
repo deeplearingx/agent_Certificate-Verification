@@ -3,7 +3,7 @@
 #
 # 当前主线代码位于 langchain_app/。
 # 安装命令:
-#   pip install -r requirements_langchain.txt
+#   pip install -r requirements.txt
 #
 # 说明:
 # - 本文件面向当前 LangGraph/LangChain 主线运行和默认测试。

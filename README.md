@@ -109,12 +109,6 @@ D:\conda_envs\langchain\python.exe -m pytest -q --tb=short
 ```bash
 conda create -n langchain python=3.11
 conda activate langchain
-pip install -r requirements_langchain.txt
-```
-
-通用依赖也可使用：
-
-```bash
 pip install -r requirements.txt
 ```
 

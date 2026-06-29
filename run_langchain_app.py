@@ -131,7 +131,7 @@ def main():
         print("\n使用说明:")
         print()
         print("1. 确保已安装依赖:")
-        print("   pip install -r requirements_langchain.txt")
+        print("   pip install -r requirements.txt")
         print()
         print("2. 配置环境变量 (可选，通过 .env 文件):")
         print("   DEEPSEEK_API_KEY=your-api-key")
