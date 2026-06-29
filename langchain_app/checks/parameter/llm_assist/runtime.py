@@ -74,6 +74,13 @@ from ..foundation.param_types import (
     SemanticAuditorExecutionResult,
 )
 
+from .trigger_policy import (
+    SignalContext,
+    detect_signals,
+    evaluate_auditor_trigger,
+    REPLAYABLE_SIGNALS,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -706,6 +713,30 @@ def _semantic_auditor_has_substantive_improvement(
     return False, retry_rationale or "semantic replay did not materially improve selection"
 
 
+# 可疑信号检测与触发判定已收口到 trigger_policy.py（声明式 + 类型化）。
+# 下列函数保持原签名，委托给策略模块，行为等价。
+_SEMANTIC_AUDITOR_REPLAYABLE_SIGNALS = REPLAYABLE_SIGNALS  # 兼容别名
+
+
+def _auditor_signal_context(
+    *,
+    selection_result: Any,
+    parser_meta: Dict[str, Any],
+    selected_kb: Optional[KbCapability] = None,
+    range_result: Optional[Dict[str, Any]] = None,
+    error_result: Optional[Dict[str, Any]] = None,
+    u_result: Optional[Dict[str, Any]] = None,
+) -> SignalContext:
+    return SignalContext(
+        selection_result=selection_result,
+        parser_meta=parser_meta,
+        selected_kb=selected_kb,
+        range_result=range_result,
+        error_result=error_result,
+        u_result=u_result,
+    )
+
+
 def _semantic_auditor_signal_list(
     *,
     selection_result: Any,
@@ -715,70 +746,15 @@ def _semantic_auditor_signal_list(
     error_result: Optional[Dict[str, Any]],
     u_result: Optional[Dict[str, Any]],
 ) -> List[str]:
-    if selection_result is None:
-        return []
-    signals: List[str] = []
-    audit = getattr(selection_result, "audit", None)
-    cert_point = getattr(selection_result, "cert_point", None)
-    rationale = _coerce_text(getattr(audit, "rationale", "")).lower()
-    section_rule = _coerce_text(parser_meta.get("section_hint_rule") or parser_meta.get("section_rule")).lower()
-    semantic_target = _coerce_text(getattr(cert_point, "semantic_target", "")).lower()
-    unit_family = _coerce_text(getattr(cert_point, "unit_family", "")).lower()
-    if _coerce_text(getattr(audit, "selected_target_relation", "")) == "fallback_cross_target":
-        signals.append("fallback_cross_target")
-    if section_rule and section_rule != "unknown" and semantic_target and semantic_target != "unknown" and section_rule != semantic_target:
-        signals.append("semantic_section_conflict")
-    if selected_kb is not None:
-        candidate_target = _coerce_text(getattr(selected_kb, "capability_target", "")).lower()
-        if candidate_target and semantic_target and candidate_target != semantic_target:
-            signals.append("candidate_target_mismatch")
-    notes = tuple(getattr(cert_point, "normalization_notes", ()) or ())
-    if any("unit family mismatch" in _coerce_text(note).lower() for note in notes) or "unit family mismatch" in rationale:
-        signals.append("unit_family_mismatch")
-    if rationale.startswith("same basis but no compatible candidate") or rationale.startswith("same basis missing kb subtype"):
-        signals.append("candidate_gap")
-    if (
-        range_result is not None
-        and error_result is not None
-        and u_result is not None
-        and _coerce_text(range_result.get("status")) == "PASS"
-        and _coerce_text(error_result.get("status")) == "PASS"
-        and _coerce_text(u_result.get("status")) in {"REVIEW", "FAIL"}
-    ):
-        signals.append("uncertainty_only_incompatibility")
-    if unit_family == "unknown":
-        signals.append("unknown_unit_family")
-    return list(dict.fromkeys(signal for signal in signals if signal))
-
-
-_SEMANTIC_AUDITOR_REPLAYABLE_SIGNALS = frozenset(
-    {
-        "candidate_gap",
-        "fallback_cross_target",
-        "semantic_section_conflict",
-        "candidate_target_mismatch",
-        "unit_family_mismatch",
-        "unknown_unit_family",
-    }
-)
-
-
-def _semantic_auditor_review_is_replayable(
-    *,
-    signals: Sequence[str],
-    source_anomaly: Optional[Dict[str, Any]] = None,
-    semantic_ambiguity: Optional[Dict[str, Any]] = None,
-) -> bool:
-    if dict(source_anomaly or {}).get("detected"):
-        return False
-
-    signal_set = {signal for signal in signals if _coerce_text(signal)}
-    replayable_signals = signal_set & _SEMANTIC_AUDITOR_REPLAYABLE_SIGNALS
-
-    if dict(semantic_ambiguity or {}).get("detected") and not replayable_signals:
-        return False
-
-    return bool(replayable_signals)
+    ctx = _auditor_signal_context(
+        selection_result=selection_result,
+        parser_meta=parser_meta,
+        selected_kb=selected_kb,
+        range_result=range_result,
+        error_result=error_result,
+        u_result=u_result,
+    )
+    return [signal.name for signal in detect_signals(ctx)]
 
 
 def _should_trigger_semantic_auditor(
@@ -793,18 +769,11 @@ def _should_trigger_semantic_auditor(
     source_anomaly: Optional[Dict[str, Any]] = None,
     semantic_ambiguity: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, List[str]]:
-    if parameter_semantic_auditor_mode(cfg) == "off":
-        return False, []
-    if selection_result is None:
-        return False, []
-    if str(parser_meta.get("llm_fallback_applied") or "").strip():
-        return False, []
-    if _coerce_text(parser_meta.get("section_hint_rule") or parser_meta.get("section_rule")).lower() == "unknown":
-        return False, []
-    cert_point = getattr(selection_result, "cert_point", None)
-    if _coerce_text(getattr(cert_point, "semantic_target", "")).lower() == "unknown":
-        return False, []
-    signals = _semantic_auditor_signal_list(
+    try:
+        min_signals = int(getattr(cfg, "llm_suspicion_min_signals", 2) or 2)
+    except (TypeError, ValueError):
+        min_signals = 2
+    ctx = _auditor_signal_context(
         selection_result=selection_result,
         parser_meta=parser_meta,
         selected_kb=selected_kb,
@@ -812,18 +781,14 @@ def _should_trigger_semantic_auditor(
         error_result=error_result,
         u_result=u_result,
     )
-    if not _semantic_auditor_review_is_replayable(
-        signals=signals,
+    decision = evaluate_auditor_trigger(
+        ctx,
+        auditor_mode=parameter_semantic_auditor_mode(cfg),
+        min_signals=min_signals,
         source_anomaly=source_anomaly,
         semantic_ambiguity=semantic_ambiguity,
-    ):
-        return False, signals
-    try:
-        min_signals = int(getattr(cfg, "llm_suspicion_min_signals", 2) or 2)
-    except (TypeError, ValueError):
-        min_signals = 2
-    replayable_count = len(set(signals) & _SEMANTIC_AUDITOR_REPLAYABLE_SIGNALS)
-    return replayable_count >= max(1, min_signals), signals
+    )
+    return decision.should_trigger, decision.signal_names
 
 
 def _run_parameter_semantic_auditor(
