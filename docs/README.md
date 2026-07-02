@@ -13,6 +13,6 @@
 - [`../README.md`](../README.md)：项目总说明、架构、运行方式。
 - [`../langchain_app/DEVELOPMENT_ASSIGNMENT.md`](../langchain_app/DEVELOPMENT_ASSIGNMENT.md)：开发分工与输入输出契约。
 - [`../langchain_app/PROJECT_STRUCTURE.md`](../langchain_app/PROJECT_STRUCTURE.md)：主线代码结构说明。
+- [`../langchain_app/MODULE_CODE_MAP.md`](../langchain_app/MODULE_CODE_MAP.md)：各模块代码清单、核心函数、调用链和边界。
 - [`../langchain_app/CODING_STANDARDS.md`](../langchain_app/CODING_STANDARDS.md)：编码规范与报告状态口径。
 - [`../langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md`](../langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md)：参数核验 profile / rule_set 拆分说明。
-

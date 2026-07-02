@@ -2,6 +2,8 @@
 
 这份文档只覆盖 `langchain_app/` 目录内的实际代码与查找入口，不展开仓库根目录下的旧脚本、兼容层或报告产物。
 
+需要查看 PDF 解析、RAG、各核验模块的完整代码清单、核心函数和输入输出关系时，见 [MODULE_CODE_MAP.md](./MODULE_CODE_MAP.md)。
+
 目标：
 - 方便快速定位 `langchain_app` 的真实执行入口
 - 方便区分 UI / Graph / 节点 / 解析 / 参数核验 / 检索 / 配置
@@ -82,32 +84,32 @@
   - 结果汇总
   - 报表行生成
   - 各类业务规则
-- `langchain_app/checks/parameter/contracts.py`
+- `langchain_app/checks/parameter/foundation/contracts.py`
   - 参数合同化
   - 从解析结果抽出 `semantic_target / subtype / fields / axis / unit_family`
-- `langchain_app/checks/parameter/semantic.py`
+- `langchain_app/checks/parameter/knowledge/semantic.py`
   - 参数语义推断
   - basis 选择审计
   - KB capability 语义归类
-- `langchain_app/checks/parameter/selector.py`
+- `langchain_app/checks/parameter/knowledge/selector.py`
   - `normalize_cert_point(...)`
   - `select_kb_candidates(...)`
   - 候选选择与兼容性判断
-- `langchain_app/checks/parameter/validator.py`
+- `langchain_app/checks/parameter/judgment/validator.py`
   - 范围 / 误差 / 不确定度判定
-- `langchain_app/checks/parameter/reporter.py`
+- `langchain_app/checks/parameter/reporting/reporter.py`
   - 参数表格和汇总渲染辅助
-- `langchain_app/checks/parameter/rules.py`
+- `langchain_app/checks/parameter/knowledge/rules.py`
   - 语义别名、规则目录、测量项目规则
-- `langchain_app/checks/parameter/retrieval.py`
+- `langchain_app/checks/parameter/knowledge/retrieval.py`
   - 参数知识库检索辅助
-- `langchain_app/checks/parameter/parser_core.py`
+- `langchain_app/checks/parameter/parsing/parser_core.py`
   - 值、单位、区间等底层解析
-- `langchain_app/checks/parameter/parser_domain.py`
+- `langchain_app/checks/parameter/parsing/parser_domain.py`
   - 频率/时间/电压等领域化解析
-- `langchain_app/checks/parameter/parser_io.py`
+- `langchain_app/checks/parameter/parsing/parser_io.py`
   - I/O 辅助
-- `langchain_app/checks/parameter/planner.py`
+- `langchain_app/checks/parameter/llm_assist/planner.py`
   - planner / auditor 相关逻辑
 
 ### 检索与基础设施
@@ -167,10 +169,10 @@
 ### 3.3 查“参数为什么 PASS / FAIL / REVIEW”
 按这个顺序看：
 1. `langchain_app/checks/parameter/parameter.py`
-2. `langchain_app/checks/parameter/contracts.py`
-3. `langchain_app/checks/parameter/semantic.py`
-4. `langchain_app/checks/parameter/selector.py`
-5. `langchain_app/checks/parameter/validator.py`
+2. `langchain_app/checks/parameter/foundation/contracts.py`
+3. `langchain_app/checks/parameter/knowledge/semantic.py`
+4. `langchain_app/checks/parameter/knowledge/selector.py`
+5. `langchain_app/checks/parameter/judgment/validator.py`
 
 对应逻辑链：
 - 解析结构字段
@@ -183,9 +185,9 @@
 ### 3.4 查“参数解析为什么抽错字段”
 优先看：
 1. `langchain_app/services/md_parser_pipeline.py`
-2. `langchain_app/checks/parameter/contracts.py`
-3. `langchain_app/checks/parameter/parser_core.py`
-4. `langchain_app/checks/parameter/parser_domain.py`
+2. `langchain_app/checks/parameter/foundation/contracts.py`
+3. `langchain_app/checks/parameter/parsing/parser_core.py`
+4. `langchain_app/checks/parameter/parsing/parser_domain.py`
 
 ### 3.5 查“模型、Key、路径配置从哪里来”
 优先看：
@@ -255,17 +257,14 @@ langchain_app/
 │  ├─ cycle.py
 │  └─ parameter/
 │     ├─ parameter.py
-│     ├─ contracts.py
-│     ├─ semantic.py
-│     ├─ selector.py
-│     ├─ validator.py
-│     ├─ rules.py
-│     ├─ retrieval.py
-│     ├─ reporter.py
-│     ├─ planner.py
-│     ├─ parser_core.py
-│     ├─ parser_domain.py
-│     └─ parser_io.py
+│     ├─ foundation/       # contracts / param types / common access
+│     ├─ parsing/          # parameter fields / value and unit parsing
+│     ├─ knowledge/        # retrieval / semantic catalog / selector
+│     ├─ judgment/         # range / error / uncertainty evaluation
+│     ├─ profiles/         # instrument profile recognition
+│     ├─ rule_sets/        # per-instrument rule sets and handlers
+│     ├─ llm_assist/       # planner / auditor / trigger policy
+│     └─ reporting/        # batch execution and Markdown rendering
 ├─ services/
 │  ├─ parsing.py
 │  ├─ md_parser_pipeline.py
@@ -274,7 +273,8 @@ langchain_app/
 │  ├─ cnas.py
 │  ├─ address.py
 │  ├─ temperature.py
-│  └─ cycle.py
+│  ├─ cycle.py
+│  └─ types.py
 ├─ utils/
 │  └─ config.py
 ├─ agents/
@@ -290,7 +290,6 @@ langchain_app/
 - 改流程：`core/pipeline.py`、`graph/verification_graph.py`
 - 改节点执行：`graph/nodes/*.py`
 - 改参数判定：`checks/parameter/parameter.py`
-- 改参数语义：`checks/parameter/contracts.py`、`semantic.py`、`selector.py`
-- 改说明列/报表：`checks/parameter/parameter.py`、`reporter.py`
+- 改参数语义：`checks/parameter/foundation/contracts.py`、`knowledge/semantic.py`、`knowledge/selector.py`
+- 改说明列/报表：`checks/parameter/parameter.py`、`reporting/reporter.py`
 - 改配置/模型：`utils/config.py`、`core/llm_client.py`
-

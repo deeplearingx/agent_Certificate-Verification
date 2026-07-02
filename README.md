@@ -82,6 +82,7 @@ document-verification-master/
 - `docs/模块需求归纳.md`
 - `docs/基础核验模块需求说明.md`
 - `docs/参数核验模块需求说明.md`
+- `langchain_app/MODULE_CODE_MAP.md` — PDF 解析、RAG、核验、Graph、报告等模块的代码地图与核心入口
 - `langchain_app/ROOT_DIRECTORY_CLASSIFICATION.md`
 - `langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md` — 参数核验分层架构与扩展契约
 - `langchain_app/checks/parameter/DOC_TYPE_TAXONOMY.md` — 待核验文档（仪器）种类分类表
