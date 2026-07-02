@@ -82,12 +82,12 @@ document-verification-master/
 - `docs/模块需求归纳.md`
 - `docs/基础核验模块需求说明.md`
 - `docs/参数核验模块需求说明.md`
-- `langchain_app/MODULE_CODE_MAP.md` — PDF 解析、RAG、核验、Graph、报告等模块的代码地图与核心入口
-- `langchain_app/ROOT_DIRECTORY_CLASSIFICATION.md`
-- `langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md` — 参数核验分层架构与扩展契约
-- `langchain_app/checks/parameter/DOC_TYPE_TAXONOMY.md` — 待核验文档（仪器）种类分类表
-- `langchain_app/checks/parameter/DEVELOPMENT_ASSIGNMENT.md`（含 `.docx`）— 按仪器类别分工与开发指南
-- `langchain_app/checks/parameter/INSTRUMENT_RULE_DEVELOPMENT_GUIDE.md` — 新仪器规则开发的完整步骤与示例
+- `langchain_app/doc/模块代码地图.md` — PDF 解析、RAG、核验、Graph、报告等模块的代码地图与核心入口
+- `langchain_app/doc/主目录文件归类说明.md`
+- `langchain_app/doc/参数核验分层架构说明.md` — 参数核验分层架构与扩展契约
+- `langchain_app/doc/参数核验文档种类分类表.md` — 待核验文档（仪器）种类分类表
+- `langchain_app/doc/参数核验分工与开发指南.md`（含 `.docx`）— 按仪器类别分工与开发指南
+- `langchain_app/doc/新仪器规则开发规范.md` — 新仪器规则开发的完整步骤与示例
 
 ## 环境准备
 
@@ -359,7 +359,7 @@ JSON 顶层应包含：
 参数核验已经新增 profile 层，用于后续按仪器/规程拆分特殊规则：
 
 - `langchain_app/checks/parameter/profiles/`
-- `langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md`
+- `langchain_app/doc/参数核验分层架构说明.md`
 
 ### RAG 返回字段
 

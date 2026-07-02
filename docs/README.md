@@ -11,8 +11,8 @@
 ## 配套文档
 
 - [`../README.md`](../README.md)：项目总说明、架构、运行方式。
-- [`../langchain_app/DEVELOPMENT_ASSIGNMENT.md`](../langchain_app/DEVELOPMENT_ASSIGNMENT.md)：开发分工与输入输出契约。
-- [`../langchain_app/PROJECT_STRUCTURE.md`](../langchain_app/PROJECT_STRUCTURE.md)：主线代码结构说明。
-- [`../langchain_app/MODULE_CODE_MAP.md`](../langchain_app/MODULE_CODE_MAP.md)：各模块代码清单、核心函数、调用链和边界。
-- [`../langchain_app/CODING_STANDARDS.md`](../langchain_app/CODING_STANDARDS.md)：编码规范与报告状态口径。
-- [`../langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md`](../langchain_app/checks/parameter/PROFILE_ARCHITECTURE.md)：参数核验 profile / rule_set 拆分说明。
+- [`../langchain_app/doc/开发分工说明.md`](../langchain_app/doc/开发分工说明.md)：开发分工与输入输出契约。
+- [`../langchain_app/doc/项目结构说明.md`](../langchain_app/doc/项目结构说明.md)：主线代码结构说明。
+- [`../langchain_app/doc/模块代码地图.md`](../langchain_app/doc/模块代码地图.md)：各模块代码清单、核心函数、调用链和边界。
+- [`../langchain_app/doc/代码规范.md`](../langchain_app/doc/代码规范.md)：编码规范与报告状态口径。
+- [`../langchain_app/doc/参数核验分层架构说明.md`](../langchain_app/doc/参数核验分层架构说明.md)：参数核验 profile / rule_set 拆分说明。

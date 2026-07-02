@@ -29,5 +29,5 @@
 
 ## 维护者
 
-各仪器族 owner 维护自己 `<family>/` 下的 fixtures（见 PROFILE_ARCHITECTURE.md §6.3 分工地图）。
+各仪器族 owner 维护自己 `<family>/` 下的 fixtures（见 参数核验分层架构说明.md §6.3 分工地图）。
 新增一条样例只动本族目录，不影响其他族。
