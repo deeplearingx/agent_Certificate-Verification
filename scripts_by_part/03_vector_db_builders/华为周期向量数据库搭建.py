@@ -5,6 +5,11 @@ import chromadb
 import torch
 from pathlib import Path
 from typing import List, Dict, Any
+from dotenv import load_dotenv
+
+# 🔧 修改1：加载 .env 文件，确保环境变量（如 DEEPSEEK_API_KEY）可用
+load_dotenv()
+
 from llama_index.core import VectorStoreIndex, StorageContext, Settings, get_response_synthesizer
 from llama_index.vector_stores.chroma import ChromaVectorStore
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
@@ -22,13 +27,20 @@ print("当前设备：", device)
 # =============================
 #  配置
 # =============================
+
+# 🔧 修改2：用 Path(__file__).parent 推导项目根目录，避免依赖脚本启动时的工作目录
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
 class Config:
-    HUAWEI_EXCEL = "./data/华为建议校准周期.xlsx"  # Excel 文件路径
-    DB_DIR = "./vector_db/huawei_cycle"  # 向量数据库路径
-    EMBED_MODEL_PATH = "./models"
+    # 🔧 修改2：路径全部基于项目根目录推导，不再使用 ./xxx 相对路径
+    HUAWEI_EXCEL = str(_PROJECT_ROOT / "data" / "华为建议校准周期.xlsx")
+    DB_DIR = str(_PROJECT_ROOT / "vector_db" / "huawei_cycle")
+    EMBED_MODEL_PATH = str(_PROJECT_ROOT / "models")
     # RERANK_MODEL_PATH = r"D:\workspace\ai_learning\pythonProject\models\BAAI\bge-reranker-large"
     API_BASE = "https://api.deepseek.com/v1"
-    API_KEY = os.getenv("DEEPSEEK_API_KEY", "")  # 替换为你的 key
+    # 🔧 修改1：load_dotenv() 已在文件顶部调用，这里能正确读到 .env 中的 DEEPSEEK_API_KEY
+    API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
     TOP_K = 10
     RERANK_TOP_K = 5
     MIN_RERANK_SCORE = 0.0
@@ -39,23 +51,37 @@ class Config:
 # 模型初始化
 # =============================
 def init_models():
-    """初始化 embedding / reranker / llm"""
+    """初始化 embedding / llm
+
+    🔧 修改3：LLM 仅在交互查询时使用，建库不需要。
+              将 LLM 初始化包裹 try-except，API Key 缺失时不会阻塞建库流程。
+    """
     embed_model = HuggingFaceEmbedding(model_name=Config.EMBED_MODEL_PATH)
-    llm = OpenAILike(
-        model="deepseek-chat",
-        api_base=Config.API_BASE,
-        api_key=Config.API_KEY,
-        context_window=128000,
-        is_chat_model=True,
-        is_function_calling_model=False,
-        max_tokens=1024,
-        temperature=Config.TEMPERATURE,
-        top_p=0.7
-    )
+
+    llm = None
+    if Config.API_KEY:
+        try:
+            llm = OpenAILike(
+                model="deepseek-chat",
+                api_base=Config.API_BASE,
+                api_key=Config.API_KEY,
+                context_window=128000,
+                is_chat_model=True,
+                is_function_calling_model=False,
+                max_tokens=1024,
+                temperature=Config.TEMPERATURE,
+                top_p=0.7
+            )
+        except Exception as e:
+            print(f"⚠️ LLM 初始化失败（不影响建库）：{e}")
+    else:
+        print("⚠️ 未检测到 DEEPSEEK_API_KEY，跳过 LLM 初始化（不影响建库）")
+
     # reranker = SentenceTransformerRerank(model=Config.RERANK_MODEL_PATH, top_n=Config.RERANK_TOP_K)
 
     Settings.embed_model = embed_model
-    Settings.llm = llm
+    if llm is not None:
+        Settings.llm = llm
 
     try:
         emb = embed_model.get_text_embedding("测试")
@@ -63,7 +89,6 @@ def init_models():
     except Exception as e:
         print(f"⚠️ 嵌入模型验证失败：{e}")
 
-    # return embed_model, llm, reranker
     return embed_model, llm
 
 # =============================
