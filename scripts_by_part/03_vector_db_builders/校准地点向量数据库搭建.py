@@ -8,14 +8,15 @@ import pandas as pd
 import chromadb
 from sentence_transformers import SentenceTransformer
 
+# 🔧 修改：用 Path(__file__).parent 推导项目根目录
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 # ===================== 配置 =====================
-EXCEL_PATH = "./data/校准地点.xlsx"
-##pd.read_excel(..., sheet_name=None) 的含义是：读取所有 Sheet
-SHEET_NAME = "Sheet1" # None = 第一个 Sheet
-DB_DIR = r"./vector_db/address"
+EXCEL_PATH = str(_PROJECT_ROOT / "data" / "校准地点.xlsx")
+SHEET_NAME = "Sheet1"
+DB_DIR = str(_PROJECT_ROOT / "vector_db" / "address")
 COLLECTION_NAME = "calibration_address"
-EMBED_MODEL_PATH = "./models"
+EMBED_MODEL_PATH = str(_PROJECT_ROOT / "models")
 
 BATCH_SIZE = 256
 
@@ -23,7 +24,8 @@ BATCH_SIZE = 256
 # ===================== 工具函数 =====================
 def norm_space(s: str) -> str:
     """规范空白字符"""
-    s = (s or "").strip()
+    # 🔧 修复：pandas PyArrow 后端可能传递非字符串类型，先强制转 str
+    s = str(s).strip() if s is not None else ""
     s = re.sub(r"\s+", " ", s)
     return s
 

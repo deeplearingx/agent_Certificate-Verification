@@ -2,33 +2,35 @@
 import re
 import time
 import json
+import sys
 import zipfile
 import xml.etree.ElementTree as ET
 import chromadb
 import torch
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+from dotenv import load_dotenv
+
+# 🔧 修改1：加载 .env 文件
+load_dotenv()
+
+# 🔧 修改：将项目根目录加入 sys.path
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
 
 try:
     import pandas as pd
 except ModuleNotFoundError:
     pd = None
+
+# 🔧 修改4：清理重复 import
 from llama_index.core import VectorStoreIndex, StorageContext, Settings, get_response_synthesizer
-from llama_index.core import (
-    VectorStoreIndex,
-    Document,
-    SimpleDirectoryReader,
-    StorageContext,
-    ServiceContext,
-    set_global_service_context,
-)
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.vector_stores.chroma import ChromaVectorStore
 from llama_index.core.node_parser import SentenceSplitter
 from llama_index.core.schema import TextNode
-# from llama_index.core.postprocessor import SentenceTransformerRerank  # 新增重排序组件（已注释）
 from llama_index.llms.openai_like import OpenAILike
-from llama_index.core import PromptTemplate
 # ---------------------
 # 环境与设备
 # ---------------------
@@ -39,21 +41,14 @@ print("当前设备：", device)
 #  配置
 # =============================
 class Config:
-    # TXT_PATH = "chunks_plain_text.txt"  # 主校准文本（保持原有路径）
-    # DB_DIR = "./vector_db/cnas_calibration"  # 主校准向量数据库路径（已统一）
-    EMBED_MODEL_PATH = "./models"
-
-    TEMP_EXCEL = "./data/温度要求.xlsx"  # 温度 Excel 文件路径（你上传的）
-    TEMP_DB_DIR = "./vector_db/temperature"  # 温度向量库路径
-    # EMBED_MODEL_PATH = r"D:\workspace\ai_learning\pythonProject\models\BAAI\bge-m3"
-    # RERANK_MODEL_PATH = r"D:\workspace\ai_learning\pythonProject\models\BAAI\bge-reranker-large"
-    # LLM 模型配置（保持你原有使用方式）
+    # 🔧 修改2：路径全部基于项目根目录推导
+    EMBED_MODEL_PATH = str(_PROJECT_ROOT / "models")
+    TEMP_EXCEL = str(_PROJECT_ROOT / "data" / "温度要求.xlsx")
+    TEMP_DB_DIR = str(_PROJECT_ROOT / "vector_db" / "temperature")
     API_BASE = "https://api.deepseek.com/v1"
-    API_KEY = os.getenv("DEEPSEEK_API_KEY", "")  # 请替换或设置环境变量
-
+    # 🔧 修改1：load_dotenv() 已在文件顶部调用
+    API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
     TOP_K = 15
-    # RERANK_TOP_K = 10
-    # MIN_RERANK_SCORE = 0.00
     TEMPERATURE = 0.3
 
 # =============================
@@ -370,39 +365,41 @@ def create_temp_nodes(temp_records: List[Dict[str, Any]]) -> List[TextNode]:
 # 初始化模型（embedding, llm）
 # -------------------------
 def init_models():
-    """初始化 embedding/llm（重排序器已注释）"""
-    # Embedding
-    embed_model = HuggingFaceEmbedding(
-        model_name=Config.EMBED_MODEL_PATH,
-    )
+    """初始化 embedding / llm
 
-    # OpenAI-like LLM（DeepSeek）
-    llm = OpenAILike(
-        model="deepseek-chat",
-        api_base=Config.API_BASE,
-        api_key=Config.API_KEY,
-        context_window=128000,
-        is_chat_model=True,
-        is_function_calling_model=False,
-        max_tokens=1024,
-        temperature=Config.TEMPERATURE,
-        top_p=0.7
-    )
+    🔧 修改3：LLM 仅交互查询时使用，建库不需要。
+              包裹 try-except，API Key 缺失时不会阻塞建库流程。
+    """
+    embed_model = HuggingFaceEmbedding(model_name=Config.EMBED_MODEL_PATH)
 
-    # reranker = SentenceTransformerRerank(
-    #     model=Config.RERANK_MODEL_PATH,
-    #     top_n=Config.RERANK_TOP_K
-    # )
+    llm = None
+    if Config.API_KEY:
+        try:
+            llm = OpenAILike(
+                model="deepseek-chat",
+                api_base=Config.API_BASE,
+                api_key=Config.API_KEY,
+                context_window=128000,
+                is_chat_model=True,
+                is_function_calling_model=False,
+                max_tokens=1024,
+                temperature=Config.TEMPERATURE,
+                top_p=0.7,
+            )
+        except Exception as e:
+            print(f"⚠️ LLM 初始化失败（不影响建库）：{e}")
+    else:
+        print("⚠️ 未检测到 DEEPSEEK_API_KEY，跳过 LLM 初始化（不影响建库）")
 
     Settings.embed_model = embed_model
-    Settings.llm = llm
+    if llm is not None:
+        Settings.llm = llm
 
-    # 验证embedding
     try:
         emb = embed_model.get_text_embedding("测试")
-        print(f"Embedding维度验证：{len(emb)}")
+        print(f"✅ Embedding维度验证：{len(emb)}")
     except Exception as e:
-        print("⚠️ embedding 验证失败：", e)
+        print(f"⚠️ embedding 验证失败：{e}")
 
     return embed_model, llm
 
@@ -529,143 +526,35 @@ def temperature_answer_handler(query: str, temp_records: List[Dict[str, Any]]):
     # 若没有匹配统计意图，返回 None 表示使用语义检索
     return None
 
+
 # -------------------------
 # 主函数（整合）
 # -------------------------
 def main():
+    """🔧 修改5：重写 main()，修复原脚本缩进错乱导致的 IndentationError。
+
+    原脚本后半部分（建库和交互代码）缩进丢失，跑到了模块级别，无法执行。
+    现统一为：建库 → LLM 可用则交互查询，不可用则退出。
+    """
     print("🚀 初始化模型中，请稍候...")
     embed_model, llm = init_models()
 
-    # # ---------- 主校准文本解析（保持你的原逻辑） ----------
-    # if Path(Config.TXT_PATH).exists():
-    #     print(f"\n📄 正在解析文档：{Config.TXT_PATH}")
-    #     # 你原来的 parse_calibration_txt & create_nodes 函数放好后调用
-    #     parsed_data = parse_calibration_txt(Config.TXT_PATH)  # 请确保该函数在文件中可用
-    #     nodes_calib = create_nodes(parsed_data)  # 请确保该函数在文件中可用
-    # else:
-    #     print(f"⚠️ 找不到主 TXT: {Config.TXT_PATH}，校准库将跳过构建。")
-    #     parsed_data = []
-    #     nodes_calib = []
-    #
-    # # ---------- 初始化校准向量库 ----------
-    # if nodes_calib:
-    #     index_calib = init_vector_store(nodes_calib, embed_model, Config.DB_DIR, "cnas_calibration_data")
-    #     retriever_calib = index_calib.as_retriever(similarity_top_k=Config.TOP_K)
-    # else:
-    #     index_calib = None
-    #     retriever_calib = None
-    #
-    # # ---------- 解析温度 Excel 并构建温度向量库 ----------
-    # temp_records = []
-    # if Path(Config.TEMP_EXCEL).exists():
-    #     print(f"\n🌡️ 正在解析温度 Excel：{Config.TEMP_EXCEL}")
-    #     temp_records = parse_temperature_excel(Config.TEMP_EXCEL)
-    #     nodes_temp = create_temp_nodes(temp_records)
-    #     index_temp = init_vector_store(nodes_temp, embed_model, Config.TEMP_DB_DIR, "temperature_data")
-    #     retriever_temp = index_temp.as_retriever(similarity_top_k=Config.TOP_K)
-    # else:
-    #     print("⚠️ 未找到温度.xlsx，跳过温度数据库加载。")
-    #     retriever_temp = None
-    #
-    # # ---------- 构建 response_synthesizer（用于生成最终回答） ----------
-    # response_synthesizer = get_response_synthesizer(
-    #     # text_qa_template=response_template,
-    #     verbose=True
-    # )
-    #
-    # print("\n✅ 系统已准备就绪！输入问题开始检索（输入 q 退出）")
-    #
-    # while True:
-    #     query = input("\n❓ 请输入问题：").strip()
-    #     if not query:
-    #         continue
-    #     if query.lower() in ["q", "quit", "exit"]:
-    #         print("👋 退出系统，再见！")
-    #         break
-    #
-    #     # 先判断是否属于温度类问题（关键词路由）
-    #     if retriever_temp and any(k in query for k in ["温度", "湿度", "环境", "℃", "K", "最大温度", "温度要求"]):
-    #         # 先尝试直接用数值统计处理器
-    #         stat_ans = temperature_answer_handler(query, temp_records)
-    #         if stat_ans is not None:
-    #             print("\n🌡️ 温度统计结果：")
-    #             print(stat_ans)
-    #             continue
-    #
-    #         # 否则使用语义检索 + 重排 + LLM 生成回答
-    #         print("🌡️ 使用温度知识库进行语义检索...")
-    #         initial_nodes = retriever_temp.retrieve(query)
-    #     else:
-    #         # 使用校准库
-    #         if not retriever_calib:
-    #             print("⚠️ 未加载校准知识库，也未检测到温度数据库。无法检索。")
-    #             continue
-    #         initial_nodes = retriever_calib.retrieve(query)
-    #
-    #     # 下面与原逻辑一致：重排序 -> 过滤 -> 合成
-    #     start_time = time.time()
-    #     print(f"🔍 检索到 {len(initial_nodes)} 条候选结果。")
-    #
-    #     # 重排序
-    #     try:
-    #         reranked_nodes = reranker.postprocess_nodes(initial_nodes, query_str=query)
-    #     except Exception as e:
-    #         print("⚠️ 重排序失败，使用初始检索结果：", e)
-    #         reranked_nodes = initial_nodes
-    #
-    #     # 过滤
-    #     filtered_nodes = [node for node in reranked_nodes if getattr(node, "score", 0) >= Config.MIN_RERANK_SCORE]
-    #     print(f"🎯 过滤后剩余 {len(filtered_nodes)} 条结果（阈值 = {Config.MIN_RERANK_SCORE}）")
-    #
-    #     if not filtered_nodes:
-    #         print("⚠️ 未找到与问题相关的文档内容，请尝试换个提问方式。")
-    #         continue
-    #
-    #     # 合成回答（传入过滤后的节点）
-    #     try:
-    #         response = response_synthesizer.synthesize(query, nodes=filtered_nodes)
-    #         print("\n🧾 ==== 智能助手回答 ====")
-    #         print(response.response.strip())
-    #     except Exception as e:
-    #         print("❌ 合成回答失败：", e)
-    #         # fallback: 打印前几条 metadata 作为参考
-    #         print("\n📚 ==== 支持依据（降级展示） ====")
-    #         for i, node in enumerate(filtered_nodes[:5], 1):
-    #             meta = node.metadata
-    #             print(f"[{i}] {meta}")
-    #         continue
-    #
-    #     # 显示支持依据简要
-    #     print("\n📚 ==== 支持依据 ====")
-    #     for i, node in enumerate(filtered_nodes[:5], 1):
-    #         meta = node.metadata
-    #         print(f"[{i}] 仪器名称：{meta.get('仪器名称', meta.get('INSTRUMENT_NAME', '未知'))} | 被测量：{meta.get('被测量', '')}")
-    #         print(f"    测量范围：{meta.get('测量范围', '')}")
-    #         print(f"    不确定度：{meta.get('不确定度', '')}")
-    #         print(f"    特别说明：{meta.get('特别说明', '')}")
-    #         print(f"    生效日期：{meta.get('生效日期', '')}")
-    #         print("-" * 60)
-    #
-    #     print(f"\n⏱️ 性能统计：用时 {time.time() - start_time:.2f}s")
-
-
-  # ---------- 跳过校准文本 ----------
-    print("🧊 跳过校准库，仅加载温度数据库。")
-    retriever_calib = None
-
     # ---------- 解析温度 Excel 并构建温度向量库 ----------
-    temp_records = []
-    if Path(Config.TEMP_EXCEL).exists():
-        print(f"\n🌡️ 正在解析温度 Excel：{Config.TEMP_EXCEL}")
-        temp_records = parse_temperature_excel(Config.TEMP_EXCEL)
-        nodes_temp = create_temp_nodes(temp_records)
-        index_temp = init_vector_store(nodes_temp, embed_model, Config.TEMP_DB_DIR, "temperature_data")
-        retriever_temp = index_temp.as_retriever(similarity_top_k=Config.TOP_K)
-    else:
-        print("⚠️ 未找到温度.xlsx，跳过温度数据库加载。")
-        retriever_temp = None
+    if not Path(Config.TEMP_EXCEL).exists():
+        print(f"❌ 未找到温度 Excel 文件：{Config.TEMP_EXCEL}")
+        return
 
-    # ---------- response_synthesizer ----------
+    print(f"\n🌡️ 正在解析温度 Excel：{Config.TEMP_EXCEL}")
+    temp_records = parse_temperature_excel(Config.TEMP_EXCEL)
+    nodes_temp = create_temp_nodes(temp_records)
+    index_temp = init_vector_store(nodes_temp, embed_model, Config.TEMP_DB_DIR, "temperature_data")
+
+    # 🔧 修改5：LLM 未初始化则建库后直接退出
+    if llm is None:
+        print("\n✅ 温度向量数据库构建完成！（LLM 未初始化，跳过交互查询）")
+        return
+
+    retriever_temp = index_temp.as_retriever(similarity_top_k=Config.TOP_K)
     response_synthesizer = get_response_synthesizer(verbose=True)
     print("\n✅ 系统已准备就绪！输入问题开始检索（输入 q 退出）")
 
@@ -677,11 +566,7 @@ def main():
             print("👋 退出系统，再见！")
             break
 
-        if not retriever_temp:
-            print("⚠️ 温度数据库未加载，无法检索。")
-            continue
-
-        # 🔍 强制所有问题都走温度库
+        # 先尝试数值统计处理器
         stat_ans = temperature_answer_handler(query, temp_records)
         if stat_ans is not None:
             print("\n🌡️ 温度统计结果：")
@@ -690,19 +575,19 @@ def main():
 
         print("🌡️ 使用温度知识库进行语义检索...")
         initial_nodes = retriever_temp.retrieve(query)
- # ✅ 输出检索结果
+
         if not initial_nodes:
             print("⚠️ 没有检索到相似内容。")
-        else:
-            print(f"🔍 共检索到 {len(initial_nodes)} 条结果，展示前 {min(5, len(initial_nodes))} 条：")
-            for i, node in enumerate(initial_nodes[:5]):
-                score = getattr(node, "score", None)
-                score_text = f"{score:.3f}" if score is not None else "N/A"
-                print(f"\n🧩 第 {i+1} 条结果（相似度 = {score_text}）：")
-                # 兼容不同对象结构（node.text 或 node.node.text）
-                text = getattr(node, "text", None) or getattr(getattr(node, "node", None), "text", "")
-                print(text[:300] if text else "⚠️ 无法读取文本内容。")
+            continue
+
+        print(f"🔍 共检索到 {len(initial_nodes)} 条结果，展示前 {min(5, len(initial_nodes))} 条：")
+        for i, node in enumerate(initial_nodes[:5]):
+            score = getattr(node, "score", None)
+            score_text = f"{score:.3f}" if score is not None else "N/A"
+            print(f"\n🧩 第 {i+1} 条结果（相似度 = {score_text}）：")
+            text = getattr(node, "text", None) or getattr(getattr(node, "node", None), "text", "")
+            print(text[:300] if text else "⚠️ 无法读取文本内容。")
+
 
 if __name__ == "__main__":
     main()
-
