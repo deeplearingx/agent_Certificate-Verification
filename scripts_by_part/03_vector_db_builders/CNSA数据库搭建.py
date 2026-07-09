@@ -2,38 +2,37 @@
 import re
 import time
 import json
+import sys
 import chromadb
 import torch
 from pathlib import Path
 from typing import List, Dict, Any
+from dotenv import load_dotenv
+
+# 🔧 修改1：加载 .env 文件，确保环境变量（如 DEEPSEEK_API_KEY）可用
+load_dotenv()
+
+# 🔧 修改6：将项目根目录加入 sys.path，确保 langchain_app 等模块可以被导入
+# 必须在所有 langchain_app / llama_index 导入之前执行
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
 from sentence_transformers import SentenceTransformer
 
 # 临时解决方案：禁用transformers的torch.load安全检查
 os.environ['TRANSFORMERS_SKIP_TORCH_LOAD_SAFETY_CHECKS'] = 'true'
 
+# 🔧 修改4：清理重复的 import，只保留实际使用的
 from llama_index.core import VectorStoreIndex, StorageContext, Settings, get_response_synthesizer
 from llama_index.core.schema import TextNode
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.vector_stores.chroma import ChromaVectorStore
-from llama_index.core import PromptTemplate
-from llama_index.core.postprocessor import SentenceTransformerRerank  # 新增重排序组件
-from llama_index.llms.openai_like import OpenAILike
-from llama_index.core import (
-    VectorStoreIndex,
-    Document,
-    SimpleDirectoryReader,
-    StorageContext,
-    ServiceContext,
-    set_global_service_context,
-)
-from llama_index.embeddings.huggingface import HuggingFaceEmbedding
-from llama_index.vector_stores.chroma import ChromaVectorStore
 from llama_index.core.node_parser import SentenceSplitter
-from llama_index.core.schema import TextNode
-from llama_index.core.postprocessor import SentenceTransformerRerank  # 新增重排序组件
+from llama_index.core.postprocessor import SentenceTransformerRerank
 from llama_index.llms.openai_like import OpenAILike
 from llama_index.core import PromptTemplate
-from langchain_app.checks.parameter.parser import parse_value_with_unit
+from langchain_app.checks.parameter.parsing.parser_core import parse_value_with_unit
 
 
 
@@ -45,14 +44,19 @@ print("当前设备：", device)
 #  1. 系统配置
 # =============================
 
+# 🔧 修改2：项目根目录 _PROJECT_ROOT 已在文件顶部（修改6）统一定义，此处不再重复
 
 class Config:
-    TXT_PATH = r"D:\workspace\ai大模型开发课\文档核验\document-verification-master\CNAS解析\output\页面提取自－认可的校准和测量能力范围(中文)-无线电+光学+时间频率(1).txt"  # 原始txt文件路径
-    DB_DIR = "./vector_db/cnas_calibration"  # 主校准向量数据库路径（已统一）
-    EMBED_MODEL_PATH = r"d:\workspace\ai大模型开发课\文档核验\document-verification-master\models"  # 本地句子嵌入模型
-    RERANK_MODEL_PATH = r"d:\workspace\ai大模型开发课\文档核验\document-verification-master\models"  # 本地重排序模型
-    LLM_MODEL_PATH = r"d:\workspace\ai大模型开发课\文档核验\document-verification-master\models"  # 本地语言模型
-    API_BASE = "https://api.deepseek.com/v1"  # DeepSeek API
+    # 🔧 修改2：TXT_PATH 改为项目根目录推导。
+    # 注意：CNAS解析/output/ 下的 txt 文件需要先用 CNAS解析/ 中的脚本从 CNAS PDF 生成。
+    # 如果还没有这个文件，请先运行 CNAS解析/md_to_cnas_txt.py 或 CNAS解析/html_table_to_txt_full.py
+    TXT_PATH = str(_PROJECT_ROOT / "CNAS解析" / "output" / "页面提取自－认可的校准和测量能力范围(中文)-无线电+光学+时间频率(1).txt")
+    DB_DIR = str(_PROJECT_ROOT / "vector_db" / "cnas_calibration")
+    EMBED_MODEL_PATH = str(_PROJECT_ROOT / "models")
+    RERANK_MODEL_PATH = str(_PROJECT_ROOT / "models")  # 重排序模型路径（需单独准备 reranker 模型）
+    LLM_MODEL_PATH = str(_PROJECT_ROOT / "models")
+    API_BASE = "https://api.deepseek.com/v1"
+    # 🔧 修改1：load_dotenv() 已在文件顶部调用，这里能正确读到 .env 中的 DEEPSEEK_API_KEY
     API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 
     TOP_K = 70
@@ -433,53 +437,63 @@ def create_nodes(parsed_data: List[dict]) -> List[TextNode]:
 
 # ================== 初始化模型 ==================
 def init_models():
-    """初始化模型并验证"""
+    """初始化模型并验证
 
-    # Embedding模型
+    🔧 修改3：LLM 和 Reranker 初始化均包裹 try-except，缺失时不会阻塞建库流程。
+              LLM api_key 从 Config.API_KEY 读取（原脚本硬编码为空字符串）。
+              建库只需要 embed_model，LLM 和 reranker 仅用于交互式查询。
+    """
+
+    # Embedding模型（建库必须）
     embed_model = HuggingFaceEmbedding(
         model_name=Config.EMBED_MODEL_PATH,
         device=device,
     )
 
-    # LLM
-    # llm = HuggingFaceLLM(
-    #     model_name=Config.LLM_MODEL_PATH,
-    #     tokenizer_name=Config.LLM_MODEL_PATH,
-    #     model_kwargs={
-    #         "trust_remote_code": True,
-    #     },
-    #     tokenizer_kwargs={"trust_remote_code": True},
-    #     generate_kwargs={"temperature": 0.3}
-    # )
+    # 🔧 修改3：LLM 初始化改为从 Config.API_KEY 读取，并包裹 try-except
+    llm = None
+    if Config.API_KEY:
+        try:
+            llm = OpenAILike(
+                model="deepseek-chat",
+                api_base=Config.API_BASE,
+                api_key=Config.API_KEY,  # 🔧 修改3：原脚本此处硬编码为 api_key=""，现已修正
+                context_window=128000,
+                is_chat_model=True,
+                is_function_calling_model=False,
+                max_tokens=1024,
+                temperature=Config.TEMPERATURE,
+                top_p=0.7,
+            )
+        except Exception as e:
+            print(f"⚠️ LLM 初始化失败（不影响建库）：{e}")
+    else:
+        print("⚠️ 未检测到 DEEPSEEK_API_KEY，跳过 LLM 初始化（不影响建库）")
 
-    # openai_like
-    llm = OpenAILike(
-        model="deepseek-chat",  # 可选模型：glm-4, glm-3-turbo, characterglm等
-        api_base="https://api.deepseek.com/v1",  # 关键！必须指定此端点
-        api_key="",
-        context_window=128000,  # 按需调整（glm-4实际支持128K）
-        is_chat_model=True,
-        is_function_calling_model=False,  # GLM暂不支持函数调用
-        max_tokens=1024,  # 最大生成token数（按需调整）
-        temperature=0.3,  # 推荐范围 0.1~1.0
-        top_p=0.7  # 推荐范围 0.5~1.0
-    )
-
-    # 初始化重排序器（新增）
-    reranker = SentenceTransformerRerank(
-        model=Config.RERANK_MODEL_PATH,
-        top_n=Config.RERANK_TOP_K,
-        device=device,
-    )
+    # 🔧 修改3：Reranker 初始化包裹 try-except（模型文件可能不存在）
+    reranker = None
+    try:
+        reranker = SentenceTransformerRerank(
+            model=Config.RERANK_MODEL_PATH,
+            top_n=Config.RERANK_TOP_K,
+            device=device,
+        )
+        print("✅ Reranker 模型加载成功")
+    except Exception as e:
+        print(f"⚠️ Reranker 初始化失败（不影响建库）：{e}")
 
     Settings.embed_model = embed_model
-    Settings.llm = llm
+    if llm is not None:
+        Settings.llm = llm
 
     # 验证模型
-    test_embedding = embed_model.get_text_embedding("测试文本")
-    print(f"Embedding维度验证：{len(test_embedding)}")
+    try:
+        test_embedding = embed_model.get_text_embedding("测试文本")
+        print(f"✅ Embedding维度验证：{len(test_embedding)}")
+    except Exception as e:
+        print(f"⚠️ 嵌入模型验证失败：{e}")
 
-    return embed_model, llm, reranker  # 返回重排序器
+    return embed_model, llm, reranker
 
 
 # =============================
@@ -512,11 +526,12 @@ def init_vector_store(nodes: List[TextNode], embed_model):
 
 def main():
     print("[START] 初始化模型中，请稍候...")
-    embed_model, llm, reranker = init_models()  # 初始化embedding、LLM、重排序器
+    embed_model, llm, reranker = init_models()
 
     # 解析文本文件（只需执行一次）
     if not Path(Config.TXT_PATH).exists():
         print(f"[ERROR] 找不到文件：{Config.TXT_PATH}")
+        print("[HINT] 请先用 CNAS解析/ 中的脚本将 CNAS 认可范围 PDF 转换为 txt 文件，放入 CNAS解析/output/ 目录。")
         return
 
     print(f"\n[FILE] 正在解析文档：{Config.TXT_PATH}")
@@ -527,6 +542,11 @@ def main():
     start_time = time.time()
     index = init_vector_store(nodes, embed_model)
     print(f"[OK] 索引加载完成，用时 {time.time() - start_time:.2f}s")
+
+    # 🔧 修改5：如果 LLM 未初始化成功，建库完成后直接退出，跳过交互查询
+    if llm is None:
+        print("\n[OK] 向量数据库构建完成！（LLM 未初始化，跳过交互查询）")
+        return
 
     # 构建检索器与响应生成器
     retriever = index.as_retriever(similarity_top_k=Config.TOP_K)
@@ -552,15 +572,20 @@ def main():
         retrieval_time = time.time() - start_time
         print(f"[SEARCH] 检索到 {len(initial_nodes)} 条候选结果。")
 
-        # Step 2.：重排序
-        reranked_nodes = reranker.postprocess_nodes(initial_nodes, query_str=query)
-        rerank_time = time.time() - start_time - retrieval_time
+        # 🔧 修改5：Reranker 可能未初始化，加空值保护
+        if reranker is not None:
+            reranked_nodes = reranker.postprocess_nodes(initial_nodes, query_str=query)
+            rerank_time = time.time() - start_time - retrieval_time
 
-        # Step 3.：过滤
-        filtered_nodes = [
-            node for node in reranked_nodes if node.score >= Config.MIN_RERANK_SCORE
-        ]
-        print(f"[FILTER] 过滤后剩余 {len(filtered_nodes)} 条结果（阈值 = {Config.MIN_RERANK_SCORE}）")
+            # Step 3.：过滤
+            filtered_nodes = [
+                node for node in reranked_nodes if node.score >= Config.MIN_RERANK_SCORE
+            ]
+            print(f"[FILTER] 过滤后剩余 {len(filtered_nodes)} 条结果（阈值 = {Config.MIN_RERANK_SCORE}）")
+        else:
+            rerank_time = 0
+            filtered_nodes = initial_nodes
+            print(f"[SKIP] Reranker 未初始化，跳过重排序，使用原始 {len(filtered_nodes)} 条结果")
 
         if not filtered_nodes:
             print("[WARN] 未找到与问题相关的文档内容，请尝试换个提问方式。")
