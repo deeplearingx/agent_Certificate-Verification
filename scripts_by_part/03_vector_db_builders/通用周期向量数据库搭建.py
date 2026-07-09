@@ -5,13 +5,17 @@ import chromadb
 import torch
 from pathlib import Path
 from typing import List, Dict, Any
+from dotenv import load_dotenv
+
+# 🔧 修改1：加载 .env 文件，确保环境变量（如 DEEPSEEK_API_KEY）可用
+load_dotenv()
+
 from llama_index.core import VectorStoreIndex, StorageContext, Settings, get_response_synthesizer
 from llama_index.vector_stores.chroma import ChromaVectorStore
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from llama_index.core.schema import TextNode
 from llama_index.core.node_parser import SentenceSplitter
-from llama_index.core.postprocessor import SentenceTransformerRerank
-from llama_index.llms.openai_like import OpenAILike
+# SentenceTransformerRerank 未使用，已移除
 
 # ---------------------
 # 环境与设备
@@ -22,16 +26,19 @@ print("当前设备：", device)
 # =============================
 #  配置
 # =============================
+
+# 🔧 修改2：用 Path(__file__).parent 推导项目根目录
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
 class Config:
-    
-    
-    EMBED_MODEL_PATH = "./models"
-    GENERAL_EXCEL = "./data/通用建议校准周期.xlsx"  # Excel 文件路径
-    DB_DIR = "./vector_db/general_cycle"       # 向量数据库路径
-    # EMBED_MODEL_PATH = r"D:\workspace\ai_learning\pythonProject\models\BAAI\bge-m3"
-    # RERANK_MODEL_PATH = r"D:\workspace\ai_learning\pythonProject\models\BAAI\bge-reranker-large"
+    # 🔧 修改2：路径全部基于项目根目录推导
+    EMBED_MODEL_PATH = str(_PROJECT_ROOT / "models")
+    GENERAL_EXCEL = str(_PROJECT_ROOT / "data" / "通用建议校准周期.xlsx")
+    DB_DIR = str(_PROJECT_ROOT / "vector_db" / "general_cycle")
     API_BASE = "https://api.deepseek.com/v1"
-    API_KEY = os.getenv("DEEPSEEK_API_KEY", "")  # 替换为你的 key
+    # 🔧 修改1：load_dotenv() 已在文件顶部调用
+    API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
     TOP_K = 10
     RERANK_TOP_K = 5
     MIN_RERANK_SCORE = 0.0
@@ -41,31 +48,43 @@ class Config:
 # 模型初始化
 # =============================
 def init_models():
-    """初始化 embedding / reranker / llm"""
+    """初始化 embedding / llm
+
+    🔧 修改3：LLM 仅交互查询时使用，建库不需要。
+              包裹 try-except，API Key 缺失时不会阻塞建库流程。
+    """
     embed_model = HuggingFaceEmbedding(model_name=Config.EMBED_MODEL_PATH)
-    llm = OpenAILike(
-        model="deepseek-chat",
-        api_base=Config.API_BASE,
-        api_key=Config.API_KEY,
-        context_window=128000,
-        is_chat_model=True,
-        is_function_calling_model=False,
-        max_tokens=1024,
-        temperature=Config.TEMPERATURE,
-        top_p=0.7
-    )
-    # reranker = SentenceTransformerRerank(model=Config.RERANK_MODEL_PATH, top_n=Config.RERANK_TOP_K)
+
+    llm = None
+    if Config.API_KEY:
+        try:
+            llm = OpenAILike(
+                model="deepseek-chat",
+                api_base=Config.API_BASE,
+                api_key=Config.API_KEY,
+                context_window=128000,
+                is_chat_model=True,
+                is_function_calling_model=False,
+                max_tokens=1024,
+                temperature=Config.TEMPERATURE,
+                top_p=0.7
+            )
+        except Exception as e:
+            print(f"⚠️ LLM 初始化失败（不影响建库）：{e}")
+    else:
+        print("⚠️ 未检测到 DEEPSEEK_API_KEY，跳过 LLM 初始化（不影响建库）")
 
     Settings.embed_model = embed_model
-    Settings.llm = llm
+    if llm is not None:
+        Settings.llm = llm
 
     try:
         emb = embed_model.get_text_embedding("测试")
         print(f"✅ 嵌入模型加载成功，维度：{len(emb)}")
     except Exception as e:
         print(f"⚠️ 嵌入模型验证失败：{e}")
+
     return embed_model, llm
-    # return embed_model, llm, reranker
 
 # =============================
 # Excel 解析函数
@@ -166,6 +185,12 @@ def main():
 
     # ---------- 构建/加载向量库 ----------
     index = init_vector_store(nodes, embed_model, Config.DB_DIR, "general_cycle_data")
+
+    # 🔧 修改5：如果 LLM 未初始化，建库完成后直接退出
+    if llm is None:
+        print("\n✅ 向量数据库构建完成！（LLM 未初始化，跳过交互查询）")
+        return
+
     retriever = index.as_retriever(similarity_top_k=Config.TOP_K)
     response_synthesizer = get_response_synthesizer(verbose=True)
 
