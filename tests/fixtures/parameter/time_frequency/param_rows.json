@@ -1,0 +1,23 @@
+[
+  {
+    "__expected": {"intent": "pass", "semantic_target": "reference_oscillator", "note": "内晶振相对频率偏差，标准 10 MHz"},
+    "项目名称": "2.1 相对频率偏差(Relative Frequency Deviation)",
+    "数据明细": {"输出频率(Frequency)(MHz)": "10 MHz", "相对频率偏差(Relative Frequency Deviation)": "-4.0×10^-7", "Urel(k=2)": "4×10^-8"},
+    "__normalized_fields": {"measure_value": "10 MHz", "error_value": "-4.0×10^-7", "cert_u": "4×10^-8"},
+    "__parameter_contract": {"semantic_target": "reference_oscillator", "semantic_subtype": "relative_frequency_deviation", "unit_family": "frequency", "condition_axis": "carrier_frequency", "condition_value": "10 MHz", "measure_value": "10 MHz", "error_value": "-4.0×10^-7", "cert_u": "4×10^-8"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "input_sensitivity", "note": "触发灵敏度，文本正常"},
+    "项目名称": "3 触发灵敏度(Trigger Sensitivity)",
+    "数据明细": {"通道 (Channel)": "Band 0", "频率 (Frequency)": "100 Hz", "灵敏度 (Sensitivity)": "-22.1 dBm", "允许范围 (Limit)": "≤-15 dBm", "U (k=2)": "0.2 dB"},
+    "__normalized_fields": {"point_value": "Band 0", "measure_value": "100 Hz", "error_value": "-22.1 dBm", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"},
+    "__parameter_contract": {"semantic_target": "input_sensitivity", "unit_family": "voltage_power", "condition_axis": "carrier_frequency", "measure_value": "100 Hz", "error_value": "-22.1 dBm", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"}
+  },
+  {
+    "__expected": {"intent": "review", "semantic_target": "input_sensitivity", "note": "灵敏度文本乱码，应进入复核/FAIL 业务 override"},
+    "项目名称": "3 触发灵敏度(Trigger Sensitivity)",
+    "数据明细": {"通道 (Channel)": "Band 1", "灵敏度 (Sensitivity)": "锝鍔垫晱", "U (k=2)": "0.5 dB"},
+    "__normalized_fields": {"point_value": "Band 1", "measure_value": "锝鍔垫晱", "cert_u": "0.5 dB"},
+    "__parameter_contract": {"semantic_target": "input_sensitivity", "unit_family": "voltage_power", "measure_value": "锝鍔垫晱", "cert_u": "0.5 dB"}
+  }
+]
