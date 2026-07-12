@@ -25,7 +25,7 @@ print("当前设备：", device)
 class Config:
     HUAWEI_EXCEL = "./data/华为建议校准周期.xlsx"  # Excel 文件路径
     DB_DIR = "./vector_db/huawei_cycle"  # 向量数据库路径
-    EMBED_MODEL_PATH = "./models"
+    EMBED_MODEL_PATH = "./models/BAAI/bge-m3"  # 嵌入模型路径
     # RERANK_MODEL_PATH = r"D:\workspace\ai_learning\pythonProject\models\BAAI\bge-reranker-large"
     API_BASE = "https://api.deepseek.com/v1"
     API_KEY = os.getenv("DEEPSEEK_API_KEY", "")  # 替换为你的 key

@@ -47,11 +47,11 @@ print("当前设备：", device)
 
 
 class Config:
-    TXT_PATH = r"D:\workspace\ai大模型开发课\文档核验\document-verification-master\CNAS解析\output\页面提取自－认可的校准和测量能力范围(中文)-无线电+光学+时间频率(1).txt"  # 原始txt文件路径
+    TXT_PATH = r"./CNAS解析/output/页面提取自－认可的校准和测量能力范围(中文)-无线电+光学+时间频率(1).txt"  # 原始txt文件路径
     DB_DIR = "./vector_db/cnas_calibration"  # 主校准向量数据库路径（已统一）
-    EMBED_MODEL_PATH = r"d:\workspace\ai大模型开发课\文档核验\document-verification-master\models"  # 本地句子嵌入模型
-    RERANK_MODEL_PATH = r"d:\workspace\ai大模型开发课\文档核验\document-verification-master\models"  # 本地重排序模型
-    LLM_MODEL_PATH = r"d:\workspace\ai大模型开发课\文档核验\document-verification-master\models"  # 本地语言模型
+    EMBED_MODEL_PATH = r"./models/BAAI/bge-m3"  # 本地句子嵌入模型
+    RERANK_MODEL_PATH = r"./models/BAAI/bge-m3"  # 本地重排序模型
+    LLM_MODEL_PATH = r"./models/BAAI/bge-m3"  # 本地语言模型
     API_BASE = "https://api.deepseek.com/v1"  # DeepSeek API
     API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 

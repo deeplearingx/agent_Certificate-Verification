@@ -15,7 +15,7 @@ EXCEL_PATH = "./data/校准地点.xlsx"
 SHEET_NAME = "Sheet1" # None = 第一个 Sheet
 DB_DIR = r"./vector_db/address"
 COLLECTION_NAME = "calibration_address"
-EMBED_MODEL_PATH = "./models"
+EMBED_MODEL_PATH = "./models/BAAI/bge-m3"
 
 BATCH_SIZE = 256
 

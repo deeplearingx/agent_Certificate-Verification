@@ -229,7 +229,7 @@ def do_parse_md_only(
                 image_writer = FileBasedDataWriter(local_image_dir)
                 md_writer = FileBasedDataWriter(local_md_dir)
 
-                middle_json, _infer_result, _vlm_ocr_enable = hybrid_doc_analyze(
+                analyze_res = hybrid_doc_analyze(
                     pdf_bytes,
                     image_writer=image_writer,
                     backend=backend,
@@ -239,6 +239,7 @@ def do_parse_md_only(
                     server_url=server_url,
                     **kwargs
                 )
+                middle_json = analyze_res[0]
                 pdf_info = middle_json["pdf_info"]
 
                 _write_md_only(

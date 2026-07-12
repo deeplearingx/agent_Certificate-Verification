@@ -20,6 +20,7 @@ from pathlib import Path
 from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import TemperatureRetrievalService, create_temperature_retrieval_service
+from langchain_app.retrieval.types import DiagnosticCode
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
 
 
@@ -200,40 +201,75 @@ def check_environment(
 
         db_entries = []
 
-        search_results = temp_service.search_temperature_requirements(
+        temp_response = temp_service.search_temperature_requirements(
             instrument_name=f"{criterion} 广州实验室",
             criterion=None,
             k=getattr(cfg, "topk", 5),
         )
 
-        for doc in search_results:
-            db_entries.append(_normalize_temperature_entry(doc.metadata))
+        diag = temp_response.diagnostic
 
-        db_entries = [entry for entry in db_entries if _has_meaningful_temperature_entry(entry)]
-        db_entries = [entry for entry in db_entries if _is_guangzhou_lab_entry(entry)]
+        # Phase 2: 系统异常 → ERROR，跳过该依据
+        if diag.code.is_system_error:
+            report.add_section(f"## 依据 {code} 检索异常")
+            report.add_section(f"> **ERROR:** 温度知识库检索异常 [{diag.code.value}] — {diag.message}")
+            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir}")
+            if diag.fallback_used:
+                report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
+            report.add_section("")
+            continue
+
+        # Phase 5: collect hit distances for traceability
+        entry_distances = []
+        for hit in temp_response:
+            db_entries.append(_normalize_temperature_entry(hit.metadata))
+            entry_distances.append(hit.distance)
+
+        # Filter entries, keeping distances in sync
+        zipped = [(e, d) for e, d in zip(db_entries, entry_distances)
+                   if _has_meaningful_temperature_entry(e)]
+        zipped = [(e, d) for e, d in zipped if _is_guangzhou_lab_entry(e)]
+        db_entries = [e for e, d in zipped]
+        entry_distances = [d for e, d in zipped]
 
         if not db_entries:
             report.add_section(f"## 依据 {code} 向量数据库检索结果：")
+            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir} | **诊断码:** {diag.code.value}")
+            if diag.fallback_used:
+                report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
             report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 |")
             report.add_section("| --- | --- | --- | --- | --- | --- | --- |")
             report.add_section("|  |  |  |  |  |  |  |")
             report.add_section("")
-            report.add_section(
-                f"## 依据 {code} 核验结果：\n"
-                "> 温度环境知识库未返回有效记录；当前索引可能为空白占位数据，已停止自动环境判定。\n"
-                + _render_environment_unavailable_table()
-                + "\n"
-            )
+
+            if diag.code == DiagnosticCode.LOW_SIMILARITY:
+                report.add_section(
+                    f"## 依据 {code} 核验结果：\n"
+                    f"> **REVIEW / 低相似度:** 温度知识库未返回足够相似的要求记录。\n"
+                    + _render_environment_unavailable_table()
+                    + "\n"
+                )
+            else:
+                report.add_section(
+                    f"## 依据 {code} 核验结果：\n"
+                    "> 温度环境知识库未返回有效记录；当前索引可能为空白占位数据，已停止自动环境判定。\n"
+                    + _render_environment_unavailable_table()
+                    + "\n"
+                )
             continue
 
         report.add_section(f"## 依据 {code} 向量数据库检索结果：")
-        report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 |")
-        report.add_section("| --- | --- | --- | --- | --- | --- | --- |")
+        report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir} | **诊断码:** {diag.code.value}")
+        if diag.fallback_used:
+            report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
+        report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 | 距离 |")
+        report.add_section("| --- | --- | --- | --- | --- | --- | --- | --- |")
 
-        for rec in db_entries:
+        for rec, dist in zip(db_entries, entry_distances):
+            dist_str = f"{dist:.4f}" if dist is not None else "N/A"
             report.add_section(
                 f"| {rec['INSTRUMENT_NAME']} | {rec['FILE_CODE']} | {rec['FILE_NAME']} | "
-                f"{rec['温度要求']} | {rec['相对湿度要求']} | {rec['最大温度变化范围']} | {rec['认可组织']} |"
+                f"{rec['温度要求']} | {rec['相对湿度要求']} | {rec['最大温度变化范围']} | {rec['认可组织']} | {dist_str} |"
             )
 
         llm_result = verify_with_llm(client, criterion, current_temp, current_hum, db_entries)

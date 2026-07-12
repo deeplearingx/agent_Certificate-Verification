@@ -21,6 +21,7 @@ from datetime import datetime
 from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import CycleRetrievalService, create_cycle_retrieval_service
+from langchain_app.retrieval.types import DiagnosticCode
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
 
 try:
@@ -322,42 +323,64 @@ def check_cycle_reasonableness(
         llm_result = {"find": 0}
 
         if is_huawei:
-            huawei_results = cycle_service.search_huawei_cycle(f"{model_name} {criterion}")
+            huawei_response = cycle_service.search_huawei_cycle(f"{model_name} {criterion}")
+            diag = huawei_response.diagnostic
 
-            db_entries = []
-            for doc in huawei_results:
-                metadata = doc.metadata
-                db_entries.append({
-                    "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
-                    "依据": metadata.get("依据", "") or metadata.get("FILE_NAME", ""),
-                    "建议校准周期": metadata.get("建议校准周期", ""),
-                    "来源": "华为数据库"
-                })
+            # Phase 5: retrieval traceability
+            llm_result["_retrieval_code"] = diag.code.value
+            llm_result["_retrieval_fallback"] = diag.fallback_used
+            llm_result["_retrieval_collection"] = huawei_response.collection
+            llm_result["_retrieval_db_dir"] = huawei_response.db_dir
 
-            if db_entries:
-                llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
-                                                   db_entries)
-                if llm_result.get("find", 0) == 1:
-                    all_db_entries.extend(db_entries)
+            if diag.code.is_system_error:
+                llm_result["_huawei_error"] = f"[{diag.code.value}] {diag.message}"
+            else:
+                db_entries = []
+                for hit in huawei_response:
+                    metadata = hit.metadata
+                    db_entries.append({
+                        "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
+                        "依据": metadata.get("依据", "") or metadata.get("FILE_NAME", ""),
+                        "建议校准周期": metadata.get("建议校准周期", ""),
+                        "来源": "华为数据库",
+                        "距离": hit.distance,
+                    })
+
+                if db_entries:
+                    llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
+                                                       db_entries)
+                    if llm_result.get("find", 0) == 1:
+                        all_db_entries.extend(db_entries)
 
         if llm_result.get("find", 0) == 0:
-            general_results = cycle_service.search_general_cycle(f"{instrument_name} {criterion}")
+            general_response = cycle_service.search_general_cycle(f"{instrument_name} {criterion}")
+            diag = general_response.diagnostic
 
-            db_entries = []
-            for doc in general_results:
-                metadata = doc.metadata
-                db_entries.append({
-                    "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
-                    "依据": metadata.get("依据", "") or metadata.get("FILE_NAME", ""),
-                    "建议校准周期": metadata.get("建议校准周期", ""),
-                    "来源": "通用数据库"
-                })
+            # Phase 5: retrieval traceability
+            llm_result["_retrieval_code"] = diag.code.value
+            llm_result["_retrieval_fallback"] = diag.fallback_used
+            llm_result["_retrieval_collection"] = general_response.collection
+            llm_result["_retrieval_db_dir"] = general_response.db_dir
 
-            if db_entries:
-                llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
-                                                   db_entries)
-                if llm_result.get("find", 0) == 1:
-                    all_db_entries.extend(db_entries)
+            if diag.code.is_system_error:
+                llm_result["_general_error"] = f"[{diag.code.value}] {diag.message}"
+            else:
+                db_entries = []
+                for hit in general_response:
+                    metadata = hit.metadata
+                    db_entries.append({
+                        "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
+                        "依据": metadata.get("依据", "") or metadata.get("FILE_NAME", ""),
+                        "建议校准周期": metadata.get("建议校准周期", ""),
+                        "来源": "通用数据库",
+                        "距离": hit.distance,
+                    })
+
+                if db_entries:
+                    llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
+                                                       db_entries)
+                    if llm_result.get("find", 0) == 1:
+                        all_db_entries.extend(db_entries)
 
         if llm_result.get("find", 0) == 0:
             default_cycle = cfg.default_cycle
@@ -365,17 +388,22 @@ def check_cycle_reasonableness(
                 "仪器名称": instrument_name,
                 "依据": "通用计量常规要求 (无特定规程匹配)",
                 "建议校准周期": default_cycle,
-                "来源": "默认标准(兜底)"
+                "来源": "默认标准(兜底)",
+                "policy_fallback": True
             }]
 
             llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
                                                default_entry)
+            llm_result["policy_fallback"] = True
 
             if llm_result.get("find", 0) == 1:
                 all_db_entries.extend(default_entry)
             else:
                 llm_result["find"] = 1
                 all_db_entries.extend(default_entry)
+
+            # Phase 5: retrieval traceability for policy fallback
+            llm_result["_retrieval_code"] = "POLICY_FALLBACK"
 
         llm_results.append(llm_result)
 
@@ -401,16 +429,46 @@ def check_cycle_reasonableness(
     report.add_section(f"**型号：** {model_name}")
     report.add_section(f"**校准依据：** {', '.join(criterion_list)}")
     report.add_section(f"**证书记录周期：** {report_cycle}")
+    report.add_section(f"**知识库版本：** {cfg.sync_kb_version}")
     report.add_section("")
     report.add_section("## [参考] 参考标准来源")
     report.add_section("")
-    report.add_section("| 序号 | 仪器/依据 | 建议校准周期 | 数据来源 |")
-    report.add_section("| ---- | ---------- | ---------------- | ---------- |")
+    report.add_section("| 序号 | 仪器/依据 | 建议校准周期 | 数据来源 | 距离 |")
+    report.add_section("| ---- | ---------- | ---------------- | ---------- | ---- |")
 
     for idx, rec in enumerate(merged_entries, 1):
+        source_display = rec['来源']
+        if rec.get('policy_fallback'):
+            source_display = f"{source_display} **[政策兜底]**"
+        dist = rec.get("距离")
+        dist_str = f"{dist:.4f}" if dist is not None else "—"
         report.add_section(
-            f"| {idx} | {rec['仪器名称']} / {rec['依据']} | {rec['建议校准周期']} | {rec['来源']} |"
+            f"| {idx} | {rec['仪器名称']} / {rec['依据']} | {rec['建议校准周期']} | {source_display} | {dist_str} |"
         )
+
+    # Phase 5: 检索追溯信息（诊断码 + 降级 + 来源）
+    retrieval_diags = set()
+    for r in llm_results:
+        code = r.get("_retrieval_code", "N/A")
+        fb = r.get("_retrieval_fallback", False)
+        col = r.get("_retrieval_collection", "N/A")
+        db = r.get("_retrieval_db_dir", "N/A")
+        retrieval_diags.add(f"诊断码={code}, 降级={fb}, 来源={col} @ {db}")
+    for info in retrieval_diags:
+        report.add_section(f"> 周期库检索: {info}")
+    report.add_section("")
+
+    # Phase 2: 报告检索诊断信息（系统异常等）
+    diag_errors = []
+    for r in llm_results:
+        if r.get("_huawei_error"):
+            diag_errors.append(f"- 华为库检索异常: {r['_huawei_error']}")
+        if r.get("_general_error"):
+            diag_errors.append(f"- 通用库检索异常: {r['_general_error']}")
+    if diag_errors:
+        report.add_section("\n> **⚠️ 检索诊断信息**\n")
+        for err in diag_errors:
+            report.add_section(f"> {err}\n")
 
     report.add_section("\n## [智能] 智能核验结论\n")
 
@@ -421,9 +479,14 @@ def check_cycle_reasonableness(
         for i, r in enumerate(matched_results, 1):
             reason = r.get("reason", "").strip()
             table = r.get("table", "").strip()
+            is_fallback = r.get("policy_fallback", False)
+            status_tag = " **[REVIEW / 政策兜底]**" if is_fallback else ""
 
-            report.add_section(f"### [完成] 核验项 {i}\n")
+            report.add_section(f"### [完成] 核验项 {i}{status_tag}\n")
             report.add_section(f"> **分析说明：** {reason}\n")
+            if is_fallback:
+                report.add_section("> ⚠️ **注意：** 当前使用的为默认政策兜底值，"
+                                   "非知识库精确匹配，建议人工复核确认。\n")
             if table:
                 report.add_section("\n" + table + "\n")
             else:

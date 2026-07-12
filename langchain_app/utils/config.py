@@ -94,6 +94,12 @@ class AppConfig:
     kb_capability_auditor_max_items: int = 2
     llm_suspicion_min_signals: int = 2
 
+    # === 增量同步配置 ===
+    sync_enabled: bool = False
+    sync_collection_prefix: str = "_staging_"
+    sync_kb_version: str = "1.0"
+    sync_max_deletion_ratio: float = 0.3
+
     @classmethod
     def from_env(cls) -> "AppConfig":
         """从环境变量加载配置"""
@@ -138,6 +144,12 @@ class AppConfig:
             kb_capability_auditor_mode=_env_str("KB_CAPABILITY_AUDITOR_MODE", "shadow"),
             kb_capability_auditor_max_items=_env_int("KB_CAPABILITY_AUDITOR_MAX_ITEMS", 2),
             llm_suspicion_min_signals=_env_int("LLM_SUSPICION_MIN_SIGNALS", 2),
+
+            # === 增量同步配置 ===
+            sync_enabled=_env_bool("SYNC_ENABLED", False),
+            sync_collection_prefix=_env_str("SYNC_COLLECTION_PREFIX", "_staging_"),
+            sync_kb_version=_env_str("SYNC_KB_VERSION", "1.0"),
+            sync_max_deletion_ratio=_env_float("SYNC_MAX_DELETION_RATIO", 0.3),
         )
 
     @classmethod
@@ -246,6 +258,20 @@ class AppConfig:
                     _get("llm_suspicion_min_signals", 2),
                 )
             ),
+
+            # === 增量同步配置 ===
+            sync_enabled=_coerce_bool(
+                _get("SYNC_ENABLED", _get("sync_enabled", False)), False
+            ),
+            sync_collection_prefix=str(
+                _get("SYNC_COLLECTION_PREFIX", _get("sync_collection_prefix", "_staging_"))
+            ),
+            sync_kb_version=str(
+                _get("SYNC_KB_VERSION", _get("sync_kb_version", "1.0"))
+            ),
+            sync_max_deletion_ratio=float(
+                _get("SYNC_MAX_DELETION_RATIO", _get("sync_max_deletion_ratio", 0.3))
+            ),
         )
 
     def ensure_directories(self) -> "AppConfig":
@@ -325,6 +351,10 @@ class AppConfig:
             KB_CAPABILITY_AUDITOR_MODE=self.kb_capability_auditor_mode,
             KB_CAPABILITY_AUDITOR_MAX_ITEMS=self.kb_capability_auditor_max_items,
             LLM_SUSPICION_MIN_SIGNALS=self.llm_suspicion_min_signals,
+            SYNC_ENABLED=self.sync_enabled,
+            SYNC_COLLECTION_PREFIX=self.sync_collection_prefix,
+            SYNC_KB_VERSION=self.sync_kb_version,
+            SYNC_MAX_DELETION_RATIO=self.sync_max_deletion_ratio,
         )
 
 

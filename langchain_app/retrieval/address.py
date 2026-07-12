@@ -7,6 +7,12 @@
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
+from langchain_app.retrieval.types import (
+    Diagnostic,
+    DiagnosticCode,
+    RetrievalResponse,
+    response_from_documents,
+)
 
 
 class AddressRetrievalService:
@@ -38,7 +44,7 @@ class AddressRetrievalService:
         self,
         address_text: str,
         k: int = 5,
-    ) -> List[Document]:
+    ) -> RetrievalResponse:
         """
         搜索校准地点
 
@@ -47,9 +53,29 @@ class AddressRetrievalService:
             k: 返回结果数量
 
         Returns:
-            List[Document]: 检索结果
+            RetrievalResponse: 检索结果（含诊断码）
         """
-        return self.db.similarity_search(address_text, k)
+        query = str(address_text)
+
+        try:
+            docs = self.db.similarity_search(query, k)
+            if docs:
+                diagnostic = Diagnostic(code=DiagnosticCode.OK)
+            else:
+                diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
+                                        message="未匹配到校准地点记录")
+        except Exception as e:
+            docs = []
+            diagnostic = Diagnostic(code=DiagnosticCode.UNEXPECTED_ERROR,
+                                    message=str(e))
+
+        return response_from_documents(
+            query, docs,
+            db_dir=self.db_dir,
+            collection=self.collection_name,
+            topk=k,
+            diagnostic=diagnostic,
+        )
 
     def search_with_score(
         self,
@@ -98,7 +124,7 @@ def search_address_by_text(
     address_text: str,
     config,
     k: int = 5
-) -> List[Document]:
+) -> RetrievalResponse:
     """
     根据地址文本搜索校准地点
 
@@ -108,7 +134,7 @@ def search_address_by_text(
         k: 返回结果数量
 
     Returns:
-        List[Document]: 检索结果
+        RetrievalResponse: 检索结果（含诊断码）
     """
     service = create_address_retrieval_service(config)
     return service.search_addresses(address_text, k)

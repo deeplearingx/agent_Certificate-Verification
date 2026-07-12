@@ -7,6 +7,12 @@ CNAS 校准数据库检索服务
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
+from langchain_app.retrieval.types import (
+    Diagnostic,
+    DiagnosticCode,
+    RetrievalResponse,
+    response_from_documents,
+)
 
 
 class CnasRetrievalService:
@@ -41,7 +47,7 @@ class CnasRetrievalService:
         query: str,
         k: int = 5,
         filter_condition: Optional[Dict[str, Any]] = None
-    ) -> List[Document]:
+    ) -> RetrievalResponse:
         """
         搜索校准数据
 
@@ -51,9 +57,27 @@ class CnasRetrievalService:
             filter_condition: 过滤条件
 
         Returns:
-            List[Document]: 检索结果
+            RetrievalResponse: 检索结果（含诊断码）
         """
-        return self.db.similarity_search(query, k, filter_condition)
+        try:
+            docs = self.db.similarity_search(query, k, filter_condition)
+            if docs:
+                diagnostic = Diagnostic(code=DiagnosticCode.OK)
+            else:
+                diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
+                                        message="未匹配到校准数据记录")
+        except Exception as e:
+            docs = []
+            diagnostic = Diagnostic(code=DiagnosticCode.UNEXPECTED_ERROR,
+                                    message=str(e))
+
+        return response_from_documents(
+            query, docs,
+            db_dir=self.db_dir,
+            collection=self.collection_name,
+            topk=k,
+            diagnostic=diagnostic,
+        )
 
     def search_with_score(
         self,
@@ -81,7 +105,7 @@ class CnasRetrievalService:
         query: str,
         k: int = 5,
         filter_condition: Optional[Dict[str, Any]] = None
-    ) -> List[Document]:
+    ) -> RetrievalResponse:
         """兼容旧接口名。"""
         return self.search_calibration_data(query, k, filter_condition)
 
@@ -112,7 +136,7 @@ def search_calibration_by_criterion(
     criterion: str,
     config,
     k: int = 3
-) -> List[Document]:
+) -> RetrievalResponse:
     """
     根据校准依据搜索校准数据
 
@@ -122,7 +146,7 @@ def search_calibration_by_criterion(
         k: 返回结果数量
 
     Returns:
-        List[Document]: 检索结果
+        RetrievalResponse: 检索结果（含诊断码）
     """
     service = create_cnas_retrieval_service(config)
     return service.search_calibration_data(criterion, k)

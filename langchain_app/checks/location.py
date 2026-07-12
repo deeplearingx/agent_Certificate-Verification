@@ -26,6 +26,7 @@ from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import AddressRetrievalService, create_address_retrieval_service
 from langchain_app.retrieval import CnasRetrievalService, create_cnas_retrieval_service
+from langchain_app.retrieval.types import DiagnosticCode
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
 
 
@@ -184,11 +185,28 @@ def search_instruments_by_basis_code(
     last_res = None
     used_where = None
 
-    search_results = cnas_service.search_calibration_data(query_text)
+    cnas_response = cnas_service.search_calibration_data(query_text)
+
+    diag = cnas_response.diagnostic
+    if diag.code.is_system_error:
+        return {
+            "basis": basis,
+            "basis_norm": basis_norm,
+            "used_where_contains": None,
+            "hits_total": 0,
+            "instruments": [],
+            "_error": True,
+            "_error_code": diag.code.value,
+            "_error_message": diag.message,
+            "_diagnostic_code": diag.code.value,
+            "_fallback_used": diag.fallback_used,
+            "_db_dir": cnas_response.db_dir,
+            "_collection": cnas_response.collection,
+        }
 
     raw_hits: List[Dict[str, Any]] = []
-    for doc in search_results:
-        metadata = doc.metadata
+    for hit in cnas_response:
+        metadata = hit.metadata
         fc = metadata.get("校准依据", "未知规程")
         if norm_code(fc) != basis_norm:
             continue
@@ -197,7 +215,7 @@ def search_instruments_by_basis_code(
             "instrument_name": inst,
             "has_star": has_star_mark(inst),
             "file_code": fc,
-            "distance": doc.metadata.get("distance", 0.0),
+            "distance": hit.metadata.get("distance", 0.0),
             "kb_basis_text": metadata.get("校准依据"),
         })
 
@@ -220,25 +238,40 @@ def search_instruments_by_basis_code(
         "used_where_contains": used_where,
         "hits_total": len(raw_hits),
         "instruments": instruments,
+        "_diagnostic_code": diag.code.value,
+        "_fallback_used": diag.fallback_used,
+        "_db_dir": cnas_response.db_dir,
+        "_collection": cnas_response.collection,
     }
 
 
-def search_address_in_db(cfg: AppConfig, location_text: str, topk: int = 5) -> List[Dict[str, Any]]:
-    """地址库检索"""
+def search_address_in_db(cfg: AppConfig, location_text: str, topk: int = 5) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """地址库检索，返回 (hits, addr_diagnostic_info)"""
     address_service = create_address_retrieval_service(cfg)
-    search_results = address_service.search_addresses(location_text, topk)
+    addr_response = address_service.search_addresses(location_text, topk)
+
+    diag = addr_response.diagnostic
+    addr_diag = {
+        "_diagnostic_code": diag.code.value,
+        "_fallback_used": diag.fallback_used,
+        "_db_dir": addr_response.db_dir,
+        "_collection": addr_response.collection,
+    }
+
+    if diag.code.is_system_error:
+        return [{"_error": True, "_error_code": diag.code.value, "_error_message": diag.message}], addr_diag
 
     out = []
-    for doc in search_results:
-        metadata = doc.metadata
+    for hit in addr_response:
+        metadata = hit.metadata
         out.append({
             "校准地址": metadata.get("校准地址", ""),
             "专业室": metadata.get("专业室", ""),
             "序号": metadata.get("序号", ""),
-            "distance": doc.metadata.get("distance", 0.0),
-            "doc": doc.page_content,
+            "distance": hit.distance,
+            "doc": hit.page_content,
         })
-    return out
+    return out, addr_diag
 
 
 # ========== 核验逻辑 ==========
@@ -249,6 +282,7 @@ def verify_calibration_location(
     has_star: bool,
     topk: int = 5,
     llm_client: Optional[LLMClient] = None,
+    _preloaded_hits: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """校准地点核验（按*号分流）"""
     loc = (location_text or "").strip()
@@ -267,7 +301,27 @@ def verify_calibration_location(
             "db_hits": [],
         }
 
-    hits = search_address_in_db(cfg, loc, topk=topk)
+    if _preloaded_hits is not None:
+        hits = _preloaded_hits
+    else:
+        hits, _ = search_address_in_db(cfg, loc, topk=topk)
+
+    # Phase 2: 地址检索系统异常 → ERROR
+    if hits and hits[0].get("_error"):
+        return {
+            "status": "ERROR",
+            "reason": f"地址库检索异常 [{hits[0]['_error_code']}]: {hits[0]['_error_message']}",
+            "has_star": has_star,
+            "matched_db": False,
+            "contains_hit": False,
+            "contains_addr": None,
+            "best_dist": None,
+            "threshold": None,
+            "specificity_source": None,
+            "specificity_detail": None,
+            "db_hits": [],
+        }
+
     best = hits[0] if hits else None
     best_dist = best["distance"] if best else None
 
@@ -429,6 +483,14 @@ def render_cnas_instrument_table(basis_details: List[Dict[str, Any]]) -> str:
     lines: List[str] = []
     lines.append("## CNAS 仪器检索明细（用于*号判定）")
 
+    # Phase 2: 检查 CNAS 检索是否有系统异常
+    errors = [out for out in basis_details if out.get("_error")]
+    if errors:
+        for err in errors:
+            lines.append(f"> **ERROR:** CNAS 知识库检索异常 [{err['_error_code']}] — {err['_error_message']}")
+        lines.append("- *号最终判定：**False**（CNAS 检索异常，无法判定*号，默认 False）")
+        return "\n".join(lines)
+
     flat: List[Dict[str, Any]] = []
     for out in basis_details:
         basis = out.get("basis", "N/A")
@@ -497,7 +559,12 @@ def check_location(
         )
         basis_details.append(out)
 
-    has_star = any(any(it["has_star"] for it in out["instruments"]) for out in basis_details)
+    # Phase 2: has_star 判定跳过 CNAS 检索异常的条目
+    has_star = any(
+        it["has_star"]
+        for out in basis_details if not out.get("_error")
+        for it in out["instruments"]
+    )
 
     client = llm_client
     if client is None and cfg.use_llm_location_check:
@@ -506,48 +573,74 @@ def check_location(
         except Exception:
             client = None
 
+    # Phase 5: do address retrieval at check_location level for traceability
+    addr_hits, addr_diag = search_address_in_db(cfg, location_text, topk=5)
     loc_res = verify_calibration_location(
         cfg=cfg,
         location_text=location_text,
         has_star=has_star,
         topk=5,
         llm_client=client,
+        _preloaded_hits=addr_hits,
     )
 
     # ============ 报告输出 ============
+    report_header = "## [完成] 校准地点核验报告"
+    if loc_res['status'] == 'ERROR':
+        report_header = "## [异常] 校准地点核验报告"
     report = VerificationReport()
-    report.add_section("## [完成] 校准地点核验报告")
+    report.add_section(report_header)
     report.add_section(f"- JSON: {Path(json_file).name}")
     report.add_section(f"- 仪器(证书): {instrument_in_json}")
     report.add_section(f"- 校准地点(证书): {location_text}")
     report.add_section(f"- 是否带*(来自CNAS库): {has_star}")
+    report.add_section(f"- **知识库版本:** {cfg.sync_kb_version}")
     report.add_section("")
 
     report.add_section(render_cnas_instrument_table(basis_details))
+    # Phase 5: CNAS 检索追溯信息
+    cnas_diag_info = set()
+    for bd in basis_details:
+        code = bd.get("_diagnostic_code", "N/A")
+        fb = bd.get("_fallback_used", False)
+        db = bd.get("_db_dir", "N/A")
+        col = bd.get("_collection", "N/A")
+        cnas_diag_info.add(f"诊断码={code}, 降级={fb}, 来源={col} @ {db}")
+    for info in cnas_diag_info:
+        report.add_section(f"> CNAS 检索: {info}")
+    report.add_section("")
+
+    # Phase 5: 地址检索追溯信息
+    report.add_section(f"> 地址检索: 诊断码={addr_diag.get('_diagnostic_code', 'N/A')} | "
+                       f"降级={addr_diag.get('_fallback_used', False)} | "
+                       f"来源={addr_diag.get('_collection', 'N/A')} @ {addr_diag.get('_db_dir', 'N/A')}")
     report.add_section("")
 
     report.add_section("### 结论")
     report.add_section(f"- 判定: **{loc_res['status']}**")
     report.add_section(f"- 说明: {loc_res['reason']}")
-    report.add_section(f"- matched_db: {loc_res.get('matched_db')}")
-    report.add_section(f"- contains_hit: {loc_res.get('contains_hit')} | contains_addr: {loc_res.get('contains_addr')}")
-    report.add_section(f"- best_dist: {loc_res.get('best_dist')} | threshold: {loc_res.get('threshold')}")
-    report.add_section(f"- 具体性判定来源: {loc_res.get('specificity_source', 'N/A')}")
-    if loc_res.get("specificity_source") == "llm":
-        detail = loc_res.get("specificity_detail") or {}
-        report.add_section(
-            f"- LLM判定: is_specific={detail.get('is_specific')} | "
-            f"signals={detail.get('signals')} | reason={detail.get('reason')}"
-        )
 
-    report.add_section("")
-    report.add_section("### 地址库 Top 命中")
-    report.add_section("| Top | distance | 序号 | 专业室 | 校准地址 |")
-    report.add_section("| --- | --- | --- | --- | --- |")
-    for i, h in enumerate(loc_res.get("db_hits", [])[:5], 1):
-        dist = h.get("distance")
-        dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else "N/A"
-        report.add_section(f"| {i} | {dist_str} | {h.get('序号','')} | {h.get('专业室','')} | {h.get('校准地址','')} |")
+    # ERROR 状态不显示后续明细字段
+    if loc_res['status'] != 'ERROR':
+        report.add_section(f"- matched_db: {loc_res.get('matched_db')}")
+        report.add_section(f"- contains_hit: {loc_res.get('contains_hit')} | contains_addr: {loc_res.get('contains_addr')}")
+        report.add_section(f"- best_dist: {loc_res.get('best_dist')} | threshold: {loc_res.get('threshold')}")
+        report.add_section(f"- 具体性判定来源: {loc_res.get('specificity_source', 'N/A')}")
+        if loc_res.get("specificity_source") == "llm":
+            detail = loc_res.get("specificity_detail") or {}
+            report.add_section(
+                f"- LLM判定: is_specific={detail.get('is_specific')} | "
+                f"signals={detail.get('signals')} | reason={detail.get('reason')}"
+            )
+
+        report.add_section("")
+        report.add_section("### 地址库 Top 命中")
+        report.add_section("| Top | distance | 序号 | 专业室 | 校准地址 |")
+        report.add_section("| --- | --- | --- | --- | --- |")
+        for i, h in enumerate(loc_res.get("db_hits", [])[:5], 1):
+            dist = h.get("distance")
+            dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else "N/A"
+            report.add_section(f"| {i} | {dist_str} | {h.get('序号','')} | {h.get('专业室','')} | {h.get('校准地址','')} |")
 
     return report.render()
 
