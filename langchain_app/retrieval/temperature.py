@@ -7,6 +7,12 @@
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
+from langchain_app.retrieval.types import (
+    Diagnostic,
+    DiagnosticCode,
+    RetrievalResponse,
+    response_from_documents,
+)
 
 
 class TemperatureRetrievalService:
@@ -39,7 +45,7 @@ class TemperatureRetrievalService:
         instrument_name: str,
         criterion: Optional[str] = None,
         k: int = 5,
-    ) -> List[Document]:
+    ) -> RetrievalResponse:
         """
         搜索温度条件要求
 
@@ -49,13 +55,31 @@ class TemperatureRetrievalService:
             k: 返回结果数量
 
         Returns:
-            List[Document]: 检索结果
+            RetrievalResponse: 检索结果（含诊断码）
         """
         query = instrument_name
         if criterion:
             query = f"{instrument_name} {criterion}"
 
-        return self.db.similarity_search(query, k)
+        try:
+            docs = self.db.similarity_search(query, k)
+            if docs:
+                diagnostic = Diagnostic(code=DiagnosticCode.OK)
+            else:
+                diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
+                                        message="未匹配到温度要求记录")
+        except Exception as e:
+            docs = []
+            diagnostic = Diagnostic(code=DiagnosticCode.UNEXPECTED_ERROR,
+                                    message=str(e))
+
+        return response_from_documents(
+            query, docs,
+            db_dir=self.db_dir,
+            collection=self.collection_name,
+            topk=k,
+            diagnostic=diagnostic,
+        )
 
     def search_with_score(
         self,
@@ -105,7 +129,7 @@ def search_temperature_by_instrument(
     criterion: Optional[str],
     config,
     k: int = 5
-) -> List[Document]:
+) -> RetrievalResponse:
     """
     根据仪器名称搜索温度条件
 
@@ -116,7 +140,7 @@ def search_temperature_by_instrument(
         k: 返回结果数量
 
     Returns:
-        List[Document]: 检索结果
+        RetrievalResponse: 检索结果（含诊断码）
     """
     service = create_temperature_retrieval_service(config)
     return service.search_temperature_requirements(instrument_name, criterion, k)

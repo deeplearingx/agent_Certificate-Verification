@@ -427,4 +427,3 @@ RAG 组返回结果应包含：
 - 核验组改 PASS/FAIL/REVIEW/ERROR 规则前，补对应测试或样例。
 - 不按人员拆代码目录，继续按 `services/`、`retrieval/`、`checks/`、`graph/` 分层维护。
 - 根目录保留启动入口和兼容入口，业务代码优先放入 `langchain_app/`。
-

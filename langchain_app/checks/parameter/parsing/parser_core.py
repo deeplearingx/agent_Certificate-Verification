@@ -28,10 +28,8 @@ UNIT_MULTIPLIERS = {
     'm': 1e-3, 'u': 1e-6, 'μ': 1e-6, 'n': 1e-9, 'p': 1e-12 # 电压/时间等
 }
 
-# ✅ 长度单位白名单：为了可读性，保留 nm/um/mm/pm 作为原单位，不按前缀换算成 m
-ATOMIC_LENGTH_UNITS = {
-    "pm", "nm", "um", "μm", "mm", "cm"  # 你需要哪些就留哪些
-}
+# 兼容旧导入。长度单位现已统一换算到米，不再跳过倍率换算。
+ATOMIC_LENGTH_UNITS: set[str] = set()
 
 CANONICAL_UNIT_MAP = {
     "thz": "THz",
@@ -71,8 +69,19 @@ CANONICAL_UNIT_MAP = {
     "dbc/hz": "dBc/Hz",
     "dbm": "dBm",
     "dbmv": "dBmV",
+    "w": "W",
+    "uw": "uW",
+    "ω": "Ω",
+    "ohm": "Ω",
+    "kohm": "kΩ",
+    "mohm": "MΩ",
+    "f": "F",
+    "uf": "uF",
+    "nf": "nF",
+    "pf": "pF",
     "deg": "deg",
     "°": "°",
+    "%": "%",
 }
 
 EXACT_UNIT_MULTIPLIERS = {
@@ -113,14 +122,29 @@ EXACT_UNIT_MULTIPLIERS = {
     "dBc/Hz": 1.0,
     "dBm": 1.0,
     "dBmV": 1.0,
+    "W": 1.0,
+    "kW": 1e3,
+    "MW": 1e6,
+    "GW": 1e9,
+    "mW": 1e-3,
+    "uW": 1e-6,
+    "Ω": 1.0,
+    "kΩ": 1e3,
+    "MΩ": 1e6,
+    "F": 1.0,
+    "uF": 1e-6,
+    "nF": 1e-9,
+    "pF": 1e-12,
     "deg": 1.0,
     "°": 1.0,
+    "%": 1e-2,
 }
 
 VALUE_TOKEN_PATTERN = re.compile(
     r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*"
     r"(dBc/Hz|dBc|dBmV|dBm|dB|%|°|deg|THz|GHz|MHz|kHz|Hz|"
     r"kV|mV|uV|μV|µV|V|mA|uA|μA|µA|A|"
+    r"GW|MW|kW|mW|uW|μW|µW|W|MΩ|kΩ|Ω|Mohm|kohm|ohm|F|uF|μF|µF|nF|pF|"
     r"m/s(?:\^?[23]|[²³虏鲁])?|pm|nm|um|μm|µm|mm|cm|ms|min|us|μs|µs|ns|ps|h|s/d|s/m|s|"
     r"m(?:\^?[23]|[²³虏鲁])?)?",
     flags=re.IGNORECASE,
@@ -207,6 +231,14 @@ def _normalize_unit_text(unit: str) -> str:
     u = u.replace("²", "2").replace("³", "3").replace("^2", "2").replace("^3", "3")
     u = u.replace("虏", "2").replace("鲁", "3")
 
+    # 功率/电阻单位存在大小写语义，必须在 lower() 之前处理。
+    case_sensitive = {
+        "W", "kW", "MW", "GW", "mW", "uW",
+        "Ω", "kΩ", "MΩ", "F", "uF", "nF", "pF",
+    }
+    if u in case_sensitive:
+        return u
+
     lowered = u.lower()
     return CANONICAL_UNIT_MAP.get(lowered, u)
 
@@ -229,6 +261,65 @@ def _unit_multiplier_from_text(unit: str) -> float:
         return UNIT_MULTIPLIERS[u[0]]
 
     return 1.0
+
+
+UNIT_DIMENSIONS = {
+    "THz": "frequency", "GHz": "frequency", "MHz": "frequency", "kHz": "frequency", "Hz": "frequency",
+    "kV": "voltage", "V": "voltage", "mV": "voltage", "uV": "voltage", "dBmV": "voltage_log",
+    "A": "current", "mA": "current", "uA": "current",
+    "W": "power", "kW": "power", "MW": "power", "GW": "power", "mW": "power", "uW": "power", "dBm": "power_log",
+    "Ω": "resistance", "kΩ": "resistance", "MΩ": "resistance",
+    "F": "capacitance", "uF": "capacitance", "nF": "capacitance", "pF": "capacitance",
+    "s": "time", "ms": "time", "us": "time", "ns": "time", "ps": "time", "min": "time", "h": "time",
+    "s/d": "rate", "s/m": "rate",
+    "m": "length", "cm": "length", "mm": "length", "um": "length", "nm": "length", "pm": "length",
+    "m2": "area", "m3": "volume", "m/s": "speed", "m/s2": "acceleration", "m/s3": "jerk",
+    "dB": "log_ratio", "dBc": "log_ratio", "dBc/Hz": "log_spectral_density",
+    "deg": "angle", "°": "angle",
+    "%": "ratio",
+}
+
+
+def extract_unit_token(text: str) -> str:
+    """提取并规范化第一个受支持的显式单位。"""
+    if not text:
+        return ""
+    raw = str(text)
+    match = VALUE_TOKEN_PATTERN.search(raw)
+    if not match or not match.group(2):
+        return ""
+    # 防止把 mysteryUnit 的首字母 m 误识别成“米”。
+    trailing = raw[match.end():].strip()
+    if trailing and re.match(r"^[A-Za-zΩμµ]", trailing):
+        return ""
+    return _normalize_unit_text(match.group(2))
+
+
+def unit_dimension(unit: str) -> str:
+    return UNIT_DIMENSIONS.get(_normalize_unit_text(unit), "unknown")
+
+
+def units_compatible(left_unit: str, right_unit: str) -> bool:
+    """判断两个单位能否在不丢失物理含义的情况下比较。"""
+    left = unit_dimension(left_unit)
+    right = unit_dimension(right_unit)
+    if "unknown" in {left, right}:
+        return False
+    if left == right:
+        return True
+    return {left, right} in ({"power", "power_log"}, {"voltage", "voltage_log"})
+
+
+def convert_level_to_base(value: float, unit: str) -> Optional[float]:
+    """将线性/对数功率或电压电平转换为 W/V；其他单位返回 None。"""
+    canonical = _normalize_unit_text(unit)
+    if canonical == "dBm":
+        return math.pow(10.0, value / 10.0) / 1000.0
+    if canonical == "dBmV":
+        return math.pow(10.0, value / 20.0) / 1000.0
+    if unit_dimension(canonical) in {"power", "voltage"}:
+        return value * EXACT_UNIT_MULTIPLIERS[canonical]
+    return None
 
 
 def _extract_value_token(text: str) -> Optional[str]:
@@ -447,16 +538,20 @@ def parse_value_with_unit(val_str, base_val=None, keep_sign: bool = False):
     if num is None:
         return None, "missing"
 
-    # 3) 单位倍率（避免把 m/s、m、dBc/Hz 等误当成前缀缩放）
+    # 3) 单位倍率。所有线性工程单位统一换算到基础单位；
+    # 未识别的显式单位不再静默按倍率 1 处理。
     multiplier = 1.0
     if not has_percent:
-        unit_part = re.sub(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", "", s).strip()
-        if unit_part:
-            unit_part_norm = _normalize_unit_text(unit_part)
-            if unit_part_norm in ATOMIC_LENGTH_UNITS:
-                multiplier = 1.0
-            else:
-                multiplier = _unit_multiplier_from_text(unit_part_norm)
+        unit_part_norm = extract_unit_token(s)
+        if unit_part_norm:
+            multiplier = _unit_multiplier_from_text(unit_part_norm)
+        elif sci_val is None:
+            unknown_suffix = re.search(
+                r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?\s*([A-Za-zΩμµ°][A-Za-z0-9Ωμµ°/^²³-]*)\s*$",
+                s,
+            )
+            if unknown_suffix:
+                return None, f"unknown_unit:{unknown_suffix.group(1)}"
 
 
     signed_val = num * multiplier

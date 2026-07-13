@@ -7,6 +7,12 @@
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
+from langchain_app.retrieval.types import (
+    Diagnostic,
+    DiagnosticCode,
+    RetrievalResponse,
+    response_from_documents,
+)
 
 
 class CycleRetrievalService:
@@ -47,7 +53,7 @@ class CycleRetrievalService:
         self,
         instrument_name: str,
         k: int = 5
-    ) -> List[Document]:
+    ) -> RetrievalResponse:
         """
         搜索通用校准周期
 
@@ -56,18 +62,60 @@ class CycleRetrievalService:
             k: 返回结果数量
 
         Returns:
-            List[Document]: 检索结果
+            RetrievalResponse: 检索结果（含诊断码）
         """
+        query = str(instrument_name)
+
         try:
-            return self.general_db.similarity_search(instrument_name, k)
-        except Exception:
-            return self._search_with_fallback(self.general_db_dir, ["general_cycle_data", "general_cycle"], instrument_name, k)
+            docs = self.general_db.similarity_search(query, k)
+        except Exception as exc:
+            docs = self._search_with_fallback(
+                self.general_db_dir,
+                ["general_cycle_data", "general_cycle"],
+                query, k,
+            )
+            if docs:
+                return response_from_documents(
+                    query, docs,
+                    db_dir=self.general_db_dir,
+                    collection=self.general_collection_name,
+                    topk=k,
+                    diagnostic=Diagnostic(
+                        code=DiagnosticCode.OK,
+                        message=f"向量搜索异常，已降级为词法匹配: {exc}",
+                        fallback_used=True,
+                    ),
+                )
+            return response_from_documents(
+                query, [],
+                db_dir=self.general_db_dir,
+                collection=self.general_collection_name,
+                topk=k,
+                diagnostic=Diagnostic(
+                    code=DiagnosticCode.UNEXPECTED_ERROR,
+                    message=f"向量搜索和词法降级均失败: {exc}",
+                ),
+            )
+
+        if docs:
+            diagnostic = Diagnostic(code=DiagnosticCode.OK)
+        else:
+            diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
+                                    message="未匹配到通用周期记录")
+
+        return response_from_documents(
+            query, docs,
+            db_dir=self.general_db_dir,
+            collection=self.general_collection_name,
+            topk=k,
+            diagnostic=diagnostic,
+        )
 
     def search_huawei_cycle(
         self,
         instrument_name: str,
         k: int = 5
-    ) -> List[Document]:
+    ) -> RetrievalResponse:
         """
         搜索华为特定校准周期
 
@@ -76,19 +124,61 @@ class CycleRetrievalService:
             k: 返回结果数量
 
         Returns:
-            List[Document]: 检索结果
+            RetrievalResponse: 检索结果（含诊断码）
         """
+        query = str(instrument_name)
+
         try:
-            return self.huawei_db.similarity_search(instrument_name, k)
-        except Exception:
-            return self._search_with_fallback(self.huawei_db_dir, ["huawei_cycle_data", "huawei_cycle"], instrument_name, k)
+            docs = self.huawei_db.similarity_search(query, k)
+        except Exception as exc:
+            docs = self._search_with_fallback(
+                self.huawei_db_dir,
+                ["huawei_cycle_data", "huawei_cycle"],
+                query, k,
+            )
+            if docs:
+                return response_from_documents(
+                    query, docs,
+                    db_dir=self.huawei_db_dir,
+                    collection=self.huawei_collection_name,
+                    topk=k,
+                    diagnostic=Diagnostic(
+                        code=DiagnosticCode.OK,
+                        message=f"向量搜索异常，已降级为词法匹配: {exc}",
+                        fallback_used=True,
+                    ),
+                )
+            return response_from_documents(
+                query, [],
+                db_dir=self.huawei_db_dir,
+                collection=self.huawei_collection_name,
+                topk=k,
+                diagnostic=Diagnostic(
+                    code=DiagnosticCode.UNEXPECTED_ERROR,
+                    message=f"向量搜索和词法降级均失败: {exc}",
+                ),
+            )
+
+        if docs:
+            diagnostic = Diagnostic(code=DiagnosticCode.OK)
+        else:
+            diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
+                                    message="未匹配到华为周期记录")
+
+        return response_from_documents(
+            query, docs,
+            db_dir=self.huawei_db_dir,
+            collection=self.huawei_collection_name,
+            topk=k,
+            diagnostic=diagnostic,
+        )
 
     def search_cycle_requirements(
         self,
         instrument_name: str,
         is_huawei: bool = False,
         k: int = 5
-    ) -> List[Document]:
+    ) -> RetrievalResponse:
         """
         通用搜索接口
 
@@ -98,7 +188,7 @@ class CycleRetrievalService:
             k: 返回结果数量
 
         Returns:
-            List[Document]: 检索结果
+            RetrievalResponse: 检索结果（含诊断码）
         """
         if is_huawei:
             return self.search_huawei_cycle(instrument_name, k)
@@ -191,7 +281,7 @@ def search_cycle_by_instrument(
     is_huawei: bool,
     config,
     k: int = 5
-) -> List[Document]:
+) -> RetrievalResponse:
     """
     根据仪器名称和类型搜索校准周期
 
@@ -202,7 +292,7 @@ def search_cycle_by_instrument(
         k: 返回结果数量
 
     Returns:
-        List[Document]: 检索结果
+        RetrievalResponse: 检索结果（含诊断码）
     """
     service = create_cycle_retrieval_service(config)
     return service.search_cycle_requirements(instrument_name, is_huawei, k)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -387,6 +388,147 @@ def get_task_report(task_id: str) -> ReportResponse:
         report=task["report"],
         report_path=task.get("report_path"),
     )
+
+
+# ── 知识库同步 ────────────────────────────────────────
+
+_KB_CONFIG: dict[str, dict[str, str]] = {
+    "temperature": {
+        "db_dir_env": "TEMPERATURE_DB_DIR",
+        "db_dir_default": "vector_db/temperature",
+        "collection": "temperature_data",
+        "id_column": "id",
+        "text_column": "content",
+        "label": "温度条件",
+    },
+    "address": {
+        "db_dir_env": "ADDRESS_DB_DIR",
+        "db_dir_default": "vector_db/address",
+        "collection": "calibration_address",
+        "id_column": "id",
+        "text_column": "content",
+        "label": "校准地点",
+    },
+    "general_cycle": {
+        "db_dir_env": "GENERAL_CYCLE_DB_DIR",
+        "db_dir_default": "vector_db/general_cycle",
+        "collection": "general_cycle_data",
+        "id_column": "id",
+        "text_column": "content",
+        "label": "通用周期",
+    },
+    "huawei_cycle": {
+        "db_dir_env": "HUAWEI_CYCLE_DB_DIR",
+        "db_dir_default": "vector_db/huawei_cycle",
+        "collection": "huawei_cycle_data",
+        "id_column": "id",
+        "text_column": "content",
+        "label": "华为周期",
+    },
+    "cnas": {
+        "db_dir_env": "CNAS_DB_DIR",
+        "db_dir_default": "vector_db/cnas_calibration",
+        "collection": "calibration_data",
+        "id_column": "id",
+        "text_column": "content",
+        "label": "CNAS 校准能力",
+    },
+}
+
+
+class SyncResponse(BaseModel):
+    success: bool
+    kb_version: str
+    kb_type: str
+    collection: str
+    changes: dict[str, int] = Field(default_factory=dict)
+    validation_warnings: list[str] = Field(default_factory=list)
+    error_message: str = ""
+    duration_seconds: float = 0.0
+    total_after_sync: int = 0
+    needs_rebuild: bool = False
+
+
+@APP.post("/api/v1/knowledge-base/sync", response_model=SyncResponse)
+async def sync_knowledge_base(
+    file: UploadFile = File(...),
+    kb_type: str = Form(...),
+    kb_version: Optional[str] = Form(default=None),
+    sheet_name: str = Form(default="Sheet1"),
+    id_column: Optional[str] = Form(default=None),
+    text_column: Optional[str] = Form(default=None),
+) -> SyncResponse:
+    """上传知识库 Excel 并执行增量同步。"""
+    if kb_type not in _KB_CONFIG:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown kb_type: {kb_type}. Supported: {', '.join(_KB_CONFIG.keys())}",
+        )
+
+    if not file.filename or not file.filename.lower().endswith((".xlsx", ".xls")):
+        raise HTTPException(status_code=400, detail="Only Excel files (.xlsx/.xls) are supported.")
+
+    cfg = _KB_CONFIG[kb_type]
+    resolve_id_column = id_column or cfg["id_column"]
+    resolve_text_column = text_column or cfg["text_column"]
+
+    try:
+        from langchain_app.retrieval.sync.sync_api import SyncResult, build_from_excel, run_sync
+        from langchain_app.utils.config import get_app_config
+
+        config = get_app_config()
+
+        # 解析 db_dir
+        db_dir = os.getenv(cfg["db_dir_env"], str(config.root_dir / cfg["db_dir_default"]))
+
+        # 保存上传文件
+        upload_dir = config.local_pdf_dir / "_kb_uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        upload_path = upload_dir / file.filename
+        upload_path.write_bytes(await file.read())
+
+        # 从 Excel 构建记录
+        records = build_from_excel(
+            str(upload_path),
+            sheet_name=sheet_name,
+            id_column=resolve_id_column,
+            text_column=resolve_text_column,
+        )
+
+        if records is None:
+            raise HTTPException(status_code=400, detail="Failed to parse Excel file.")
+
+        # 执行同步
+        result = run_sync(
+            config,
+            db_dir=db_dir,
+            collection=cfg["collection"],
+            source_records=records,
+            kb_version=kb_version,
+        )
+
+        return SyncResponse(
+            success=result.success,
+            kb_version=result.kb_version,
+            kb_type=kb_type,
+            collection=cfg["collection"],
+            changes={
+                "adds": len(result.changes.adds),
+                "updates": len(result.changes.updates),
+                "deletes": len(result.changes.deletes),
+            }
+            if result.changes
+            else {},
+            validation_warnings=result.validation_warnings,
+            error_message=result.error_message,
+            duration_seconds=result.duration_seconds,
+            total_after_sync=result.total_after_sync,
+            needs_rebuild=result.needs_rebuild,
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 
 app = APP

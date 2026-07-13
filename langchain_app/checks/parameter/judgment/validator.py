@@ -19,6 +19,11 @@ try:
         parse_symmetric_limit,
         parse_single_sided_limit,
         extract_value_token,
+        extract_unit_token,
+        unit_dimension,
+        units_compatible,
+        convert_level_to_base,
+        VALUE_TOKEN_PATTERN,
         parse_unicode_sci_number,
         to_plain_decimal,
     )
@@ -37,6 +42,11 @@ except ImportError:
     parse_single_sided_limit = parser.parse_single_sided_limit
     _parse_frequency_point_list = parser._parse_frequency_point_list
     extract_value_token = parser.extract_value_token
+    extract_unit_token = parser.extract_unit_token
+    unit_dimension = parser.unit_dimension
+    units_compatible = parser.units_compatible
+    convert_level_to_base = parser.convert_level_to_base
+    VALUE_TOKEN_PATTERN = parser.VALUE_TOKEN_PATTERN
     parse_unicode_sci_number = parser.parse_unicode_sci_number
     to_plain_decimal = parser.to_plain_decimal
     _is_power_unit = parser._is_power_unit
@@ -52,6 +62,97 @@ def _is_missing(value: Any) -> bool:
     return False
 
 
+def _explicit_units(text: Any) -> List[str]:
+    units: List[str] = []
+    for match in VALUE_TOKEN_PATTERN.finditer(str(text or "")):
+        unit = extract_unit_token(match.group(0))
+        if unit and unit not in units:
+            units.append(unit)
+    return units
+
+
+def _unit_compatibility_review(measure_val: Any, requirement: Any) -> Optional[Dict[str, Any]]:
+    """在数值比较前阻止跨量纲或未知量纲被静默判定。"""
+    measure_units = _explicit_units(measure_val)
+    requirement_units = _explicit_units(requirement)
+    if not measure_units or not requirement_units:
+        return None
+
+    measure_unit = measure_units[0]
+    compatible = [unit for unit in requirement_units if units_compatible(measure_unit, unit)]
+    if compatible:
+        return None
+
+    return {
+        "status": "REVIEW",
+        "reason": (
+            f"单位量纲不匹配：证书值单位={measure_unit}({unit_dimension(measure_unit)})，"
+            f"要求单位={','.join(requirement_units)}；禁止直接进行数值比较"
+        ),
+        "reason_type": "unit_family_mismatch",
+    }
+
+
+def _parse_level_value_to_base(text: Any, fallback_unit: str = "") -> Optional[Tuple[float, str]]:
+    unit = extract_unit_token(str(text or "")) or fallback_unit
+    if unit_dimension(unit) not in {"power", "power_log", "voltage", "voltage_log"}:
+        return None
+    numeric = parse_unicode_sci_number(str(text or ""))
+    if numeric is None:
+        match = re.search(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?", str(text or ""))
+        if not match:
+            return None
+        numeric = float(match.group(0))
+    base = convert_level_to_base(numeric, unit)
+    if base is None:
+        return None
+    base_dimension = "power" if unit_dimension(unit) in {"power", "power_log"} else "voltage"
+    return base, base_dimension
+
+
+def _verify_cross_scale_level_range(measure_val: Any, range_str: Any) -> Optional[Dict[str, Any]]:
+    """处理 dBm↔W、dBmV↔V 的简单区间比较。"""
+    measure_unit = extract_unit_token(str(measure_val or ""))
+    range_units = _explicit_units(range_str)
+    if not measure_unit or not range_units:
+        return None
+    measure_dim = unit_dimension(measure_unit)
+    range_dims = {unit_dimension(unit) for unit in range_units}
+    compatible_family = (
+        measure_dim in {"power", "power_log"} and range_dims <= {"power", "power_log"}
+    ) or (
+        measure_dim in {"voltage", "voltage_log"} and range_dims <= {"voltage", "voltage_log"}
+    )
+    if not compatible_family:
+        return None
+    if measure_dim == next(iter(range_dims)) and len(range_dims) == 1:
+        return None
+
+    normalized = str(range_str or "").replace("～", "~")
+    parts = [part.strip(" ()[]") for part in normalized.split("~") if part.strip()]
+    if len(parts) != 2:
+        return None
+    shared_unit = extract_unit_token(parts[1]) or extract_unit_token(parts[0])
+    measure = _parse_level_value_to_base(measure_val)
+    lower = _parse_level_value_to_base(parts[0], shared_unit)
+    upper = _parse_level_value_to_base(parts[1], shared_unit)
+    if not measure or not lower or not upper or len({measure[1], lower[1], upper[1]}) != 1:
+        return None
+    low, high = sorted((lower[0], upper[0]))
+    tolerance = max(abs(low), abs(high), 1e-30) * 1e-9
+    ok = low - tolerance <= measure[0] <= high + tolerance
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "reason": (
+            f"跨标度范围核验:{'PASS' if ok else 'FAIL'}({measure_val} 与 {range_str} "
+            f"统一换算为{measure[1]}基础单位后比较)"
+        ),
+        "calc_type": "range",
+        "normalized_value": measure[0],
+        "normalized_range": [low, high],
+    }
+
+
 def extract_primary_unit_token(text: str) -> str:
     """从文本中提取主单位标记（与原始 core/error_verifier.py 完全一致）"""
     if not text:
@@ -63,10 +164,13 @@ def extract_primary_unit_token(text: str) -> str:
         r'(kHz|MHz|GHz|THz|Hz)',
         r'(kV|mV|uV|μV|V)',
         r'(mA|uA|μA|A)',
+        r'(GW|MW|kW|mW|uW|μW|W)',
+        r'(MΩ|kΩ|Ω|Mohm|kohm|ohm)',
+        r'(F|uF|μF|nF|pF)',
         r'(s/d|s/m|ms|us|μs|ns|ps|s)',
-        r'(pm|nm|um|μm|mm|cm|m)',
         r'(m/s|m/s2|m/s3)',
         r'(m2|m3)',
+        r'(pm|nm|um|μm|mm|cm|m)',
         r'(deg|°)',
     ]
 
@@ -622,13 +726,34 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
     try:
         if _is_missing(measure_val) or _is_missing(range_str):
             return json.dumps(
-                {"status": "PASS", "reason": "测量值或范围缺失 -> Skip", "calc_type": "range"},
+                {
+                    "status": "REVIEW",
+                    "reason": "测量值或范围缺失 -> Skip，无法完成范围核验",
+                    "reason_type": "source_field_gap",
+                    "calc_type": "range",
+                },
                 ensure_ascii=False,
             )
 
         direct_selected_payload = _verify_range_with_selected_candidate(measure_val, range_str, selected_candidate)
         if direct_selected_payload is not None:
             return json.dumps(direct_selected_payload, ensure_ascii=False)
+
+        is_compound_power_axis = (
+            selected_candidate is not None
+            and getattr(selected_candidate, "capability_target", None) == "power_accuracy"
+            and getattr(selected_candidate, "condition_axis", None) == "frequency_band"
+            and getattr(selected_candidate, "result_quantity", None) in {"power_value", "power_error"}
+        )
+        if not is_compound_power_axis:
+            unit_review = _unit_compatibility_review(measure_val, range_str)
+            if unit_review is not None:
+                unit_review["calc_type"] = "range"
+                return json.dumps(unit_review, ensure_ascii=False)
+
+            cross_scale_result = _verify_cross_scale_level_range(measure_val, range_str)
+            if cross_scale_result is not None:
+                return json.dumps(cross_scale_result, ensure_ascii=False)
 
         measure_token = extract_value_token(str(measure_val)) or str(measure_val)
         measure_str = str(measure_val)
@@ -690,7 +815,12 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
         m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
         if m_val is None:
             return json.dumps(
-                {"status": "ERROR", "reason": f"无法解析测量值: {measure_val}", "calc_type": "range"},
+                {
+                    "status": "REVIEW",
+                    "reason": f"无法解析测量值或单位: {measure_val}",
+                    "reason_type": "source_field_gap",
+                    "calc_type": "range",
+                },
                 ensure_ascii=False,
             )
 
@@ -789,11 +919,11 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
                     reason = f"单边限值核验:FAIL({measure_token} 不满足 {op}{_fmt_with_unit(thr, range_unit)})"
             else:
                 if re.search(r"\d", str(range_str)):
-                    status = "PASS"
-                    reason = f"范围核验:PASS(按文本范围判断，范围={range_str})"
+                    status = "REVIEW"
+                    reason = f"范围核验:REVIEW(范围含数字但无法可靠解析单位或边界，范围={range_str})"
                 else:
-                    status = "ERROR"
-                    reason = f"无法解析范围: {range_str}"
+                    status = "REVIEW"
+                    reason = f"无法解析范围或单位: {range_str}"
 
         return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
     except Exception as e:
@@ -805,16 +935,29 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
     try:
         if _is_missing(error_val) or _is_missing(limit_val):
             return json.dumps(
-                {"status": "PASS", "reason": "误差或限值缺失 -> Skip", "calc_type": "error"},
+                {
+                    "status": "PASS",
+                    "reason": "误差或限值缺失 -> Skip",
+                    "calc_type": "error",
+                },
                 ensure_ascii=False,
             )
+
+        unit_review = _unit_compatibility_review(error_val, limit_val)
+        if unit_review is not None and "%" not in str(limit_val):
+            unit_review["calc_type"] = "error"
+            return json.dumps(unit_review, ensure_ascii=False)
 
         # 解析误差值，保留符号，避免负阈值被误判
         err_value, _ = parse_value_with_unit(error_val, keep_sign=True)
         if err_value is None:
-            # 尝试解析绝对误差标记
             return json.dumps(
-                {"status": "PASS", "reason": "误差值格式无法解析，默认通过", "calc_type": "error"},
+                {
+                    "status": "REVIEW",
+                    "reason": f"误差值或单位无法解析: {error_val}",
+                    "reason_type": "source_field_gap",
+                    "calc_type": "error",
+                },
                 ensure_ascii=False,
             )
 
@@ -1046,9 +1189,21 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
     try:
         if _is_missing(measure_val) or _is_missing(cert_u) or _is_missing(kb_u):
             return json.dumps(
-                {"status": "PASS", "reason": "测量值或不确定度缺失 -> Skip", "calc_type": "uncertainty"},
+                {
+                    "status": "PASS",
+                    "reason": "测量值或不确定度缺失 -> Skip",
+                    "calc_type": "uncertainty",
+                },
                 ensure_ascii=False,
             )
+
+        cert_relative = "%" in str(cert_u) or "rel" in str(cert_u).lower()
+        kb_relative = "%" in str(kb_u) or "rel" in str(kb_u).lower()
+        if not (cert_relative or kb_relative):
+            unit_review = _unit_compatibility_review(cert_u, kb_u)
+            if unit_review is not None:
+                unit_review["calc_type"] = "uncertainty"
+                return json.dumps(unit_review, ensure_ascii=False)
 
         # 解析测量值
         m_val, _ = parse_value_with_unit(measure_val)

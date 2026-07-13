@@ -194,24 +194,109 @@ class VectorDatabase:
         texts: List[str],
         metadatas: Optional[List[Dict[str, Any]]] = None,
     ) -> List[str]:
-        if self._vector_store is None:
-            raise RuntimeError("Vector store is read-only in persisted collection mode")
-        documents = []
-        for i, text in enumerate(texts):
-            metadata = metadatas[i] if metadatas and i < len(metadatas) else {}
-            documents.append(Document(page_content=text, metadata=metadata))
-        return self._vector_store.add_documents(documents)
+        if self._vector_store is not None:
+            documents = []
+            for i, text in enumerate(texts):
+                metadata = metadatas[i] if metadatas and i < len(metadatas) else {}
+                documents.append(Document(page_content=text, metadata=metadata))
+            return self._vector_store.add_documents(documents)
+        # Persisted mode — use raw Chroma collection
+        collection = self._open_raw_collection()
+        if collection is None:
+            raise RuntimeError("Cannot add documents: no collection available")
+        if metadatas and len(metadatas) != len(texts):
+            metadatas = None
+        # Generate embeddings via the configured model
+        embedding_fn = self._ensure_embedding_function()
+        if embedding_fn is None:
+            raise RuntimeError("Cannot add documents: embedding function unavailable")
+        embeddings = embedding_fn.embed_documents(texts)
+        ids = collection.add(
+            documents=texts,
+            embeddings=embeddings,
+            metadatas=metadatas or [{} for _ in texts],
+        )
+        self._fallback_cache = None  # invalidate cache
+        return ids or []
 
     def add_document(
         self,
         text: str,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
-        if self._vector_store is None:
-            raise RuntimeError("Vector store is read-only in persisted collection mode")
-        doc = Document(page_content=text, metadata=metadata or {})
-        ids = self._vector_store.add_documents([doc])
+        ids = self.add_documents([text], [metadata or {}])
         return ids[0] if ids else ""
+
+    def upsert_documents(
+        self,
+        ids: List[str],
+        texts: List[str],
+        metadatas: Optional[List[Dict[str, Any]]] = None,
+    ) -> None:
+        """Upsert documents by stable IDs. Works in both memory and persisted mode."""
+        if len(ids) != len(texts):
+            raise ValueError(f"ids ({len(ids)}) and texts ({len(texts)}) must have same length")
+        if metadatas is not None and len(metadatas) != len(texts):
+            raise ValueError(f"metadatas length mismatch")
+
+        if self._vector_store is not None:
+            # Memory mode — delete then re-add
+            existing = [i for i in ids if i in getattr(self._vector_store._collection, '_id_to_index', {})]
+            if existing:
+                self._vector_store.delete(ids=existing)
+            documents = []
+            for i, text in enumerate(texts):
+                meta = metadatas[i] if metadatas else {}
+                documents.append(Document(page_content=text, metadata=meta))
+            self._vector_store.add_documents(documents, ids=ids)
+            self._fallback_cache = None
+            return
+
+        # Persisted mode — use raw Chroma upsert
+        collection = self._open_raw_collection()
+        if collection is None:
+            raise RuntimeError("Cannot upsert documents: no collection available")
+        embedding_fn = self._ensure_embedding_function()
+        if embedding_fn is None:
+            raise RuntimeError("Cannot upsert documents: embedding function unavailable")
+        embeddings = embedding_fn.embed_documents(texts)
+        collection.upsert(
+            ids=ids,
+            documents=texts,
+            embeddings=embeddings,
+            metadatas=metadatas or [{} for _ in texts],
+        )
+        self._fallback_cache = None
+
+    def delete_documents(self, ids: List[str]) -> None:
+        if self._vector_store is not None:
+            self._vector_store.delete(ids=ids)
+            return
+        # Persisted mode
+        collection = self._open_raw_collection()
+        if collection is None:
+            raise RuntimeError("Cannot delete documents: no collection available")
+        collection.delete(ids=ids)
+        self._fallback_cache = None
+
+    def invalidate_cache(self) -> None:
+        """Force re-read from Chroma on next fallback search."""
+        self._fallback_cache = None
+
+    def count(self) -> int:
+        """Return document count in the collection. Returns -1 if unavailable."""
+        collection = self._open_raw_collection()
+        if collection is not None:
+            try:
+                return collection.count()
+            except Exception:
+                pass
+        if self._vector_store is not None:
+            try:
+                return self._vector_store._collection.count()
+            except Exception:
+                pass
+        return -1
 
     def _normalize_text(self, text: str) -> str:
         return re.sub(r"\s+", "", (text or "").lower())
@@ -353,10 +438,19 @@ class VectorDatabase:
         }
 
     def clear(self) -> None:
-        if self._vector_store is None:
-            raise RuntimeError("Vector store is read-only in persisted collection mode")
-        collection = self._vector_store._collection
-        collection.delete()
+        if self._vector_store is not None:
+            collection = self._vector_store._collection
+            collection.delete()
+            self._fallback_cache = None
+            return
+        # Persisted mode
+        collection = self._open_raw_collection()
+        if collection is None:
+            raise RuntimeError("Cannot clear: no collection available")
+        all_ids = collection.get(limit=1000000).get("ids", [])
+        if all_ids:
+            collection.delete(ids=all_ids)
+        self._fallback_cache = None
 
     @property
     def vector_store(self):

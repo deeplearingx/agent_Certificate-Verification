@@ -526,7 +526,6 @@ def temperature_answer_handler(query: str, temp_records: List[Dict[str, Any]]):
     # 若没有匹配统计意图，返回 None 表示使用语义检索
     return None
 
-
 # -------------------------
 # 主函数（整合）
 # -------------------------
