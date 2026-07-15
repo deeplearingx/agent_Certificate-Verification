@@ -19,6 +19,54 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 
+# 计算 source_hash 时排除的字段（时间戳变化不应触发重索引）
+HASH_EXCLUDED_FIELDS = frozenset({
+    "source_updated_at",
+    "indexed_at",
+    "kb_version",
+})
+
+# record_id 字段分隔符（确保不会出现在各组成部分中）
+_RECORD_ID_SEP = "||"
+
+
+def generate_record_id(
+    source_type: str,
+    source_file: str,
+    business_key: str,
+) -> str:
+    """按规范生成稳定主键 record_id = source_type + source_file + business_primary_key。
+
+    分隔符使用 '||'（双竖线），避免与业务键中的 "-"、"_"、":" 等冲突。
+
+    Args:
+        source_type: 数据源类型，如 "temperature"、"cnas"、"address"、"cycle"。
+        source_file: 源文件名或标识，如 "temperature_requirements.xlsx"。
+        business_key: 业务主键，如记录 ID 或行号。
+
+    Returns:
+        唯一 record_id 字符串，可用于 Chroma upsert/delete。
+    """
+    # 将 None 或 nan 转为空字符串，避免 "nan" 成为重复 ID
+    if business_key is None or (isinstance(business_key, float) and str(business_key) == "nan"):
+        business_key = ""
+    return _RECORD_ID_SEP.join([
+        str(source_type or "").strip(),
+        str(source_file or "").strip(),
+        str(business_key).strip(),
+    ])
+
+
+def parse_record_id(record_id: str) -> dict:
+    """将 record_id 拆回组成部分。"""
+    parts = record_id.split(_RECORD_ID_SEP, 2)
+    return {
+        "source_type": parts[0] if len(parts) > 0 else "",
+        "source_file": parts[1] if len(parts) > 1 else "",
+        "business_key": parts[2] if len(parts) > 2 else "",
+    }
+
+
 def compute_source_hash(
     text: str,
     metadata: Optional[Dict[str, Any]] = None,
@@ -146,7 +194,9 @@ def detect_changes(
 
         meta = dict(metadata or {})
         meta[stable_id_field] = stable_id
-        new_hash = compute_source_hash(text, meta, key_fields=key_fields)
+        # 计算 hash 时排除时间戳等非内容字段
+        hash_meta = {k: v for k, v in meta.items() if k not in HASH_EXCLUDED_FIELDS}
+        new_hash = compute_source_hash(text, hash_meta, key_fields=key_fields)
         meta[hash_field] = new_hash
         new_ids.add(stable_id)
 
@@ -192,4 +242,6 @@ __all__ = [
     "detect_changes",
     "detect_from_collection",
     "extract_stored_hashes",
+    "generate_record_id",
+    "parse_record_id",
 ]

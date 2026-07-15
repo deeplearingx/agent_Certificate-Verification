@@ -380,6 +380,22 @@ def search_calibration_response(
             topk=topk,
         )
 
+    # 检查是否有 METADATA_INCOMPLETE 的条目
+    for item in items:
+        if isinstance(item, dict) and item.get("_metadata_complete") is False:
+            diagnostic = Diagnostic(
+                code=DiagnosticCode.METADATA_INCOMPLETE,
+                message=f"metadata incomplete: missing {item.get('_missing_fields', [])}",
+            )
+            return response_from_legacy_dicts(
+                query=query_text,
+                items=items,
+                db_dir=db_dir,
+                collection=collection,
+                topk=topk,
+                diagnostic=diagnostic,
+            )
+
     return response_from_legacy_dicts(
         query=query_text,
         items=items,
@@ -513,6 +529,18 @@ def parse_kb_entry(doc: str, meta: Dict[str, Any]) -> Dict[str, Any]:
         or "N/A"
     )
 
+    # METADATA_INCOMPLETE 检测：检查关键字段是否缺失
+    _critical_fields = {
+        "measured": "被测量/measured",
+        "error_limit_text": "误差限/error_limit_text",
+        "仪器名称": "仪器名称",
+    }
+    _missing = [
+        label for key, label in _critical_fields.items()
+        if key not in meta or not str(meta.get(key, "") or "").strip()
+    ]
+    _metadata_complete = len(_missing) == 0
+
     file_code = meta.get("file_code") or meta.get("依据编号") or None
     if not file_code:
         m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)", standard_name, re.IGNORECASE)
@@ -556,6 +584,8 @@ def parse_kb_entry(doc: str, meta: Dict[str, Any]) -> Dict[str, Any]:
         "uncertainty": uncertainty,
         "raw": doc,
         "meta": meta,
+        "_metadata_complete": _metadata_complete,
+        "_missing_fields": _missing,
     }
 
 

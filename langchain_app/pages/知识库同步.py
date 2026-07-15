@@ -133,15 +133,20 @@ db_dir = os.getenv(
 st.subheader("当前知识库状态")
 try:
     from langchain_app.core import VectorDatabase
+    from langchain_app.retrieval.sync.version_manager import read_active_pointer
+    from langchain_app.retrieval.sync.sync_api import _resolve_blue_green
+
+    slot_a, _ = _resolve_blue_green(kb_info["collection"])
+    actual_collection = read_active_pointer(db_dir, slot_a)
 
     db = VectorDatabase(
-        collection_name=kb_info["collection"],
+        collection_name=actual_collection,
         persist_directory=db_dir,
         embedding_model=final_model,
     )
     count = db.count()
     st.metric("文档数", count if count >= 0 else "未知")
-    st.caption(f"集合: `{kb_info['collection']}`  目录: `{db_dir}`")
+    st.caption(f"集合: `{actual_collection}`  目录: `{db_dir}`")
 
     version_mgr = VersionManager(db, db_dir, kb_info["collection"])
     history = version_mgr.get_sync_history(limit=5)
@@ -213,9 +218,14 @@ if uploaded_file is not None:
     rebuild_needed = False
     try:
         from langchain_app.core import VectorDatabase
+        from langchain_app.retrieval.sync.version_manager import read_active_pointer
+        from langchain_app.retrieval.sync.sync_api import _resolve_blue_green
+
+        _slot_a, _ = _resolve_blue_green(kb_info["collection"])
+        _active_coll = read_active_pointer(db_dir, _slot_a)
 
         db_check = VectorDatabase(
-            collection_name=kb_info["collection"],
+            collection_name=_active_coll,
             persist_directory=db_dir,
             embedding_model=final_model,
         )

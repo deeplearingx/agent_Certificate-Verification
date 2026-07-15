@@ -4,6 +4,7 @@
 CNAS 校准数据库检索服务
 """
 
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
@@ -24,23 +25,33 @@ class CnasRetrievalService:
         collection_name: str = "calibration_data",
         embedding_model: str = "BAAI/bge-m3",
         embedding_function=None,
+        resolve_from_pointer: bool = True,
     ):
         """
         初始化 CNAS 检索服务
 
         Args:
             db_dir: 数据库目录路径
-            collection_name: 集合名称
+            collection_name: 逻辑集合名称（当 resolve_from_pointer=True 时，
+                             实际集合名由 _active_pointer.json 决定）。
             embedding_model: 嵌入模型名称
+            embedding_function: 外部嵌入函数（可选）
+            resolve_from_pointer: 是否从 _active_pointer.json 解析实际集合名。
         """
+        if resolve_from_pointer:
+            from langchain_app.retrieval.sync.version_manager import resolve_active_collection
+            actual_collection = resolve_active_collection(db_dir, f"{collection_name}_a")
+        else:
+            actual_collection = collection_name
         self.db = VectorDatabase(
-            collection_name=collection_name,
+            collection_name=actual_collection,
             persist_directory=db_dir,
             embedding_model=embedding_model,
             embedding_function=embedding_function,
         )
         self.db_dir = db_dir
-        self.collection_name = collection_name
+        self.collection_name = actual_collection
+        self.logical_collection = collection_name
 
     def search_calibration_data(
         self,
@@ -59,13 +70,42 @@ class CnasRetrievalService:
         Returns:
             RetrievalResponse: 检索结果（含诊断码）
         """
+        # 1. 检查数据库目录是否存在
+        db_path = Path(self.db_dir)
+        if not db_path.exists():
+            return RetrievalResponse(
+                query=query, hits=[],
+                diagnostic=Diagnostic(code=DiagnosticCode.DB_MISSING,
+                                      message=f"CNAS vector_db path missing: {self.db_dir}"),
+                db_dir=self.db_dir, collection=self.collection_name, topk=k,
+            )
+
+        # 2. 检查集合是否为空
+        try:
+            count = self.db.count()
+            if count == 0:
+                return RetrievalResponse(
+                    query=query, hits=[],
+                    diagnostic=Diagnostic(code=DiagnosticCode.EMPTY_COLLECTION,
+                                          message=f"CNAS collection '{self.collection_name}' exists but is empty"),
+                    db_dir=self.db_dir, collection=self.collection_name, topk=k,
+                )
+        except Exception:
+            pass
+
+        # 3. 执行相似度搜索
         try:
             docs = self.db.similarity_search(query, k, filter_condition)
             if docs:
                 diagnostic = Diagnostic(code=DiagnosticCode.OK)
             else:
-                diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
-                                        message="未匹配到校准数据记录")
+                # 检查是否因 filter_condition 过滤导致无结果（而非底层无数据）
+                if filter_condition:
+                    diagnostic = Diagnostic(code=DiagnosticCode.NO_SAME_BASIS,
+                                            message=f"CNAS 未匹配到同一依据'{filter_condition}'的校准记录")
+                else:
+                    diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
+                                            message="未匹配到校准数据记录")
         except Exception as e:
             docs = []
             diagnostic = Diagnostic(code=DiagnosticCode.UNEXPECTED_ERROR,
@@ -127,6 +167,7 @@ def create_cnas_retrieval_service(config, embedding_function=None) -> CnasRetrie
         collection_name=config.cnas_collection,
         embedding_model=config.embed_model_path,
         embedding_function=embedding_function,
+        resolve_from_pointer=True,
     )
 
 

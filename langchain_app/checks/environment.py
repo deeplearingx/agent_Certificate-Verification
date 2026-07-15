@@ -84,6 +84,118 @@ def _is_guangzhou_lab_entry(entry: Dict[str, Any]) -> bool:
     return org == "广州实验室"
 
 
+def _filter_entries_by_org(
+    entries: List[Dict[str, Any]],
+    distances: List[Optional[float]],
+    cfg: Any,
+) -> tuple[List[Dict[str, Any]], List[Optional[float]]]:
+    """按配置的认可组织过滤温度条目；未配置时返回全部有意义的条目。"""
+    org_filter = str(getattr(cfg, "temperature_org", "") or "").strip() if cfg else ""
+    zipped = [(e, d) for e, d in zip(entries, distances)
+               if _has_meaningful_temperature_entry(e)]
+    if org_filter:
+        zipped = [(e, d) for e, d in zipped
+                   if str(e.get("认可组织", "") or "").strip() == org_filter]
+    if not zipped:
+        zipped = [(e, d) for e, d in zip(entries, distances)
+                   if _has_meaningful_temperature_entry(e)]
+        if org_filter and zipped:
+            # 全部被 org 过滤掉了，回退到不过滤 org
+            pass
+    return [e for e, d in zipped], [d for e, d in zipped]
+
+
+# ========== 确定性温度/湿度范围比较 ==========
+
+def _parse_range(text: str) -> Optional[tuple[float, float]]:
+    """从 '20±5'、'20～25'、'18℃～26℃'、'15~30' 等格式中提取数值范围。
+
+    Returns:
+        (lower, upper) 或 None（无法解析时）。
+    """
+    if not text:
+        return None
+    s = str(text).strip()
+    # 统一分隔符
+    s = s.replace("～", "~").replace("—", "~").replace("－", "~").replace("至", "~")
+    s = s.replace("℃", "").replace("°C", "").replace("°c", "").replace("%", "").replace("％", "").strip()
+
+    # "20±5" → lower=15, upper=25
+    m = re.match(r"^\s*([-+]?\d+\.?\d*)\s*[±±]\s*([-+]?\d+\.?\d*)\s*$", s)
+    if m:
+        center, delta = float(m.group(1)), float(m.group(2))
+        return (center - delta, center + delta)
+
+    # "20~25" or "20-25"
+    m = re.match(r"^\s*([-+]?\d+\.?\d*)\s*~?\s*([-+]?\d+\.?\d*)\s*$", s)
+    if m:
+        a, b = float(m.group(1)), float(m.group(2))
+        return (min(a, b), max(a, b))
+
+    # 单个数值 → 视为单点，允许 ±0.5 容差
+    m = re.match(r"^\s*([-+]?\d+\.?\d*)\s*$", s)
+    if m:
+        v = float(m.group(1))
+        return (v - 0.5, v + 0.5)
+
+    return None
+
+
+def _check_value_in_range(
+    cert_value: Optional[float],
+    required_text: str,
+    item_name: str,
+    unit: str,
+) -> dict:
+    """确定性比较单个环境条件值是否在要求范围内。
+
+    Returns:
+        {"pass": bool, "required": str, "actual": str, "deterministic": bool,
+         "detail": str} 其中 deterministic=False 表示无法用代码判断。
+    """
+    if cert_value is None:
+        return {"pass": False, "required": required_text, "actual": "未知",
+                "deterministic": True, "detail": f"证书未提供{item_name}值"}
+
+    req_range = _parse_range(required_text)
+    if req_range is None:
+        return {"pass": False, "required": required_text,
+                "actual": f"{cert_value} {unit}",
+                "deterministic": False,
+                "detail": f"要求值'{required_text}'格式无法解析，需人工判断"}
+
+    lower, upper = req_range
+    in_range = lower <= cert_value <= upper
+    detail = (
+        f"证书值{cert_value}{unit}在要求范围[{lower}, {upper}]{unit}内"
+        if in_range
+        else f"证书值{cert_value}{unit}超出要求范围[{lower}, {upper}]{unit}"
+    )
+    return {"pass": in_range, "required": required_text,
+            "actual": f"{cert_value} {unit}",
+            "deterministic": True, "detail": detail}
+
+
+def _render_deterministic_environment_table(
+    temp_result: dict,
+    hum_result: dict,
+    range_result: dict,
+) -> str:
+    """渲染确定性比较结果表格。"""
+    rows = []
+    for item_name, result in [("温度", temp_result), ("湿度", hum_result), ("温差", range_result)]:
+        if result.get("deterministic", False):
+            status = "PASS" if result.get("pass") else "FAIL"
+        else:
+            status = "REVIEW"
+        rows.append(
+            f"| {item_name} | {result['required']} | {result['actual']} | "
+            f"{status} | {result['detail']} |"
+        )
+    header = "| 项目 | 要求 | 实际 | 判定 | 说明 |\n| --- | --- | --- | --- | --- |\n"
+    return header + "\n".join(rows)
+
+
 # ========== LLM 调用模块 ==========
 
 def verify_with_llm(
@@ -202,8 +314,8 @@ def check_environment(
         db_entries = []
 
         temp_response = temp_service.search_temperature_requirements(
-            instrument_name=f"{criterion} 广州实验室",
-            criterion=None,
+            instrument_name=instrument_name,
+            criterion=criterion,
             k=getattr(cfg, "topk", 5),
         )
 
@@ -225,12 +337,10 @@ def check_environment(
             db_entries.append(_normalize_temperature_entry(hit.metadata))
             entry_distances.append(hit.distance)
 
-        # Filter entries, keeping distances in sync
-        zipped = [(e, d) for e, d in zip(db_entries, entry_distances)
-                   if _has_meaningful_temperature_entry(e)]
-        zipped = [(e, d) for e, d in zipped if _is_guangzhou_lab_entry(e)]
-        db_entries = [e for e, d in zipped]
-        entry_distances = [d for e, d in zipped]
+        # Filter entries by org (configurable) and keep only meaningful ones
+        db_entries, entry_distances = _filter_entries_by_org(
+            db_entries, entry_distances, cfg
+        )
 
         if not db_entries:
             report.add_section(f"## 依据 {code} 向量数据库检索结果：")
@@ -272,8 +382,50 @@ def check_environment(
                 f"{rec['温度要求']} | {rec['相对湿度要求']} | {rec['最大温度变化范围']} | {rec['认可组织']} | {dist_str} |"
             )
 
-        llm_result = verify_with_llm(client, criterion, current_temp, current_hum, db_entries)
-        report.add_section(f"\n## 依据 {code} 核验结果：\n{llm_result}\n")
+        # ========== 确定性比较（优先于 LLM） ==========
+        # 仅取第一条最匹配的记录做比较
+        first_entry = db_entries[0]
+        temp_req = first_entry.get("温度要求", "")
+        hum_req = first_entry.get("相对湿度要求", "")
+        range_req = first_entry.get("最大温度变化范围", "")
+
+        temp_result = _check_value_in_range(current_temp, temp_req, "温度", "℃")
+        hum_result = _check_value_in_range(current_hum, hum_req, "湿度", "%")
+        # 温差：如有证书温差值则比较，否则跳过
+        range_cert = extract_numbers_from_str(temp_text)
+        range_cert_val = (max(range_cert) - min(range_cert)) if len(range_cert) >= 2 else None
+        range_result = _check_value_in_range(range_cert_val, range_req, "温差", "℃")
+
+        all_deterministic = all(
+            r.get("deterministic", False)
+            for r in (temp_result, hum_result, range_result)
+        )
+        all_pass = all(
+            r.get("pass", False)
+            for r in (temp_result, hum_result, range_result)
+        )
+
+        if all_deterministic and all_pass:
+            # 确定性比较全通过 → 直接 PASS，不调 LLM
+            deterministic_table = _render_deterministic_environment_table(
+                temp_result, hum_result, range_result
+            )
+            report.add_section(
+                f"\n## 依据 {code} 核验结果（确定性比较）：\n{deterministic_table}\n"
+            )
+        elif all_deterministic and not all_pass:
+            # 确定性比较明确超限 → FAIL（证据完整）
+            deterministic_table = _render_deterministic_environment_table(
+                temp_result, hum_result, range_result
+            )
+            report.add_section(
+                f"\n## 依据 {code} 核验结果（确定性比较）：\n"
+                f"> **FAIL** 证书环境条件明确超出要求范围\n{deterministic_table}\n"
+            )
+        else:
+            # 存在无法解析的复杂条件 → 调 LLM 做辅助判断
+            llm_result = verify_with_llm(client, criterion, current_temp, current_hum, db_entries)
+            report.add_section(f"\n## 依据 {code} 核验结果（LLM辅助）：\n{llm_result}\n")
 
     return report.render()
 

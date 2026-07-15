@@ -17,6 +17,12 @@ from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional
 
 
+# ── Schema 版本 ──────────────────────────────────────────
+# 文档要求：任何 canonical 字段或返回契约变化必须提升此版本，并使旧缓存失效。
+# 当前结构：RetrievalResponse、RetrievalHit、Diagnostic 及其字段集。
+CURRENT_SCHEMA_VERSION = "1.0"
+
+
 class DiagnosticCode(str, Enum):
     OK = "OK"
     DB_MISSING = "DB_MISSING"
@@ -96,6 +102,7 @@ class RetrievalResponse:
     db_dir: str = ""
     collection: str = ""
     topk: int = 0
+    schema_version: str = CURRENT_SCHEMA_VERSION
 
     @property
     def ok(self) -> bool:
@@ -127,6 +134,7 @@ class RetrievalResponse:
             "items_count": self.items_count,
             "hits": [hit.to_dict() for hit in self.hits],
             "diagnostic": self.diagnostic.to_dict(),
+            "schema_version": self.schema_version,
         }
 
 

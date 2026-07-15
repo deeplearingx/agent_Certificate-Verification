@@ -87,7 +87,10 @@ class VectorDatabase:
             path=chroma_path,
             settings=Settings(anonymized_telemetry=False),
         )
-        self._collection = client.get_collection(self.collection_name)
+        try:
+            self._collection = client.get_collection(self.collection_name)
+        except chromadb.errors.NotFoundError:
+            self._collection = client.create_collection(self.collection_name)
         return self._collection
 
     def _build_default_embedding_function(self) -> Optional[Any]:
@@ -409,11 +412,6 @@ class VectorDatabase:
         if scored is None:
             scored = self._manual_similarity_search(query, k, None)
         return scored
-
-    def delete_documents(self, ids: List[str]) -> None:
-        if self._vector_store is None:
-            raise RuntimeError("Vector store is read-only in persisted collection mode")
-        self._vector_store.delete(ids=ids)
 
     def get_collection_info(self) -> Dict[str, Any]:
         collection = None

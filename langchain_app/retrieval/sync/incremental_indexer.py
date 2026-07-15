@@ -15,9 +15,13 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
-from langchain_app.core import VectorDatabase
+from langchain_app.retrieval.types import CURRENT_SCHEMA_VERSION
+
+if TYPE_CHECKING:
+    from langchain_app.core import VectorDatabase
 
 logger = logging.getLogger(__name__)
 
@@ -47,16 +51,34 @@ class IncrementalIndexer:
 
     def __init__(
         self,
-        db: VectorDatabase,
+        db: "VectorDatabase",
         batch_size: int = 100,
+        kb_version: str = "",
     ):
         """
         Args:
             db: VectorDatabase 实例（目标集合）。
             batch_size: 每批写入的记录数。
+            kb_version: 当前正在同步的知识库版本号（写入每条记录的 metadata）。
         """
         self.db = db
         self.batch_size = batch_size
+        self.kb_version = kb_version
+
+    def _enrich_metadata(
+        self, items: list[tuple[str, str, dict]]
+    ) -> list[tuple[str, str, dict]]:
+        """为每条记录的 metadata 补充 indexed_at 和 kb_version。"""
+        now = datetime.now().isoformat() + "Z"
+        enriched: list[tuple[str, str, dict]] = []
+        for stable_id, text, meta in items:
+            meta = dict(meta)  # 不修改原对象
+            meta["indexed_at"] = now
+            if self.kb_version:
+                meta["kb_version"] = self.kb_version
+            meta["schema_version"] = CURRENT_SCHEMA_VERSION
+            enriched.append((stable_id, text, meta))
+        return enriched
 
     def apply_changes(self, changes: Any) -> IndexResult:
         """将 ChangeSet 应用到目标集合。
@@ -69,8 +91,11 @@ class IncrementalIndexer:
         """
         result = IndexResult()
 
-        # 1. 批量 upsert 新增+修改
-        upsert_items = list(changes.adds) + list(changes.updates)
+        # 1. 批量 upsert 新增+修改（补充 indexed_at / kb_version）
+        enriched_adds = self._enrich_metadata(list(changes.adds))
+        enriched_updates = self._enrich_metadata(list(changes.updates))
+        upsert_items = enriched_adds + enriched_updates
+        add_count = len(enriched_adds)
         for i in range(0, len(upsert_items), self.batch_size):
             batch = upsert_items[i : i + self.batch_size]
             try:
@@ -78,8 +103,13 @@ class IncrementalIndexer:
                 texts = [item[1] for item in batch]
                 metadatas = [item[2] for item in batch]
                 self.db.upsert_documents(ids, texts, metadatas)
-                result.added += len([x for x in batch if x in changes.adds])
-                result.updated += len([x for x in batch if x in changes.updates])
+                # 根据 enrich 后的顺序推断：前半段是 adds，后半段是 updates
+                batch_start = i
+                batch_end = i + len(batch)
+                if batch_start < add_count:
+                    result.added += min(len(batch), add_count - batch_start)
+                if batch_end > add_count:
+                    result.updated += min(len(batch), batch_end - add_count)
             except Exception as e:
                 error_msg = f"Upsert batch {i // self.batch_size} failed: {e}"
                 logger.error(error_msg)
@@ -117,8 +147,9 @@ class IncrementalIndexer:
             result.errors.append(f"Clear failed: {e}")
             return result
 
-        for i in range(0, len(records), self.batch_size):
-            batch = records[i : i + self.batch_size]
+        enriched = self._enrich_metadata(list(records))
+        for i in range(0, len(enriched), self.batch_size):
+            batch = enriched[i : i + self.batch_size]
             try:
                 ids = [r[0] for r in batch]
                 texts = [r[1] for r in batch]

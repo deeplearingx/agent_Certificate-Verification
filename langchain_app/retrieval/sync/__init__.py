@@ -1,10 +1,10 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
 """
 retrieval.sync — 知识库增量同步管道。
 
 提供知识库增量新增/修改/删除、source_hash 变更检测、
 版本切换与同步日志记录的完整管道。
+
+惰性导入避免在包初始化时触发 chromadb 等重型依赖。
 
 快速开始:
     from langchain_app.retrieval.sync.sync_api import run_sync
@@ -15,29 +15,66 @@ retrieval.sync — 知识库增量同步管道。
         print(f"Synced to version {result.kb_version}")
 """
 
-from langchain_app.retrieval.sync.change_detector import (
-    ChangeSet,
-    compute_source_hash,
-    detect_changes,
-    detect_from_collection,
-)
+from __future__ import annotations
 
-from langchain_app.retrieval.sync.incremental_indexer import (
-    IncrementalIndexer,
-    IndexResult,
-)
+from typing import Any
 
-from langchain_app.retrieval.sync.version_manager import (
-    SyncRecord,
-    ValidationError,
-    VersionManager,
-)
 
-from langchain_app.retrieval.sync.sync_api import (
-    SyncResult,
-    run_sync,
-    build_from_excel,
-)
+def __getattr__(name: str) -> Any:
+    if name in {"ChangeSet", "compute_source_hash", "detect_changes", "detect_from_collection"}:
+        from langchain_app.retrieval.sync.change_detector import (
+            ChangeSet,
+            compute_source_hash,
+            detect_changes,
+            detect_from_collection,
+        )
+        _locals = {
+            "ChangeSet": ChangeSet,
+            "compute_source_hash": compute_source_hash,
+            "detect_changes": detect_changes,
+            "detect_from_collection": detect_from_collection,
+        }
+        return _locals[name]
+
+    if name in {"IncrementalIndexer", "IndexResult"}:
+        from langchain_app.retrieval.sync.incremental_indexer import (
+            IncrementalIndexer,
+            IndexResult,
+        )
+        _locals = {
+            "IncrementalIndexer": IncrementalIndexer,
+            "IndexResult": IndexResult,
+        }
+        return _locals[name]
+
+    if name in {"SyncRecord", "ValidationError", "VersionManager"}:
+        from langchain_app.retrieval.sync.version_manager import (
+            SyncRecord,
+            ValidationError,
+            VersionManager,
+        )
+        _locals = {
+            "SyncRecord": SyncRecord,
+            "ValidationError": ValidationError,
+            "VersionManager": VersionManager,
+        }
+        return _locals[name]
+
+    if name in {"SyncResult", "run_sync", "build_from_excel"}:
+        from langchain_app.retrieval.sync.sync_api import (
+            SyncResult,
+            run_sync,
+            build_from_excel,
+        )
+        _locals = {
+            "SyncResult": SyncResult,
+            "run_sync": run_sync,
+            "build_from_excel": build_from_excel,
+        }
+        return _locals[name]
+
+    raise AttributeError(f"module 'langchain_app.retrieval.sync' has no attribute '{name}'")
+
 
 __all__ = [
     # change_detector

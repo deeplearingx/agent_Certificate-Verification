@@ -4,6 +4,7 @@
 温度条件数据库检索服务
 """
 
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
@@ -22,23 +23,32 @@ class TemperatureRetrievalService:
         self,
         db_dir: str,
         collection_name: str = "temperature_data",
-        embedding_model: str = "BAAI/bge-m3"
+        embedding_model: str = "BAAI/bge-m3",
+        resolve_from_pointer: bool = True,
     ):
         """
         初始化温度检索服务
 
         Args:
-            db_dir: 数据库目录路径
-            collection_name: 集合名称
-            embedding_model: 嵌入模型名称
+            db_dir: 数据库目录路径。
+            collection_name: 逻辑集合名称（当 resolve_from_pointer=True 时，
+                             实际集合名由 _active_pointer.json 决定）。
+            embedding_model: 嵌入模型名称。
+            resolve_from_pointer: 是否从 _active_pointer.json 解析实际集合名。
         """
+        if resolve_from_pointer:
+            from langchain_app.retrieval.sync.version_manager import resolve_active_collection
+            actual_collection = resolve_active_collection(db_dir, f"{collection_name}_a")
+        else:
+            actual_collection = collection_name
         self.db = VectorDatabase(
-            collection_name=collection_name,
+            collection_name=actual_collection,
             persist_directory=db_dir,
             embedding_model=embedding_model
         )
         self.db_dir = db_dir
-        self.collection_name = collection_name
+        self.collection_name = actual_collection
+        self.logical_collection = collection_name
 
     def search_temperature_requirements(
         self,
@@ -61,10 +71,45 @@ class TemperatureRetrievalService:
         if criterion:
             query = f"{instrument_name} {criterion}"
 
+        # 1. 检查数据库目录是否存在
+        db_path = Path(self.db_dir)
+        if not db_path.exists():
+            return RetrievalResponse(
+                query=query, hits=[],
+                diagnostic=Diagnostic(code=DiagnosticCode.DB_MISSING,
+                                      message=f"vector_db path missing: {self.db_dir}"),
+                db_dir=self.db_dir, collection=self.collection_name, topk=k,
+            )
+
+        # 2. 检查集合是否为空
+        try:
+            count = self.db.count()
+            if count == 0:
+                return RetrievalResponse(
+                    query=query, hits=[],
+                    diagnostic=Diagnostic(code=DiagnosticCode.EMPTY_COLLECTION,
+                                          message=f"collection '{self.collection_name}' exists but is empty"),
+                    db_dir=self.db_dir, collection=self.collection_name, topk=k,
+                )
+        except Exception:
+            pass  # count 不可用时继续执行后续搜索
+
+        # 3. 执行相似度搜索
         try:
             docs = self.db.similarity_search(query, k)
             if docs:
                 diagnostic = Diagnostic(code=DiagnosticCode.OK)
+                # 检查关键元数据字段是否全部缺失（所有条目都没有温度/湿度/温差数据）
+                _key_temp_fields = ("温度要求", "相对湿度要求", "最大温度变化范围")
+                all_incomplete = all(
+                    not any(str(doc.metadata.get(f, "") or "").strip() for f in _key_temp_fields)
+                    for doc in docs
+                )
+                if all_incomplete:
+                    diagnostic = Diagnostic(
+                        code=DiagnosticCode.METADATA_INCOMPLETE,
+                        message="温度知识条目关键字段全部缺失（温度要求/湿度要求/温差）",
+                    )
             else:
                 diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
                                         message="未匹配到温度要求记录")

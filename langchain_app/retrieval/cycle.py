@@ -4,6 +4,7 @@
 校准周期数据库检索服务
 """
 
+from pathlib import Path
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
@@ -22,7 +23,8 @@ class CycleRetrievalService:
         self,
         general_db_dir: str,
         huawei_db_dir: str,
-        embedding_model: str = "BAAI/bge-m3"
+        embedding_model: str = "BAAI/bge-m3",
+        resolve_from_pointer: bool = True,
     ):
         """
         初始化校准周期检索服务
@@ -31,17 +33,28 @@ class CycleRetrievalService:
             general_db_dir: 通用周期数据库目录
             huawei_db_dir: 华为特定周期数据库目录
             embedding_model: 嵌入模型名称
+            resolve_from_pointer: 是否从 _active_pointer.json 解析实际集合名。
         """
-        self.general_collection_name = "general_cycle_data"
-        self.huawei_collection_name = "huawei_cycle_data"
+        if resolve_from_pointer:
+            from langchain_app.retrieval.sync.version_manager import resolve_active_collection
+            actual_general = resolve_active_collection(general_db_dir, "general_cycle_data_a")
+            actual_huawei = resolve_active_collection(huawei_db_dir, "huawei_cycle_data_a")
+        else:
+            actual_general = "general_cycle_data"
+            actual_huawei = "huawei_cycle_data"
+
+        self.general_logical = "general_cycle_data"
+        self.huawei_logical = "huawei_cycle_data"
+        self.general_collection_name = actual_general
+        self.huawei_collection_name = actual_huawei
         self.general_db = VectorDatabase(
-            collection_name=self.general_collection_name,
+            collection_name=actual_general,
             persist_directory=general_db_dir,
             embedding_model=embedding_model
         )
 
         self.huawei_db = VectorDatabase(
-            collection_name=self.huawei_collection_name,
+            collection_name=actual_huawei,
             persist_directory=huawei_db_dir,
             embedding_model=embedding_model
         )
@@ -65,6 +78,29 @@ class CycleRetrievalService:
             RetrievalResponse: 检索结果（含诊断码）
         """
         query = str(instrument_name)
+
+        # 1. 检查数据库目录是否存在
+        db_path = Path(self.general_db_dir)
+        if not db_path.exists():
+            return RetrievalResponse(
+                query=query, hits=[],
+                diagnostic=Diagnostic(code=DiagnosticCode.DB_MISSING,
+                                      message=f"general cycle vector_db path missing: {self.general_db_dir}"),
+                db_dir=self.general_db_dir, collection=self.general_collection_name, topk=k,
+            )
+
+        # 2. 检查集合是否为空
+        try:
+            count = self.general_db.count()
+            if count == 0:
+                return RetrievalResponse(
+                    query=query, hits=[],
+                    diagnostic=Diagnostic(code=DiagnosticCode.EMPTY_COLLECTION,
+                                          message=f"general cycle collection '{self.general_collection_name}' exists but is empty"),
+                    db_dir=self.general_db_dir, collection=self.general_collection_name, topk=k,
+                )
+        except Exception:
+            pass
 
         try:
             docs = self.general_db.similarity_search(query, k)
@@ -127,6 +163,29 @@ class CycleRetrievalService:
             RetrievalResponse: 检索结果（含诊断码）
         """
         query = str(instrument_name)
+
+        # 1. 检查数据库目录是否存在
+        db_path = Path(self.huawei_db_dir)
+        if not db_path.exists():
+            return RetrievalResponse(
+                query=query, hits=[],
+                diagnostic=Diagnostic(code=DiagnosticCode.DB_MISSING,
+                                      message=f"huawei cycle vector_db path missing: {self.huawei_db_dir}"),
+                db_dir=self.huawei_db_dir, collection=self.huawei_collection_name, topk=k,
+            )
+
+        # 2. 检查集合是否为空
+        try:
+            count = self.huawei_db.count()
+            if count == 0:
+                return RetrievalResponse(
+                    query=query, hits=[],
+                    diagnostic=Diagnostic(code=DiagnosticCode.EMPTY_COLLECTION,
+                                          message=f"huawei cycle collection '{self.huawei_collection_name}' exists but is empty"),
+                    db_dir=self.huawei_db_dir, collection=self.huawei_collection_name, topk=k,
+                )
+        except Exception:
+            pass
 
         try:
             docs = self.huawei_db.similarity_search(query, k)

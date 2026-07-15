@@ -64,8 +64,37 @@ def norm_code(code: str) -> str:
 
 
 def has_star_mark(name: str) -> bool:
-    """检查仪器名称是否带*"""
+    """检查仪器名称是否带*（含全角＊）"""
     return ("*" in (name or "")) or ("＊" in (name or ""))
+
+
+CNAS_RESTRICTIVE_MARKS = {
+    "*": "认可范围内",
+    "＊": "认可范围内",
+    "△": "限制范围",
+    "▽": "不在认可范围",
+    "▼": "不在认可范围",
+}
+
+
+def get_cnas_restrictive_marks(name: str) -> list[tuple[str, str]]:
+    """识别仪器名称中携带的所有 CNAS 限制标记。
+
+    Returns:
+        list of (mark_symbol, meaning) 元组，按在字符串中出现的顺序排列。
+    """
+    if not name:
+        return []
+    found: list[tuple[str, str]] = []
+    for mark, meaning in CNAS_RESTRICTIVE_MARKS.items():
+        if mark in name:
+            found.append((mark, meaning))
+    return found
+
+
+def has_any_cnas_restrictive_mark(name: str) -> bool:
+    """仪器名称是否携带任何 CNAS 限制标记（*, △, ▽, ▼ 等）。"""
+    return bool(get_cnas_restrictive_marks(name))
 
 
 def is_specific_location(text: str) -> bool:
@@ -214,6 +243,8 @@ def search_instruments_by_basis_code(
         raw_hits.append({
             "instrument_name": inst,
             "has_star": has_star_mark(inst),
+            "has_cnas_mark": has_any_cnas_restrictive_mark(inst),
+            "cnas_marks": get_cnas_restrictive_marks(inst),
             "file_code": fc,
             "distance": hit.metadata.get("distance", 0.0),
             "kb_basis_text": metadata.get("校准依据"),
@@ -288,8 +319,9 @@ def verify_calibration_location(
     loc = (location_text or "").strip()
     if not loc:
         return {
-            "status": "FAIL",
-            "reason": "校准地点字段为空/缺失",
+            "status": "REVIEW",
+            "reason": "REVIEW/source_field_gap: 校准地点字段为空/缺失，无法自动判断校准地点是否匹配，需人工核实",
+            "diagnostic_code": "source_field_gap",
             "has_star": has_star,
             "matched_db": False,
             "contains_hit": False,
@@ -506,20 +538,30 @@ def render_cnas_instrument_table(basis_details: List[Dict[str, Any]]) -> str:
         lines.append("- *号最终判定：**False**（未检到仪器，默认False）")
         return "\n".join(lines)
 
-    lines.append("| 序号 | 依据 | used_where | 仪器名称 | 是否带* | file_code | distance |")
+    lines.append("| 序号 | 依据 | used_where | 仪器名称 | 限制标记 | file_code | distance |")
     lines.append("| --- | --- | --- | --- | --- | --- | --- |")
     for i, it in enumerate(flat, 1):
         dist = it.get("distance")
         dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else "N/A"
+        marks = it.get("cnas_marks", [])
+        marks_display = ", ".join(f"{m}({d})" for m, d in marks) if marks else ("*" if it.get("has_star") else "-")
         lines.append(
             f"| {i} | {it.get('_basis','')} | {it.get('_used_where','')} | "
-            f"{it.get('instrument_name','')} | {it.get('has_star', False)} | "
+            f"{it.get('instrument_name','')} | {marks_display} | "
             f"{it.get('file_code','')} | {dist_str} |"
         )
 
     is_star = any(x.get("has_star") for x in flat)
+    has_any_mark = any(x.get("has_cnas_mark", False) for x in flat)
     lines.append("")
-    lines.append(f"- *号最终判定：**{is_star}**（只要任意命中仪器名含*即为True）")
+    lines.append(f"- *号判定：**{is_star}**（任意仪器名含*即为True）")
+    if has_any_mark:
+        all_marks_found = set()
+        for x in flat:
+            for m, _ in x.get("cnas_marks", []):
+                all_marks_found.add(m)
+        if all_marks_found:
+            lines.append(f"- CNAS标记汇总：{', '.join(sorted(all_marks_found))}")
     return "\n".join(lines)
 
 
@@ -559,12 +601,25 @@ def check_location(
         )
         basis_details.append(out)
 
-    # Phase 2: has_star 判定跳过 CNAS 检索异常的条目
+    # Phase 2: 判定 CNAS 限制标记（*、△、▽、▼ 等），跳过检索异常的条目
     has_star = any(
         it["has_star"]
         for out in basis_details if not out.get("_error")
         for it in out["instruments"]
     )
+    has_cnas_mark = any(
+        it.get("has_cnas_mark", False)
+        for out in basis_details if not out.get("_error")
+        for it in out["instruments"]
+    )
+    # 汇总所有 CNAS 标记详情用于报告追溯
+    all_cnas_marks: list[tuple[str, str, str]] = []  # (instrument, mark, meaning)
+    for out in basis_details:
+        if out.get("_error"):
+            continue
+        for it in out.get("instruments", []):
+            for mark, meaning in it.get("cnas_marks", []):
+                all_cnas_marks.append((it["instrument_name"], mark, meaning))
 
     client = llm_client
     if client is None and cfg.use_llm_location_check:
@@ -578,7 +633,7 @@ def check_location(
     loc_res = verify_calibration_location(
         cfg=cfg,
         location_text=location_text,
-        has_star=has_star,
+        has_star=has_star or has_cnas_mark,  # 任何 CNAS 限制标记均触发宽松匹配
         topk=5,
         llm_client=client,
         _preloaded_hits=addr_hits,
@@ -588,12 +643,19 @@ def check_location(
     report_header = "## [完成] 校准地点核验报告"
     if loc_res['status'] == 'ERROR':
         report_header = "## [异常] 校准地点核验报告"
+    elif loc_res['status'] == 'REVIEW':
+        report_header = "## [待审] 校准地点核验报告"
     report = VerificationReport()
     report.add_section(report_header)
     report.add_section(f"- JSON: {Path(json_file).name}")
     report.add_section(f"- 仪器(证书): {instrument_in_json}")
     report.add_section(f"- 校准地点(证书): {location_text}")
     report.add_section(f"- 是否带*(来自CNAS库): {has_star}")
+    if all_cnas_marks:
+        marks_str = "; ".join(
+            f"{inst} 含{mark}({meaning})" for inst, mark, meaning in all_cnas_marks
+        )
+        report.add_section(f"- **CNAS限制标记(追溯):** {marks_str}")
     report.add_section(f"- **知识库版本:** {cfg.sync_kb_version}")
     report.add_section("")
 

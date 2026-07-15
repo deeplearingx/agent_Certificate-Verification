@@ -111,6 +111,85 @@ def _model_dump_compat(model: Any) -> Dict[str, Any]:
     return {}
 
 
+# ========== 确定性周期比较 ==========
+
+def _extract_period_months(text: str) -> Optional[float]:
+    """从周期文本中提取月份数。
+
+    支持格式: "12个月"、"1年"、"6月"、"24个月"、"1.5年" 等。
+    """
+    if not text:
+        return None
+    s = str(text).strip()
+
+    # "N年" → N*12
+    m = re.match(r"^([-+]?\d+\.?\d*)\s*年\s*", s)
+    if m:
+        return float(m.group(1)) * 12.0
+
+    # "N个月" 或 "N月" → N
+    m = re.match(r"^([-+]?\d+\.?\d*)\s*个?月\s*", s)
+    if m:
+        return float(m.group(1))
+
+    # 纯数字 → 视为月
+    m = re.match(r"^([-+]?\d+\.?\d*)\s*$", s)
+    if m:
+        return float(m.group(1))
+
+    return None
+
+
+def _compare_cycle_periods(
+    cert_period: str,
+    kb_period: str,
+    kb_source: str,
+) -> Optional[Dict[str, Any]]:
+    """确定性比较证书周期与知识库建议周期。
+
+    Returns:
+        可比较时返回 dict {pass, reason, cert_months, kb_months}；
+        无法确定性比较时返回 None（此时应降级到 LLM）。
+    """
+    cert_m = _extract_period_months(cert_period)
+    kb_m = _extract_period_months(kb_period)
+
+    if cert_m is None or kb_m is None:
+        return None
+
+    match = abs(cert_m - kb_m) < 0.01
+    return {
+        "pass": match,
+        "cert_months": cert_m,
+        "kb_months": kb_m,
+        "cert_display": cert_period,
+        "kb_display": kb_period,
+        "kb_source": kb_source,
+        "reason": (
+            f"证书周期({cert_period}={cert_m}个月) 与 知识库建议({kb_period}={kb_m}个月) 一致"
+            if match
+            else f"证书周期({cert_period}={cert_m}个月) 与 知识库建议({kb_period}={kb_m}个月) 不一致"
+        ),
+    }
+
+
+def _render_cycle_deterministic_table(results: List[Dict[str, Any]]) -> str:
+    """渲染确定性周期比较结果表格。"""
+    rows = []
+    for r in results:
+        if r is None:
+            continue
+        status = "PASS" if r["pass"] else "FAIL"
+        rows.append(
+            f"| {r['cert_display']} | {r['kb_display']}({r['kb_months']}个月) | "
+            f"{r['kb_source']} | {status} | {r['reason']} |"
+        )
+    if not rows:
+        return ""
+    header = "| 证书周期 | 知识库建议 | 来源 | 判定 | 说明 |\n| --- | --- | --- | --- | --- |\n"
+    return header + "\n".join(rows)
+
+
 # ========== 日期校准逻辑 ==========
 
 def check_date_logic(receive_date_str: str, calibrate_date_str: str):
@@ -319,21 +398,51 @@ def check_cycle_reasonableness(
     llm_results = []
     is_huawei = "华为" in client_name
 
+    def _try_deterministic_then_llm(
+        db_entries: List[Dict[str, Any]],
+        source_label: str,
+    ) -> Dict[str, Any]:
+        """尝试确定性比较 → 只有无法确定时才降级到 LLM。"""
+        deterministic_results = []
+        for entry in db_entries:
+            kb_period = entry.get("建议校准周期", "")
+            result = _compare_cycle_periods(report_cycle, kb_period, source_label)
+            if result is not None:
+                deterministic_results.append(result)
+
+        if deterministic_results:
+            # 全部确定性结果一致？取第一个
+            first = deterministic_results[0]
+            table_str = _render_cycle_deterministic_table(deterministic_results)
+            return {
+                "find": 1,
+                "reason": first["reason"],
+                "table": table_str,
+                "deterministic": True,
+            }
+
+        # 无法确定性比较 → 降级到 LLM
+        llm_out = verify_cycle_with_llm(
+            client, client_name, instrument_name, criterion, report_cycle, db_entries
+        )
+        llm_out["deterministic"] = False
+        return llm_out
+
     for criterion in criterion_list:
-        llm_result = {"find": 0}
+        result = {"find": 0}
 
         if is_huawei:
             huawei_response = cycle_service.search_huawei_cycle(f"{model_name} {criterion}")
             diag = huawei_response.diagnostic
 
             # Phase 5: retrieval traceability
-            llm_result["_retrieval_code"] = diag.code.value
-            llm_result["_retrieval_fallback"] = diag.fallback_used
-            llm_result["_retrieval_collection"] = huawei_response.collection
-            llm_result["_retrieval_db_dir"] = huawei_response.db_dir
+            result["_retrieval_code"] = diag.code.value
+            result["_retrieval_fallback"] = diag.fallback_used
+            result["_retrieval_collection"] = huawei_response.collection
+            result["_retrieval_db_dir"] = huawei_response.db_dir
 
             if diag.code.is_system_error:
-                llm_result["_huawei_error"] = f"[{diag.code.value}] {diag.message}"
+                result["_huawei_error"] = f"[{diag.code.value}] {diag.message}"
             else:
                 db_entries = []
                 for hit in huawei_response:
@@ -347,23 +456,22 @@ def check_cycle_reasonableness(
                     })
 
                 if db_entries:
-                    llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
-                                                       db_entries)
-                    if llm_result.get("find", 0) == 1:
+                    result = _try_deterministic_then_llm(db_entries, "华为数据库")
+                    if result.get("find", 0) == 1:
                         all_db_entries.extend(db_entries)
 
-        if llm_result.get("find", 0) == 0:
+        if result.get("find", 0) == 0:
             general_response = cycle_service.search_general_cycle(f"{instrument_name} {criterion}")
             diag = general_response.diagnostic
 
             # Phase 5: retrieval traceability
-            llm_result["_retrieval_code"] = diag.code.value
-            llm_result["_retrieval_fallback"] = diag.fallback_used
-            llm_result["_retrieval_collection"] = general_response.collection
-            llm_result["_retrieval_db_dir"] = general_response.db_dir
+            result["_retrieval_code"] = diag.code.value
+            result["_retrieval_fallback"] = diag.fallback_used
+            result["_retrieval_collection"] = general_response.collection
+            result["_retrieval_db_dir"] = general_response.db_dir
 
             if diag.code.is_system_error:
-                llm_result["_general_error"] = f"[{diag.code.value}] {diag.message}"
+                result["_general_error"] = f"[{diag.code.value}] {diag.message}"
             else:
                 db_entries = []
                 for hit in general_response:
@@ -377,12 +485,11 @@ def check_cycle_reasonableness(
                     })
 
                 if db_entries:
-                    llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
-                                                       db_entries)
-                    if llm_result.get("find", 0) == 1:
+                    result = _try_deterministic_then_llm(db_entries, "通用数据库")
+                    if result.get("find", 0) == 1:
                         all_db_entries.extend(db_entries)
 
-        if llm_result.get("find", 0) == 0:
+        if result.get("find", 0) == 0:
             default_cycle = cfg.default_cycle
             default_entry = [{
                 "仪器名称": instrument_name,
@@ -392,20 +499,20 @@ def check_cycle_reasonableness(
                 "policy_fallback": True
             }]
 
-            llm_result = verify_cycle_with_llm(client, client_name, instrument_name, criterion, report_cycle,
-                                               default_entry)
-            llm_result["policy_fallback"] = True
+            # 默认值也用确定性比较（可以比较则不调 LLM）
+            result = _try_deterministic_then_llm(default_entry, "默认标准(兜底)")
+            result["policy_fallback"] = True
 
-            if llm_result.get("find", 0) == 1:
+            if result.get("find", 0) == 1:
                 all_db_entries.extend(default_entry)
             else:
-                llm_result["find"] = 1
+                result["find"] = 1
                 all_db_entries.extend(default_entry)
 
             # Phase 5: retrieval traceability for policy fallback
-            llm_result["_retrieval_code"] = "POLICY_FALLBACK"
+            result["_retrieval_code"] = "POLICY_FALLBACK"
 
-        llm_results.append(llm_result)
+        llm_results.append(result)
 
     seen = set()
     merged_entries = []
@@ -480,9 +587,13 @@ def check_cycle_reasonableness(
             reason = r.get("reason", "").strip()
             table = r.get("table", "").strip()
             is_fallback = r.get("policy_fallback", False)
-            status_tag = " **[REVIEW / 政策兜底]**" if is_fallback else ""
+            is_deterministic = r.get("deterministic", False)
 
-            report.add_section(f"### [完成] 核验项 {i}{status_tag}\n")
+            result_method = "确定性比较" if is_deterministic else "LLM辅助判断"
+            status_tag = f" **[REVIEW / 政策兜底]**" if is_fallback else ""
+            method_tag = f" **[{result_method}]**"
+
+            report.add_section(f"### [完成] 核验项 {i}{status_tag}{method_tag}\n")
             report.add_section(f"> **分析说明：** {reason}\n")
             if is_fallback:
                 report.add_section("> ⚠️ **注意：** 当前使用的为默认政策兜底值，"
