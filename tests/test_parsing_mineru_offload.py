@@ -74,6 +74,7 @@ def test_pdf_to_md_first_step_uses_hybrid_pytorch_without_forwarding_offload_fol
         seen["lmdeploy_backend"] = str(kwargs.get("lmdeploy_backend") or "")
         seen["hybrid_batch_ratio"] = str(os.getenv("MINERU_HYBRID_BATCH_RATIO") or "")
         seen["processing_window_size"] = str(os.getenv("MINERU_PROCESSING_WINDOW_SIZE") or "")
+        seen["model_source"] = str(os.getenv("MINERU_MODEL_SOURCE") or "")
         seen["cuda_alloc_conf"] = str(os.getenv("PYTORCH_CUDA_ALLOC_CONF") or "")
         md_path = Path(output_dir) / "sample.md"
         md_path.write_text("# parsed", encoding="utf-8")
@@ -81,6 +82,7 @@ def test_pdf_to_md_first_step_uses_hybrid_pytorch_without_forwarding_offload_fol
     fake_module = types.SimpleNamespace(parse_doc_md_only=fake_parse_doc_md_only)
     monkeypatch.setitem(sys.modules, "pdf_md", fake_module)
     monkeypatch.setattr("langchain_app.core.embedding_loader.sys.platform", "linux")
+    monkeypatch.delenv("MINERU_MODEL_SOURCE", raising=False)
 
     md_path = pdf_to_md_first_step(pdf_path, config)
 
@@ -90,6 +92,7 @@ def test_pdf_to_md_first_step_uses_hybrid_pytorch_without_forwarding_offload_fol
     assert seen["lmdeploy_backend"] == "pytorch"
     assert seen["hybrid_batch_ratio"] == "1"
     assert seen["processing_window_size"] == "16"
+    assert seen["model_source"] == "modelscope"
     assert seen["cuda_alloc_conf"] == "expandable_segments:True"
 
 
@@ -128,11 +131,13 @@ def test_pdf_to_md_first_step_keeps_user_mineru_runtime_overrides(tmp_path, monk
     def fake_parse_doc_md_only(*, path_list, output_dir, lang, backend, method, **kwargs):
         seen["hybrid_batch_ratio"] = str(os.getenv("MINERU_HYBRID_BATCH_RATIO") or "")
         seen["processing_window_size"] = str(os.getenv("MINERU_PROCESSING_WINDOW_SIZE") or "")
+        seen["model_source"] = str(os.getenv("MINERU_MODEL_SOURCE") or "")
         md_path = Path(output_dir) / "sample.md"
         md_path.write_text("# parsed", encoding="utf-8")
 
     monkeypatch.setenv("MINERU_HYBRID_BATCH_RATIO", "3")
     monkeypatch.setenv("MINERU_PROCESSING_WINDOW_SIZE", "8")
+    monkeypatch.setenv("MINERU_MODEL_SOURCE", "local")
     fake_module = types.SimpleNamespace(parse_doc_md_only=fake_parse_doc_md_only)
     monkeypatch.setitem(sys.modules, "pdf_md", fake_module)
 
@@ -141,6 +146,7 @@ def test_pdf_to_md_first_step_keeps_user_mineru_runtime_overrides(tmp_path, monk
     assert md_path == config.local_md_dir / "sample.md"
     assert seen["hybrid_batch_ratio"] == "3"
     assert seen["processing_window_size"] == "8"
+    assert seen["model_source"] == "local"
 
 
 def test_pdf_to_md_first_step_reports_real_mineru_error_when_parse_raises(tmp_path, monkeypatch):

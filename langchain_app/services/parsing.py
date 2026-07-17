@@ -95,6 +95,8 @@ def _should_retry_pipeline_after_hybrid_error(exc: Exception) -> bool:
 
 
 def _apply_default_mineru_runtime_env(backend: str) -> None:
+    if not str(os.getenv("MINERU_MODEL_SOURCE", "") or "").strip():
+        os.environ["MINERU_MODEL_SOURCE"] = "modelscope"
     normalized_backend = str(backend or "").strip().lower()
     if not normalized_backend.startswith("hybrid-"):
         return

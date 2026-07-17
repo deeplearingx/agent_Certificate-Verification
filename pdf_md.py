@@ -49,13 +49,18 @@ def _apply_default_lmdeploy_kwargs(backend: str, kwargs: dict) -> dict:
 
 
 def _apply_default_mineru_runtime_env(backend: str) -> None:
-    """Stabilize MinerU hybrid parsing on small/medium VRAM unless caller overrides it.
+    """Stabilize MinerU model loading and hybrid parsing unless caller overrides it.
 
+    Use ModelScope for first-run automatic model downloads because Hugging Face
+    is unreliable in the target runtime environment.
     The recent failure mode on 8GB VRAM is Hybrid auto-selecting batch_ratio=2
     and then lmdeploy returning INTERNAL_ENGINE_ERROR during two-step extract.
     Keep user-provided environment overrides intact; otherwise choose the more
     conservative defaults here.
     """
+    if not str(os.getenv("MINERU_MODEL_SOURCE", "") or "").strip():
+        os.environ["MINERU_MODEL_SOURCE"] = "modelscope"
+
     normalized_backend = str(backend or "").strip().lower()
     if not normalized_backend.startswith("hybrid-"):
         return
