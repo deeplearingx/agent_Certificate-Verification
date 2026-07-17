@@ -2102,10 +2102,34 @@ def parse_table_cells(html: str) -> list[list[str]]:
 
 
 def _normalize_unit_text(unit_text: str) -> str:
-    text = str(unit_text or "").strip()
-    if text.startswith("(") and text.endswith(")"):
+    text = html.unescape(str(unit_text or "")).strip().replace("\u00a0", " ")
+    wrapper_pairs = {"(": ")", "（": "）", "[": "]", "【": "】"}
+    while len(text) >= 2 and text[0] in wrapper_pairs and text[-1] == wrapper_pairs[text[0]]:
         text = text[1:-1].strip()
     return text
+
+
+def _unit_match_key(unit_text: str) -> str:
+    """Build a comparison-only token without changing the displayed source unit."""
+    text = re.sub(r"\s+", "", _normalize_unit_text(unit_text))
+    text = (
+        text.replace("μ", "u")
+        .replace("µ", "u")
+        .replace("渭", "u")
+        .replace("Ω", "ohm")
+        .replace("Ω", "ohm")
+        .replace("ω", "ohm")
+        .replace("²", "2")
+        .replace("³", "3")
+        .replace("虏", "2")
+        .replace("鲁", "3")
+        .replace("℃", "degc")
+        .replace("°C", "degc")
+        .replace("°c", "degc")
+        .replace("掳", "deg")
+        .replace("°", "deg")
+    )
+    return text.lower().replace("p-p", "pp")
 
 
 def _normalize_value_text(value_text: str) -> str:
@@ -2179,59 +2203,70 @@ def _clean_scalar_field_value(key: str, value: str) -> str:
 
 
 def _is_recognized_unit(unit_text: str) -> bool:
-    unit = _normalize_unit_text(unit_text)
+    unit = _unit_match_key(unit_text)
     if not unit:
         return False
 
-    normalized = (
-        unit.replace("μ", "u")
-        .replace("渭", "u")
-        .replace("掳", "°")
-        .replace("虏", "²")
-        .replace("鲁", "³")
+    patterns = (
+        r"[fpnumkgt]?hz",
+        r"db(?:m|c|mv|uv)?(?:/hz)?",
+        r"[fpnumkgt]?v(?:pp|rms)?(?:/div)?",
+        r"[fpnumkgt]?(?:a|w|va|var)",
+        r"[fpnumkgt]?ohm",
+        r"[fpnumkgt]?(?:f|h)",
+        r"(?:ps|ns|us|ms|s|min|h|hr)(?:/(?:d|m|div))?",
+        r"(?:nm|um|mm|cm|m|km)",
+        r"m/s(?:2|3)?",
+        r"(?:%|ppm|ppb)",
+        r"(?:deg|degc|rad)",
+        r"(?:n|pa|kpa|mpa|gpa)",
+        r"(?:rpm|r/min|div|lx|lm|cd|kg|g)",
+        r"(?:次|个)",
     )
-    known_units = {
-        "Hz", "kHz", "MHz", "GHz",
-        "dB", "dBm", "dBc", "dBc/Hz",
-        "V", "mV", "uV", "Vpp", "Vrms",
-        "A", "mA", "W", "mW",
-        "ps", "ns", "us", "ms", "s", "s/d", "s/m", "min", "h", "hr",
-        "%", "°", "m",
-        "m/s", "m/s2", "m/s3", "m/s²", "m/s³",
-    }
-    if normalized in known_units:
-        return True
+    return any(re.fullmatch(pattern, unit) is not None for pattern in patterns)
 
-    return bool(
-        re.fullmatch(
-            r"(?:[kMGmunp]?Hz|dB(?:m|c)?(?:/Hz)?|[mun]?V|Vpp|Vrms|[mun]?A|[mun]?W|ps|ns|us|ms|s(?:/(?:d|m))?|min|h|hr|%|°|m(?:/s(?:2|3|²|³)?)?)",
-            normalized,
-            flags=re.IGNORECASE,
-        )
-    )
+
+def _extract_unit_tokens_from_cell(cell_text: str) -> list[str]:
+    """Extract one or more units from a dedicated unit cell."""
+    text = html.unescape(str(cell_text or "")).replace("\xa0", " ").strip()
+    candidate = _normalize_unit_text(text)
+    if candidate and _is_recognized_unit(candidate):
+        return [candidate]
+
+    wrapped_units = [
+        unit.strip()
+        for unit in re.findall(r"[\(（\[【]([^()（）\[\]【】]+)[\)）\]】]", text)
+    ]
+    residual = re.sub(r"[\(（\[【][^()（）\[\]【】]+[\)）\]】]", "", text).strip()
+    if residual or len(wrapped_units) < 2:
+        return []
+    if all(_is_recognized_unit(unit) for unit in wrapped_units):
+        return wrapped_units
+    return []
+
+
+def _extract_unit_from_cell(cell_text: str) -> str:
+    """Extract a unit expression from a dedicated unit cell."""
+    return " ".join(_extract_unit_tokens_from_cell(cell_text))
 
 
 def _extract_units_from_header(header: str) -> str:
     """Override unit extraction with stricter unit recognition."""
     text = str(header or "").strip()
-    unit_matches = re.findall(r'\(([^)]+)\)', text)
-    for unit in reversed(unit_matches):
-        unit = unit.strip()
-        if _is_recognized_unit(unit):
-            return unit
-    return ""
+    unit_matches = re.findall(r"[\(（\[【]([^()（）\[\]【】]+)[\)）\]】]", text)
+    recognized_units = [unit.strip() for unit in unit_matches if _is_recognized_unit(unit.strip())]
+    return " ".join(recognized_units)
 
 
 def _extract_row_units(row: list[str]) -> list[str]:
     """Override row-unit extraction to ignore pseudo-units like (k=2)."""
-    units = []
-    for cell in row:
-        text = str(cell or "").strip()
-        if text.startswith("(") and text.endswith(")") and _is_recognized_unit(text):
-            units.append(_normalize_unit_text(text))
-        else:
-            units.append("")
-    return units
+    return [_extract_unit_from_cell(cell) for cell in row]
+
+
+def _is_empty_unit_placeholder(cell: object) -> bool:
+    """Treat empty wrappers in unit rows as neutral placeholders."""
+    text = html.unescape(str(cell or "")).replace("\xa0", " ").strip()
+    return text in {"()", "（ ）", "（）", "[]", "[ ]", "【】", "【 】"}
 
 
 def _split_inline_labeled_cell(cell_text: str) -> tuple[str, str] | None:
@@ -2261,7 +2296,11 @@ def _split_inline_labeled_cell(cell_text: str) -> tuple[str, str] | None:
 
 def _is_pure_unit_row(row: list[str]) -> bool:
     non_empty_cells = [str(cell or "").strip() for cell in row if str(cell or "").strip()]
-    return bool(non_empty_cells) and all(cell.startswith("(") and cell.endswith(")") for cell in non_empty_cells)
+    units = [_extract_unit_from_cell(cell) for cell in non_empty_cells]
+    return (
+        any(units)
+        and all(unit or _is_empty_unit_placeholder(cell) for cell, unit in zip(non_empty_cells, units))
+    )
 
 
 def _is_effective_unit_row(row: list[str]) -> bool:
@@ -2269,7 +2308,11 @@ def _is_effective_unit_row(row: list[str]) -> bool:
     if len(non_empty_cells) < 2:
         return False
     tail = non_empty_cells[1:]
-    return bool(tail) and all(cell.startswith("(") and cell.endswith(")") for cell in tail)
+    units = [_extract_unit_from_cell(cell) for cell in tail]
+    return (
+        any(units)
+        and all(unit or _is_empty_unit_placeholder(cell) for cell, unit in zip(tail, units))
+    )
 
 
 def _is_contextual_unit_row(row: list[str], headers: list[str]) -> bool:
@@ -2281,8 +2324,11 @@ def _is_contextual_unit_row(row: list[str], headers: list[str]) -> bool:
             continue
 
         header_text = headers[i] if i < len(headers) else ""
-        if text.startswith("(") and text.endswith(")") and _is_recognized_unit(text):
+        if _extract_unit_from_cell(text):
             saw_unit = True
+            continue
+
+        if _is_empty_unit_placeholder(text):
             continue
 
         canonical_name, _ = _match_column_alias(header_text)
@@ -2332,7 +2378,17 @@ def _looks_like_structural_header_measurement_row(
 
 
 def _value_has_embedded_unit(value: str) -> bool:
-    return bool(re.search(r"[A-Za-z\u00B5\u03BC\u03A9%℃℉°/]+", str(value or "").strip()))
+    text = str(value or "").strip()
+    if not text or not re.search(r"\d", text):
+        return False
+
+    candidates = re.findall(
+        r"[A-Za-z\u00B5\u03BC\u03A9\u2126%℃℉°][A-Za-z0-9\u00B5\u03BC\u03A9\u2126%℃℉°/\-²³]*",
+        text,
+    )
+    if any(_is_recognized_unit(candidate) for candidate in candidates):
+        return True
+    return bool(re.search(r"\d\s*(?:次|个)\s*$", text))
 
 
 def _should_attach_unit(value: str) -> bool:
@@ -2388,6 +2444,20 @@ def _attach_unit(value: str, unit: str, key: str = "") -> str:
     # 即使 _should_attach_unit 返回 False，只要有单位且是数值，就附加单位
     # 这样可以确保所有数值都带上单位
     if _value_has_embedded_unit(text):
+        return text
+    unit_tokens = clean_unit.split()
+    value_tokens = text.split()
+    numeric_token_pattern = re.compile(
+        r"[±+\-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+\-]?\d+)?"
+    )
+    if len(unit_tokens) > 1:
+        if len(value_tokens) == len(unit_tokens) and all(
+            numeric_token_pattern.fullmatch(token) for token in value_tokens
+        ):
+            return " ".join(
+                f"{value_token} {unit_token}"
+                for value_token, unit_token in zip(value_tokens, unit_tokens)
+            )
         return text
     # 检查是否包含数字
     if re.search(r'\d', text):
@@ -3301,6 +3371,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     if len(table_data) == 1:
         details = {}
         unit_inherited = False
+        source_header_units: dict[str, str] = {}
         for cell in table_data[0]:
             parsed = _split_inline_labeled_cell(cell)
             if not parsed:
@@ -3311,6 +3382,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 continue
             value = _clean_scalar_field_value(key, value)
             unit = _extract_units_from_header(key)
+            if unit:
+                source_header_units[key] = unit
             normalized_value = _attach_unit(value, unit, key)
             if unit and normalized_value != value and not _value_has_embedded_unit(value):
                 unit_inherited = True
@@ -3333,6 +3406,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 section_rule=_match_section_rule(row_project_title),
             )
             if row:
+                if source_header_units:
+                    row["__parser_meta"]["source_header_units"] = source_header_units
                 row["__parser_meta"]["unit_inherited"] = _should_mark_unit_inherited(
                     section_rule=_match_section_rule(row_project_title),
                     normalized_fields=row["__normalized_fields"],
@@ -3407,6 +3482,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
 
         details = {}
         unit_inherited = False
+        source_header_units: dict[str, str] = {}
         for i, cell in enumerate(row):
             key = headers[i] if i < len(headers) else f"列{i+1}"
             cell_value = _clean_scalar_field_value(key, cell)
@@ -3417,6 +3493,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             # 如果单位仍然为空，再次尝试从表头提取
             if not unit:
                 unit = _extract_units_from_header(key)
+            if unit:
+                source_header_units[key] = unit
 
             normalized_value = _attach_unit(cell_value, unit, key)
             if unit and normalized_value != cell_value and not _value_has_embedded_unit(cell_value):
@@ -3441,6 +3519,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             )
             if not row_data:
                 continue
+            if source_header_units:
+                row_data["__parser_meta"]["source_header_units"] = source_header_units
             row_data["__parser_meta"]["unit_inherited"] = _should_mark_unit_inherited(
                 section_rule=_match_section_rule(row_project_title),
                 normalized_fields=row_data["__normalized_fields"],
