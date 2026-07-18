@@ -17,6 +17,8 @@ import shutil
 import tempfile
 from pathlib import Path
 from typing import Optional
+import hashlib
+from datetime import datetime, timezone
 
 from langchain_app.checks.parameter.foundation.contracts import parameter_contract_schema_version
 from langchain_app.core.embedding_loader import configure_torch_cuda_allocator
@@ -27,6 +29,236 @@ from langchain_app.utils.config import AppConfig
 
 
 _MINERU_INTERNAL_ENGINE_ERROR_PATTERNS = ("responsetype.internal_engine_error",)
+
+# PDF -> Markdown 缓存元数据结构版本。
+# 如果未来修改 metadata 字段结构，可以把它提升到 2。
+_PDF_MD_CACHE_SCHEMA_VERSION = 1
+
+# 当前 PDF -> Markdown 的默认解析配置。
+# 将这些配置集中成常量，避免调用 MinerU 时写一套，
+# 构建缓存键时又写另一套。
+_PDF_MD_BACKEND = "hybrid-auto-engine"
+_PDF_MD_METHOD = "auto"
+_PDF_MD_LMDEPLOY_BACKEND = "pytorch"
+
+
+def _sha256_file(path: Path) -> str:
+    """
+    计算文件的 SHA256。
+
+    使用分块读取，避免把整个 PDF 一次性加载到内存。
+    每次读取 1 MB，因此即使 PDF 很大，内存占用也基本固定。
+    """
+    digest = hashlib.sha256()
+
+    with path.open("rb") as source:
+        for chunk in iter(
+            lambda: source.read(1024 * 1024),
+            b"",
+        ):
+            digest.update(chunk)
+
+    return digest.hexdigest()
+
+
+def _pdf_md_parser_version() -> str:
+    """
+    根据 PDF 解析相关源代码计算解析器版本。
+
+    当前纳入版本计算的文件：
+
+    1. langchain_app/services/parsing.py
+    2. 项目根目录 pdf_md.py
+
+    只要这两个文件中的任意一个发生变化，
+    parser_version 就会变化，从而使旧 Markdown 缓存失效。
+    """
+    root_dir = Path(__file__).resolve().parents[2]
+    digest = hashlib.sha256()
+
+    source_files = (
+        Path(__file__).resolve(),
+        root_dir / "pdf_md.py",
+    )
+
+    for source_path in source_files:
+        try:
+            digest.update(source_path.read_bytes())
+        except Exception:
+            # 极端情况下源文件不可读，仍然加入路径信息，
+            # 避免直接导致主流程失败。
+            digest.update(
+                str(source_path).encode("utf-8")
+            )
+
+    # 取前 16 位已经足够用于缓存版本标识。
+    return digest.hexdigest()[:16]
+
+
+def _pdf_md_parser_config(lang: str) -> dict:
+    """
+    收集会影响 Markdown 解析结果的配置。
+
+    环境变量没有配置时，使用项目当前默认值。
+    """
+    return {
+        "backend": _PDF_MD_BACKEND,
+        "method": _PDF_MD_METHOD,
+        "lang": str(lang or "ch"),
+        "lmdeploy_backend": str(
+            os.getenv(
+                "MINERU_LMDEPLOY_BACKEND",
+                "",
+            )
+            or _PDF_MD_LMDEPLOY_BACKEND
+        ),
+        "hybrid_batch_ratio": str(
+            os.getenv(
+                "MINERU_HYBRID_BATCH_RATIO",
+                "",
+            )
+            or "1"
+        ),
+        "processing_window_size": str(
+            os.getenv(
+                "MINERU_PROCESSING_WINDOW_SIZE",
+                "",
+            )
+            or "16"
+        ),
+        "allow_pipeline_fallback": (
+            _allow_pipeline_fallback()
+        ),
+        "formula_enable": True,
+        "table_enable": True,
+    }
+
+
+def _pdf_md_cache_meta_path(
+    md_path: Path,
+) -> Path:
+    """
+    根据 Markdown 路径生成 metadata 路径。
+
+    sample.md
+    ->
+    sample.md.meta.json
+    """
+    return md_path.with_name(
+        f"{md_path.name}.meta.json"
+    )
+
+
+def _build_pdf_md_cache_metadata(
+    pdf_path: Path,
+    *,
+    lang: str,
+) -> dict:
+    """
+    根据当前 PDF、代码版本和解析配置，
+    构建本次期望的缓存元数据。
+    """
+    source_stat = pdf_path.stat()
+
+    return {
+        "cache_schema_version": (
+            _PDF_MD_CACHE_SCHEMA_VERSION
+        ),
+        "source_name": pdf_path.name,
+        "source_sha256": _sha256_file(pdf_path),
+        "source_size": int(source_stat.st_size),
+        "parser_version": _pdf_md_parser_version(),
+        "parser_config": _pdf_md_parser_config(lang),
+    }
+
+
+def _pdf_md_cache_is_fresh(
+    md_path: Path,
+    expected_metadata: dict,
+) -> bool:
+    """
+    判断现有 Markdown 缓存是否可以复用。
+
+    必须同时满足：
+
+    1. Markdown存在并且非空。
+    2. metadata存在并且是合法 JSON。
+    3. metadata结构版本一致。
+    4. PDF SHA256一致。
+    5. PDF大小一致。
+    6. 解析器版本一致。
+    7. 解析配置一致。
+    """
+    if not md_path.exists():
+        return False
+
+    if md_path.stat().st_size <= 0:
+        return False
+
+    meta_path = _pdf_md_cache_meta_path(md_path)
+
+    try:
+        cached_metadata = json.loads(
+            meta_path.read_text(encoding="utf-8")
+        )
+    except Exception:
+        # metadata不存在、损坏或无法读取，
+        # 都不能证明 Markdown 对应当前 PDF。
+        return False
+
+    cache_keys = (
+        "cache_schema_version",
+        "source_sha256",
+        "source_size",
+        "parser_version",
+        "parser_config",
+    )
+
+    for key in cache_keys:
+        if (
+            cached_metadata.get(key)
+            != expected_metadata.get(key)
+        ):
+            return False
+
+    return True
+
+
+def _write_pdf_md_cache_metadata(
+    md_path: Path,
+    metadata: dict,
+) -> Path:
+    """
+    将缓存 metadata 写到 Markdown旁边。
+
+    使用临时文件 + replace，避免程序中途中断时
+    留下半个 JSON 文件。
+    """
+    meta_path = _pdf_md_cache_meta_path(md_path)
+
+    payload = dict(metadata)
+    payload["generated_at"] = (
+        datetime.now(timezone.utc).isoformat()
+    )
+
+    tmp_path = meta_path.with_name(
+        f"{meta_path.name}.tmp"
+    )
+
+    tmp_path.write_text(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 同一磁盘上的 replace 通常是原子操作。
+    tmp_path.replace(meta_path)
+
+    return meta_path
+
 
 
 def _is_mineru_offload_error(exc: Exception) -> bool:
@@ -329,17 +561,62 @@ def pdf_to_md_first_step(
         return None
 
     stem = pdf_path.stem
-    cached_md = config.local_md_dir / f"{stem}.md"
-    if cached_md.exists() and cached_md.stat().st_size > 0:
+
+    # 确保 Markdown 输出目录存在。
+    config.local_md_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    cached_md = (
+        config.local_md_dir
+        / f"{stem}.md"
+    )
+
+    # 根据当前 PDF、代码版本和解析配置，
+    # 计算这次运行期望的缓存身份信息。
+    expected_cache_metadata = (
+        _build_pdf_md_cache_metadata(
+            pdf_path,
+            lang=lang,
+        )
+    )
+
+    # 只有 Markdown及其 sidecar metadata
+    # 都与当前输入完全匹配时才复用。
+    if _pdf_md_cache_is_fresh(
+        cached_md,
+        expected_cache_metadata,
+    ):
         if hooks:
-            hooks.emit_status("Processing [0/7]: PDF -> MD (cache hit)")
+            hooks.emit_status(
+                "Processing [0/7]: "
+                "PDF -> MD (cache hit)"
+            )
             hooks.emit_progress(10)
-            hooks.emit_info(f"Cache hit: reuse MD {cached_md.name}")
+            hooks.emit_info(
+                f"Cache hit: reuse MD "
+                f"{cached_md.name}"
+            )
+
         return cached_md
 
-    if hooks:
-        hooks.emit_status("Processing [0/7]: PDF -> MD")
-        hooks.emit_progress(3)
+    # 存在旧 Markdown但缓存身份不匹配。
+    # 不立即删除旧文件，等新的 MinerU 解析成功后再覆盖。
+    if (
+        cached_md.exists()
+        and cached_md.stat().st_size > 0
+        and hooks
+    ):
+        hooks.emit_info(
+            "MD cache metadata missing or stale; "
+            f"reparsing {pdf_path.name}"
+        )
+
+
+        if hooks:
+            hooks.emit_status("Processing [0/7]: PDF -> MD")
+            hooks.emit_progress(3)
 
     apply_default_windows_ai_cache_env()
     mineru_tmp_dir = get_mineru_tmp_dir()
@@ -365,9 +642,11 @@ def pdf_to_md_first_step(
                     path_list=[pdf_path],
                     output_dir=str(tmp_out_dir),
                     lang=lang,
-                    backend="hybrid-auto-engine",
-                    method="auto",
-                    lmdeploy_backend="pytorch",
+                    backend=_PDF_MD_BACKEND,
+                    method=_PDF_MD_METHOD,
+                    lmdeploy_backend=(
+                        _PDF_MD_LMDEPLOY_BACKEND
+                    ),
                 )
             except Exception as exc:
                 if not _should_retry_pipeline_after_hybrid_error(exc):
@@ -423,11 +702,33 @@ def pdf_to_md_first_step(
         if hooks:
             hooks.emit_status("Processing [0/7]: PDF -> MD (finalizing)")
             hooks.emit_progress(9)
-        dst_md_path = config.local_md_dir / f"{stem}.md"
-        shutil.copyfile(md_path, dst_md_path)
+        dst_md_path = (
+            config.local_md_dir
+            / f"{stem}.md"
+        )
+
+        # 先复制真正的 Markdown。
+        shutil.copyfile(
+            md_path,
+            dst_md_path,
+        )
+
+        # 只有 Markdown成功生成并复制后，
+        # 才写入与它匹配的 metadata。
+        _write_pdf_md_cache_metadata(
+            dst_md_path,
+            expected_cache_metadata,
+        )
+
         if hooks:
-            hooks.emit_status("Processing [0/7]: PDF -> MD completed")
+            hooks.emit_status(
+                "Processing [0/7]: PDF -> MD completed"
+            )
             hooks.emit_progress(10)
+            hooks.emit_info(
+                "PDF -> MD cache metadata written: "
+                f"{_pdf_md_cache_meta_path(dst_md_path).name}"
+            )
         return dst_md_path
 
 
