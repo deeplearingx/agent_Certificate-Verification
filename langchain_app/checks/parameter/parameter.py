@@ -73,6 +73,7 @@ from .knowledge.retrieval import (
     filter_kb_entries,
     parse_kb_entry,
 )
+from langchain_app.retrieval.cnas import search_calibration_by_criterion as cnas_search_by_criterion
 from .knowledge.semantic import (
     infer_param_semantics,
     KbCapability,
@@ -721,6 +722,50 @@ def check_parameters(
         basis_code_norm = norm_code(basis_code) if basis_code else None
 
         if basis_code_norm:
+            # ── CNAS 规程范围预检 ──
+            # 只处理 CNAS 库中有的规程编号；不在 CNAS 范围内的规程不属于本部门认可范围，跳过。
+            _cnas_in_scope = False
+            try:
+                _cnas_resp = cnas_search_by_criterion(criterion, cfg, k=1)
+                if _cnas_resp.diagnostic.is_ok:
+                    for _hit in _cnas_resp:
+                        _hit_basis = extract_basis_code(
+                            str(_hit.metadata.get("校准依据", "") or _hit.metadata.get("file_code", "") or "")
+                        )
+                        if _hit_basis and norm_code(_hit_basis) == basis_code_norm:
+                            _cnas_in_scope = True
+                            break
+            except Exception:
+                pass  # CNAS 检索异常不阻断主流程，继续走 KB 检索
+
+            if not _cnas_in_scope:
+                # 规程不在 CNAS 认可范围内 → 跳过核验，仅做说明
+                skip_note = (
+                    f"规程 {basis_code} 不在 CNAS 认可范围（非本部门负责），跳过参数核验"
+                )
+                print(f"  [跳过] {skip_note}")
+                results_map[0] = (
+                    "### [跳过] 非本部门认可范围\n"
+                    f"- 证书依据: {criterion}\n"
+                    f"- 提取规程代号: {basis_code}\n"
+                    f"- 结果: {skip_note}。\n"
+                )
+                criterion_rows = []
+                _append_audit_section(
+                    "\n".join(
+                        _render_basis_audit_section(
+                            criterion=criterion,
+                            instrument_name=instrument_name,
+                            total_params=total_params,
+                            total_measurement_points=total_measurement_points,
+                            rows=criterion_rows,
+                        )
+                    )
+                )
+                basis_preview_sections.append("\n".join(_render_basis_preview_section(criterion, results_map)))
+                continue
+
+            # ── 参数知识库同依据条目匹配 ──
             def _entry_basis_candidates(item: Dict[str, Any]) -> List[str]:
                 return [
                     str(item.get("file_code", "") or ""),
@@ -748,16 +793,17 @@ def check_parameters(
             if not kb_items_same_basis:
                 reason = (
                     f"知识库中找不到与规程 {basis_code} 一致的条目，"
-                    "因此该依据下全部参数按 ERROR 记录"
+                    "因此该依据下全部参数按 REVIEW 处理（KB 缺项）"
                 )
                 criterion_rows.extend(
-                    _build_error_rows_for_params(all_cert_params, basis_code=criterion, reason=reason)
+                    _build_review_rows_for_params(all_cert_params, basis_code=criterion, reason=reason)
                 )
                 results_map[0] = (
-                    "### [错误] 核验终止（依据一致性失败）\n"
+                    "### [REVIEW] KB 缺项\n"
                     f"- 证书依据: {criterion}\n"
                     f"- 提取规程代号: {basis_code}\n"
-                    f"- 结果: 知识库中找不到与该规程一致的条目，因此跳过核验并返回 ERROR。\n"
+                    f"- 结果: 知识库中找不到与该规程一致的条目，该规程在 CNAS 认可范围内但参数 KB 未覆盖，"
+                    "跳过核验并返回 REVIEW/kb_coverage_gap。\n"
                     f"- 处理建议: 请补充/导入 {basis_code} 对应的 KB 条目后再核验。"
                 )
                 _append_audit_section(

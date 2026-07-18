@@ -456,7 +456,15 @@ def check_cycle_reasonableness(
                     })
 
                 if db_entries:
+                    # 保存检索元数据，避免被 _try_deterministic_then_llm 覆盖
+                    _retrieval_snapshot = {k: result.get(k) for k in (
+                        "_retrieval_code", "_retrieval_fallback",
+                        "_retrieval_collection", "_retrieval_db_dir",
+                    ) if result.get(k) is not None}
                     result = _try_deterministic_then_llm(db_entries, "华为数据库")
+                    # 恢复检索元数据
+                    for k, v in _retrieval_snapshot.items():
+                        result[k] = v
                     if result.get("find", 0) == 1:
                         all_db_entries.extend(db_entries)
 
@@ -485,7 +493,15 @@ def check_cycle_reasonableness(
                     })
 
                 if db_entries:
+                    # 保存检索元数据，避免被 _try_deterministic_then_llm 覆盖
+                    _retrieval_snapshot = {k: result.get(k) for k in (
+                        "_retrieval_code", "_retrieval_fallback",
+                        "_retrieval_collection", "_retrieval_db_dir",
+                    ) if result.get(k) is not None}
                     result = _try_deterministic_then_llm(db_entries, "通用数据库")
+                    # 恢复检索元数据
+                    for k, v in _retrieval_snapshot.items():
+                        result[k] = v
                     if result.get("find", 0) == 1:
                         all_db_entries.extend(db_entries)
 

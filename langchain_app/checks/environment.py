@@ -73,9 +73,9 @@ def _render_environment_unavailable_table() -> str:
     return (
         "| 项目 | 要求 | 实际 | 判定 | 说明 |\n"
         "| --- | --- | --- | --- | --- |\n"
-        "| 温度 | 未获取到要求 | 未知 | 待定 | 环境温度知识库未返回有效要求记录，无法自动判断。 |\n"
-        "| 湿度 | 未获取到要求 | 未知 | 待定 | 环境湿度知识库未返回有效要求记录，无法自动判断。 |\n"
-        "| 温差 | 未获取到要求 | 未知 | 待定 | 环境温差知识库未返回有效要求记录，无法自动判断。 |"
+        "| 温度 | 未获取到要求 | 未知 | REVIEW | 环境温度知识库未返回有效要求记录，无法自动判断。 |\n"
+        "| 湿度 | 未获取到要求 | 未知 | REVIEW | 环境湿度知识库未返回有效要求记录，无法自动判断。 |\n"
+        "| 温差 | 未获取到要求 | 未知 | REVIEW | 环境温差知识库未返回有效要求记录，无法自动判断。 |"
     )
 
 
@@ -201,8 +201,8 @@ def _render_deterministic_environment_table(
 def verify_with_llm(
     llm_client: Optional[LLMClient],
     criterion: str,
-    current_temp: Optional[float],
-    current_hum: Optional[float],
+    temp_text: str,
+    humidity_text: str,
     db_entries: List[Dict[str, Any]]
 ) -> str:
     """
@@ -211,8 +211,8 @@ def verify_with_llm(
     Args:
         llm_client: LLMClient 实例
         criterion: 校准依据
-        current_temp: 当前温度
-        current_hum: 当前湿度
+        temp_text: 温度原文（如 "24.2℃" 或 "(24.2~24.5)℃"）
+        humidity_text: 相对湿度原文
         db_entries: 数据库匹配记录
 
     Returns:
@@ -236,8 +236,8 @@ def verify_with_llm(
 
     user_prompt = (
         f"校准依据：{criterion}\n"
-        f"当前温度：{current_temp} ℃\n"
-        f"当前湿度：{current_hum} %\n"
+        f"当前温度：{temp_text}\n"
+        f"当前湿度：{humidity_text}\n"
         f"向量数据库检索的前5条相关要求：{db_text}\n"
         f"请判断当前温度、湿度和温差是否符合要求，并在表格中说明理由。"
     )
@@ -280,10 +280,10 @@ def check_environment(
     humidity_text = props.get("相对湿度", "")
     criteria_list = props.get("校准依据", [])
 
-    current_temp = extract_numbers_from_str(temp_text)
-    current_temp = current_temp[0] if current_temp else None
-    current_hum = extract_numbers_from_str(humidity_text)
-    current_hum = current_hum[0] if current_hum else None
+    current_temp_vals = extract_numbers_from_str(temp_text)
+    current_temp_val = current_temp_vals[0] if current_temp_vals else None
+    current_hum_vals = extract_numbers_from_str(humidity_text)
+    current_hum_val = current_hum_vals[0] if current_hum_vals else None
 
     temp_service = create_temperature_retrieval_service(cfg)
     client = llm_client
@@ -413,8 +413,8 @@ def check_environment(
         hum_req = first_entry.get("相对湿度要求", "")
         range_req = first_entry.get("最大温度变化范围", "")
 
-        temp_result = _check_value_in_range(current_temp, temp_req, "温度", "℃")
-        hum_result = _check_value_in_range(current_hum, hum_req, "湿度", "%")
+        temp_result = _check_value_in_range(current_temp_val, temp_req, "温度", "℃")
+        hum_result = _check_value_in_range(current_hum_val, hum_req, "湿度", "%")
         # 温差：如有证书温差值则比较，否则跳过
         range_cert = extract_numbers_from_str(temp_text)
         range_cert_val = (max(range_cert) - min(range_cert)) if len(range_cert) >= 2 else None
@@ -448,7 +448,7 @@ def check_environment(
             )
         else:
             # 存在无法解析的复杂条件 → 调 LLM 做辅助判断
-            llm_result = verify_with_llm(client, criterion, current_temp, current_hum, db_entries)
+            llm_result = verify_with_llm(client, criterion, temp_text, humidity_text, db_entries)
             report.add_section(f"\n## 依据 {code} 核验结果（LLM辅助）：\n{llm_result}\n")
 
     return report.render()

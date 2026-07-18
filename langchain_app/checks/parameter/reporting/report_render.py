@@ -321,6 +321,7 @@ def _classify_review_reason(reason: str) -> str:
         for token in (
             "kb无对应参数",
             "kb未覆盖",
+            "知识库中找不到",
             "same basis missing kb subtype",
             "no candidates for basis code",
         )
@@ -484,6 +485,16 @@ def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
             summary["real_fail"] += 1
         elif status == "ERROR":
             summary["error"] += 1
+            # ERROR 也可能是 KB 未覆盖等原因导致的，需分类计数
+            reason_type = _classify_review_reason(row.reason)
+            if reason_type == "kb_coverage_gap":
+                summary["kb_missing_review"] += 1
+            elif reason_type == "source_field_gap":
+                summary["field_gap_review"] += 1
+            elif reason_type == "semantic_ambiguity":
+                summary["semantic_review"] += 1
+            else:
+                summary["other_review"] += 1
         else:
             summary["review"] += 1
             reason_type = _row_review_reason_type(row)

@@ -205,7 +205,7 @@ def check_certificate_integrity(
     )
     report.add_section("# [报告] 校准证书完整性核验报告")
     report.add_section(f"**证书文件**：{os.path.basename(json_file)}")
-    report.add_section(f"**是否CNAS**：[完成] {is_cnas}")
+    report.add_section(f"**是否CNAS**：PASS {is_cnas}")
 
     report.add_section("## 一、被测仪器信息")
     report.add_section(f"- 仪器名称：{instrument_name}")
@@ -251,10 +251,10 @@ def check_certificate_integrity(
     all_fields = [instrument_name, model_name, manufacturer, temp_raw, hum_raw]
 
     if any(f in ["N/A", ""] for f in all_fields):
-        report.add_section("> **状态**：[警告] 数据不完整")
+        report.add_section("> **状态**：REVIEW 数据不完整")
         report.add_section("> **结论**：证书可能存在缺陷，建议进一步核验。")
     else:
-        report.add_section("> **状态**：[完成] 信息完整")
+        report.add_section("> **状态**：PASS 信息完整")
         report.add_section("> **结论**：所有必填字段均已填写，格式符合要求。")
 
     final_report = report.render()
