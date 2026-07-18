@@ -159,6 +159,15 @@ def build_chroma_from_excel(
     print("\n🎉 入库完成")
     print("📦 集合总记录数:", coll.count())
 
+    # ── 后置处理：创建 _active_pointer.json，兼容主线蓝绿切换 ──
+    try:
+        from _post_build import finalize_db
+        finalize_db(db_dir=db_dir, logical_name=collection_name)
+    except ImportError:
+        print("⚠️ 未找到 _post_build.py，跳过蓝绿兼容处理")
+    except Exception as e:
+        print(f"⚠️ 后置处理失败（不影响建库）: {e}")
+
 
 # ===================== 入口 =====================
 if __name__ == "__main__":

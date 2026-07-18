@@ -499,9 +499,20 @@ def check_cycle_reasonableness(
                 "policy_fallback": True
             }]
 
+            # 保留前置步骤（华为/通用库）检索异常信息，避免被后续赋值覆盖
+            _prev_errors = {k: result.get(k) for k in (
+                "_huawei_error", "_general_error",
+                "_retrieval_code", "_retrieval_fallback",
+                "_retrieval_collection", "_retrieval_db_dir",
+            ) if result.get(k)}
+
             # 默认值也用确定性比较（可以比较则不调 LLM）
             result = _try_deterministic_then_llm(default_entry, "默认标准(兜底)")
             result["policy_fallback"] = True
+
+            # 恢复前置检索异常信息
+            for k, v in _prev_errors.items():
+                result[k] = v
 
             if result.get("find", 0) == 1:
                 all_db_entries.extend(default_entry)
@@ -510,7 +521,8 @@ def check_cycle_reasonableness(
                 all_db_entries.extend(default_entry)
 
             # Phase 5: retrieval traceability for policy fallback
-            result["_retrieval_code"] = "POLICY_FALLBACK"
+            if "_retrieval_code" not in result:
+                result["_retrieval_code"] = "POLICY_FALLBACK"
 
         llm_results.append(result)
 

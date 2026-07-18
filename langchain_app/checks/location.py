@@ -233,6 +233,28 @@ def search_instruments_by_basis_code(
             "_collection": cnas_response.collection,
         }
 
+    # Phase 2: CNAS 检索非系统异常 → 记录诊断码但不中断流程
+    if diag.code == DiagnosticCode.EMPTY_COLLECTION:
+        return {
+            "basis": basis,
+            "basis_norm": basis_norm,
+            "used_where_contains": None,
+            "hits_total": 0,
+            "instruments": [],
+            "_error": False,
+            "_warning": True,
+            "_warning_message": f"CNAS集合存在但为空 [{diag.code.value}]: {diag.message}",
+            "_diagnostic_code": diag.code.value,
+            "_fallback_used": diag.fallback_used,
+            "_db_dir": cnas_response.db_dir,
+            "_collection": cnas_response.collection,
+            "_warning_not_empty": False,
+        }
+
+    if diag.code == DiagnosticCode.METADATA_INCOMPLETE:
+        # 元数据不完整：仍然解析现有的 hits，通过下方的 _diag_info 传递警告信息
+        pass
+
     raw_hits: List[Dict[str, Any]] = []
     for hit in cnas_response:
         metadata = hit.metadata
@@ -314,8 +336,19 @@ def verify_calibration_location(
     topk: int = 5,
     llm_client: Optional[LLMClient] = None,
     _preloaded_hits: Optional[List[Dict[str, Any]]] = None,
+    _addr_diagnostic_code: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """校准地点核验（按*号分流）"""
+    """校准地点核验（按*号分流）
+
+    Args:
+        cfg: 应用配置。
+        location_text: 证书中的校准地点文本。
+        has_star: 仪器名称是否携带 CNAS 限制标记（* 等）。
+        topk: 地址检索 top K。
+        llm_client: LLM 客户端。
+        _preloaded_hits: 预加载的地址检索命中列表。
+        _addr_diagnostic_code: 地址检索的诊断码（用于非系统异常分支）。
+    """
     loc = (location_text or "").strip()
     if not loc:
         return {
@@ -353,6 +386,55 @@ def verify_calibration_location(
             "specificity_detail": None,
             "db_hits": [],
         }
+
+    # Phase 2: 地址检索非系统异常 → REVIEW（区分原因类型）
+    if _addr_diagnostic_code:
+        if _addr_diagnostic_code == "METADATA_INCOMPLETE":
+            return {
+                "status": "REVIEW",
+                "reason": f"REVIEW/kb_coverage_gap: 地址库返回的条目关键字段缺失（校准地址/专业室），无法自动判定，需人工复核",
+                "diagnostic_code": "METADATA_INCOMPLETE",
+                "has_star": has_star,
+                "matched_db": False,
+                "contains_hit": False,
+                "contains_addr": None,
+                "best_dist": None,
+                "threshold": None,
+                "specificity_source": None,
+                "specificity_detail": None,
+                "db_hits": hits,
+            }
+        if _addr_diagnostic_code == "EMPTY_COLLECTION":
+            return {
+                "status": "REVIEW",
+                "reason": f"REVIEW/kb_coverage_gap: 地址集合存在但为空，无法进行地址匹配，需人工复核",
+                "diagnostic_code": "EMPTY_COLLECTION",
+                "has_star": has_star,
+                "matched_db": False,
+                "contains_hit": False,
+                "contains_addr": None,
+                "best_dist": None,
+                "threshold": None,
+                "specificity_source": None,
+                "specificity_detail": None,
+                "db_hits": hits,
+            }
+        if _addr_diagnostic_code == "LOW_SIMILARITY" and not has_star:
+            # 无星号 + 低相似度 → REVIEW（而不是直接 FAIL）
+            return {
+                "status": "REVIEW",
+                "reason": f"REVIEW/low_similarity: 地址检索未匹配到足够相似的库内地址，建议人工核实校准地点",
+                "diagnostic_code": "LOW_SIMILARITY",
+                "has_star": has_star,
+                "matched_db": False,
+                "contains_hit": False,
+                "contains_addr": None,
+                "best_dist": None,
+                "threshold": None,
+                "specificity_source": None,
+                "specificity_detail": None,
+                "db_hits": hits,
+            }
 
     best = hits[0] if hits else None
     best_dist = best["distance"] if best else None
@@ -523,6 +605,11 @@ def render_cnas_instrument_table(basis_details: List[Dict[str, Any]]) -> str:
         lines.append("- *号最终判定：**False**（CNAS 检索异常，无法判定*号，默认 False）")
         return "\n".join(lines)
 
+    # Phase 2: 检查 CNAS 检索是否有警告（EMPTY_COLLECTION 等）
+    warnings = [out for out in basis_details if out.get("_warning")]
+    for warn in warnings:
+        lines.append(f"> **WARNING:** {warn.get('_warning_message', '')}")
+
     flat: List[Dict[str, Any]] = []
     for out in basis_details:
         basis = out.get("basis", "N/A")
@@ -637,6 +724,7 @@ def check_location(
         topk=5,
         llm_client=client,
         _preloaded_hits=addr_hits,
+        _addr_diagnostic_code=addr_diag.get("_diagnostic_code"),
     )
 
     # ============ 报告输出 ============

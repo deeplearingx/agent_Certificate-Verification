@@ -337,6 +337,29 @@ def check_environment(
             db_entries.append(_normalize_temperature_entry(hit.metadata))
             entry_distances.append(hit.distance)
 
+        # Phase 2: METADATA_INCOMPLETE → REVIEW，不送入确定性比较或 LLM
+        if diag.code == DiagnosticCode.METADATA_INCOMPLETE:
+            report.add_section(f"## 依据 {code} 向量数据库检索结果：")
+            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir} | **诊断码:** {diag.code.value}")
+            if diag.fallback_used:
+                report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
+            report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 |")
+            report.add_section("| --- | --- | --- | --- | --- | --- | --- |")
+            for rec in db_entries:
+                report.add_section(
+                    f"| {rec['INSTRUMENT_NAME']} | {rec['FILE_CODE']} | {rec['FILE_NAME']} | "
+                    f"{rec['温度要求']} | {rec['相对湿度要求']} | {rec['最大温度变化范围']} | {rec['认可组织']} |"
+                )
+            report.add_section("")
+            report.add_section(
+                f"## 依据 {code} 核验结果：\n"
+                "> **REVIEW / 元数据不完整:** 温度知识库返回的条目缺失关键字段（温度要求/相对湿度要求/最大温度变化范围），"
+                "无法自动判断环境条件是否合格，需人工复核。\n"
+                + _render_environment_unavailable_table()
+                + "\n"
+            )
+            continue
+
         # Filter entries by org (configurable) and keep only meaningful ones
         db_entries, entry_distances = _filter_entries_by_org(
             db_entries, entry_distances, cfg

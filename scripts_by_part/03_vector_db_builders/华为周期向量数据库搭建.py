@@ -173,6 +173,16 @@ def main():
 
     # ---------- 构建/加载向量库 ----------
     index = init_vector_store(nodes, embed_model, Config.DB_DIR, "huawei_cycle_data")
+
+    # ── 后置处理：创建 _active_pointer.json，兼容主线蓝绿切换 ──
+    try:
+        from _post_build import finalize_db
+        finalize_db(db_dir=Config.DB_DIR, logical_name="huawei_cycle_data")
+    except ImportError:
+        print("⚠️ 未找到 _post_build.py，跳过蓝绿兼容处理")
+    except Exception as e:
+        print(f"⚠️ 后置处理失败（不影响建库）: {e}")
+
     retriever = index.as_retriever(similarity_top_k=Config.TOP_K)
     response_synthesizer = get_response_synthesizer(verbose=True)
 
