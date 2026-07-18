@@ -244,11 +244,15 @@ if uploaded_file is not None:
         sync_btn = st.button("🚀 开始同步", type="primary", use_container_width=False)
     with col_rebuild:
         if rebuild_needed:
-            st.warning("⚠️ 当前库由旧版脚本创建（缺少 source_hash），首次同步将导致数据翻倍。")
+            st.warning(
+                "⚠️ 当前库由旧版脚本创建（缺少 source_hash 元数据），"
+                "首次同步将自动补充 source_hash 并切换至新集合，数据不会翻倍。"
+                "建议勾选下方「全量重建」选项以获得最佳效果。"
+            )
         force_rebuild = st.checkbox(
             "🔁 全量重建（清空后重新写入全部记录）",
             value=rebuild_needed,
-            help="勾选后先清空旧库再写入所有记录，避免数据重复。首次同步建议勾选。",
+            help="勾选后清空旧集合再写入所有记录（蓝绿切换，旧集合自动清理，数据不会重复）。首次同步建议勾选。",
         )
 
     if sync_btn:
