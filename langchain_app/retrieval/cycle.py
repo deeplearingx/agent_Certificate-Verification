@@ -134,7 +134,15 @@ class CycleRetrievalService:
             )
 
         if docs:
-            diagnostic = Diagnostic(code=DiagnosticCode.OK)
+            # 规范 §4.3: 向量搜索不可用时，词法降级应标记 REVIEW/EMBEDDING_UNAVAILABLE
+            if self.general_db.last_search_used_fallback:
+                diagnostic = Diagnostic(
+                    code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
+                    message="向量模型不可用，已降级为词法匹配",
+                    fallback_used=True,
+                )
+            else:
+                diagnostic = Diagnostic(code=DiagnosticCode.OK)
         else:
             diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
                                     message="未匹配到通用周期记录")
@@ -219,7 +227,15 @@ class CycleRetrievalService:
             )
 
         if docs:
-            diagnostic = Diagnostic(code=DiagnosticCode.OK)
+            # 规范 §4.3: 向量搜索不可用时，词法降级应标记 REVIEW/EMBEDDING_UNAVAILABLE
+            if self.huawei_db.last_search_used_fallback:
+                diagnostic = Diagnostic(
+                    code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
+                    message="向量模型不可用，已降级为词法匹配",
+                    fallback_used=True,
+                )
+            else:
+                diagnostic = Diagnostic(code=DiagnosticCode.OK)
         else:
             diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
                                     message="未匹配到华为周期记录")

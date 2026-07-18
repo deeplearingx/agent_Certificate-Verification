@@ -61,6 +61,8 @@ def test_similarity_search_prefers_vector_query(monkeypatch):
     assert docs[0].page_content == "vector-doc"
     assert docs[0].metadata["source"] == "vector"
     assert docs[0].metadata["distance"] == 0.25
+    # 向量搜索成功时不应标记降级
+    assert not db.last_search_used_fallback
 
 
 def test_similarity_search_falls_back_to_manual_matching(monkeypatch):
@@ -83,6 +85,33 @@ def test_similarity_search_falls_back_to_manual_matching(monkeypatch):
     assert len(docs) == 1
     assert docs[0].page_content == "manual-doc"
     assert scored == [(fallback_doc, 3.0)]
+    # 词法降级时 last_search_used_fallback 应为 True
+    assert db.last_search_used_fallback
+    # similarity_search_with_score 也标记降级
+    db.similarity_search_with_score("query", k=1)
+    assert db.last_search_used_fallback
+
+
+def test_last_search_used_fallback_reset_on_vector_success(monkeypatch):
+    """验证 last_search_used_fallback 在向量搜索成功后被重置为 False。"""
+    db = _build_db()
+    collection = _FakeCollection(
+        query_result={
+            "documents": [["vector-doc"]],
+            "metadatas": [[{"source": "vector"}]],
+            "distances": [[0.25]],
+        }
+    )
+
+    monkeypatch.setattr(db, "_open_raw_collection", lambda: collection)
+    monkeypatch.setattr(db, "_get_query_embedding", lambda query: [0.1, 0.2, 0.3])
+
+    # 先模拟一次降级
+    db._last_fallback_used = True
+
+    # 向量搜索应重置标志
+    db.similarity_search("query", k=1)
+    assert not db.last_search_used_fallback
 
 
 def test_load_records_reads_persisted_collection_in_pages(monkeypatch):

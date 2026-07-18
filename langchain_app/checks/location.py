@@ -255,6 +255,9 @@ def search_instruments_by_basis_code(
         # 元数据不完整：仍然解析现有的 hits，通过下方的 _diag_info 传递警告信息
         pass
 
+    # 记录 CNAS 原始返回总数（用于区分"无同依据"和"库无数据"）
+    total_cnas_hits_before_filter = len(cnas_response.hits)
+
     raw_hits: List[Dict[str, Any]] = []
     for hit in cnas_response:
         metadata = hit.metadata
@@ -291,13 +294,23 @@ def search_instruments_by_basis_code(
     instruments = list(best.values())
     instruments.sort(key=lambda x: (x["distance"] is None, x["distance"]))
 
+    # 规范 §4.3: CNAS 有数据但经依据号过滤后无同依据条目 → NO_SAME_BASIS
+    if not instruments and total_cnas_hits_before_filter > 0 and diag.code != DiagnosticCode.NO_SAME_BASIS:
+        # CNAS 库有其他依据的数据，但当前依据号在库中无匹配条目
+        final_diag_code = DiagnosticCode.NO_SAME_BASIS.value
+        _no_same_basis = True
+    else:
+        final_diag_code = diag.code.value
+        _no_same_basis = False
+
     return {
         "basis": basis,
         "basis_norm": basis_norm,
         "used_where_contains": used_where,
         "hits_total": len(raw_hits),
         "instruments": instruments,
-        "_diagnostic_code": diag.code.value,
+        "_diagnostic_code": final_diag_code,
+        "_no_same_basis": _no_same_basis,
         "_fallback_used": diag.fallback_used,
         "_db_dir": cnas_response.db_dir,
         "_collection": cnas_response.collection,
@@ -629,7 +642,14 @@ def render_cnas_instrument_table(basis_details: List[Dict[str, Any]]) -> str:
             flat.append(x)
 
     if not flat:
-        lines.append("> CNAS 仪器库未检索到与证书依据一致的仪器记录（instruments=0）。")
+        # 区分"库无数据"和"有数据但无同依据"
+        no_same_basis_details = [out for out in basis_details if out.get("_no_same_basis")]
+        if no_same_basis_details:
+            lines.append("> **NO_SAME_BASIS:** CNAS 数据库存在数据，但未检索到与证书依据一致的仪器记录。")
+            for detail in no_same_basis_details:
+                lines.append(f"> 依据号: {detail.get('basis', 'N/A')}，CNAS 检索诊断码: {detail.get('_diagnostic_code', 'N/A')}")
+        else:
+            lines.append("> CNAS 仪器库未检索到与证书依据一致的仪器记录（instruments=0）。")
         lines.append("- *号最终判定：**False**（未检到仪器，默认False）")
         return "\n".join(lines)
 

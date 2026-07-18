@@ -23,12 +23,14 @@ from langchain_app.retrieval.types import DiagnosticCode, RetrievalResponse
 class _FakeDb:
     """模拟 VectorDatabase，不依赖真实 Chroma。"""
 
-    def __init__(self, docs=None, count=None, search_error=None, filter_result=None):
+    def __init__(self, docs=None, count=None, search_error=None, filter_result=None,
+                 last_search_used_fallback=False):
         self.docs = docs or []
         self._count = count
         self.search_error = search_error
         self.filter_result = filter_result
         self.last_filter_condition = None
+        self._last_search_used_fallback = last_search_used_fallback
 
     def similarity_search(self, query, k=5, filter_condition=None):
         self.last_filter_condition = filter_condition
@@ -37,6 +39,10 @@ class _FakeDb:
         if filter_condition and self.filter_result is not None:
             return self.filter_result
         return self.docs
+
+    @property
+    def last_search_used_fallback(self):
+        return self._last_search_used_fallback
 
     def count(self):
         if self._count is not None:

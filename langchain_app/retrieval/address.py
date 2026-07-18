@@ -109,11 +109,21 @@ class AddressRetrievalService:
                     not any(str(d.metadata.get(f, "") or "").strip() for f in _key_addr_fields)
                     for d in contains_docs
                 )
-                diagnostic = Diagnostic(
-                    code=DiagnosticCode.METADATA_INCOMPLETE if all_incomplete else DiagnosticCode.OK,
-                    message="地址知识条目关键字段全部缺失（校准地址/专业室）" if all_incomplete
-                            else f"精确/包含匹配命中",
-                )
+                # 规范 §4.3: 向量搜索不可用时，词法降级应标记 REVIEW/EMBEDDING_UNAVAILABLE
+                if self.db.last_search_used_fallback:
+                    diagnostic = Diagnostic(
+                        code=DiagnosticCode.EMBEDDING_UNAVAILABLE if not all_incomplete else DiagnosticCode.METADATA_INCOMPLETE,
+                        message="向量模型不可用，精确/包含匹配降级为词法匹配"
+                                if not all_incomplete
+                                else "地址知识条目关键字段全部缺失（校准地址/专业室）",
+                        fallback_used=True,
+                    )
+                else:
+                    diagnostic = Diagnostic(
+                        code=DiagnosticCode.METADATA_INCOMPLETE if all_incomplete else DiagnosticCode.OK,
+                        message="地址知识条目关键字段全部缺失（校准地址/专业室）" if all_incomplete
+                                else f"精确/包含匹配命中",
+                    )
                 return response_from_documents(
                     query, contains_docs,
                     db_dir=self.db_dir, collection=self.collection_name, topk=k,
@@ -139,7 +149,15 @@ class AddressRetrievalService:
         try:
             docs = self.db.similarity_search(query, k)
             if docs:
-                diagnostic = Diagnostic(code=DiagnosticCode.OK)
+                # 规范 §4.3: 向量搜索不可用时，词法降级应标记 REVIEW/EMBEDDING_UNAVAILABLE
+                if self.db.last_search_used_fallback:
+                    diagnostic = Diagnostic(
+                        code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
+                        message="向量模型不可用，已降级为词法匹配",
+                        fallback_used=True,
+                    )
+                else:
+                    diagnostic = Diagnostic(code=DiagnosticCode.OK)
                 # 检查关键字段是否全部缺失
                 _key_addr_fields = ("校准地址", "专业室")
                 all_incomplete = all(

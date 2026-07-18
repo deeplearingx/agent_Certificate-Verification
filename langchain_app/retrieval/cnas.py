@@ -97,7 +97,14 @@ class CnasRetrievalService:
         try:
             docs = self.db.similarity_search(query, k, filter_condition)
             if docs:
-                diagnostic = Diagnostic(code=DiagnosticCode.OK)
+                if self.db.last_search_used_fallback:
+                    diagnostic = Diagnostic(
+                        code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
+                        message="向量模型不可用，已降级为词法匹配",
+                        fallback_used=True,
+                    )
+                else:
+                    diagnostic = Diagnostic(code=DiagnosticCode.OK)
             else:
                 # 检查是否因 filter_condition 过滤导致无结果（而非底层无数据）
                 if filter_condition:

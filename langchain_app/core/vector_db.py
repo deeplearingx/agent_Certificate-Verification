@@ -56,6 +56,7 @@ class VectorDatabase:
         self._collection = None
         self._vector_store = None
         self._embedding_init_error: Optional[str] = None
+        self._last_fallback_used: bool = False
 
         if persist_directory is None:
             if self.embedding_model is None:
@@ -398,9 +399,11 @@ class VectorDatabase:
         k: int = 5,
         filter_condition: Optional[Dict[str, Any]] = None,
     ) -> List[Document]:
+        self._last_fallback_used = False
         scored = self._vector_similarity_search(query, k, filter_condition)
         if scored is None:
             scored = self._manual_similarity_search(query, k, filter_condition)
+            self._last_fallback_used = True
         return [doc for doc, _ in scored]
 
     def similarity_search_with_score(
@@ -408,10 +411,17 @@ class VectorDatabase:
         query: str,
         k: int = 5,
     ) -> List[tuple[Document, float]]:
+        self._last_fallback_used = False
         scored = self._vector_similarity_search(query, k, None)
         if scored is None:
             scored = self._manual_similarity_search(query, k, None)
+            self._last_fallback_used = True
         return scored
+
+    @property
+    def last_search_used_fallback(self) -> bool:
+        """上次 similarity_search 是否使用了词法降级（而非向量搜索）。"""
+        return self._last_fallback_used
 
     def get_collection_info(self) -> Dict[str, Any]:
         collection = None

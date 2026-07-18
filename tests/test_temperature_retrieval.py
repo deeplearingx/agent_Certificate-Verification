@@ -23,12 +23,14 @@ from langchain_app.retrieval.types import DiagnosticCode, RetrievalResponse
 class _FakeDb:
     """模拟 VectorDatabase，不依赖真实 Chroma。"""
 
-    def __init__(self, docs=None, count=None, search_error=None, filter_result=None):
+    def __init__(self, docs=None, count=None, search_error=None, filter_result=None,
+                 last_search_used_fallback=False):
         self.docs = docs or []
         self._count = count
         self.search_error = search_error
         self.filter_result = filter_result
         self.last_filter_condition = None
+        self._last_search_used_fallback = last_search_used_fallback
 
     def similarity_search(self, query, k=5, filter_condition=None):
         self.last_filter_condition = filter_condition
@@ -37,6 +39,10 @@ class _FakeDb:
         if filter_condition and self.filter_result is not None:
             return self.filter_result
         return self.docs
+
+    @property
+    def last_search_used_fallback(self):
+        return self._last_search_used_fallback
 
     def count(self):
         if self._count is not None:
@@ -201,3 +207,45 @@ def test_create_temperature_retrieval_service():
     svc = create_temperature_retrieval_service(MockConfig())
     assert isinstance(svc, TemperatureRetrievalService)
     assert svc.db_dir == "/mock/path"
+
+
+# ── EMBEDDING_UNAVAILABLE ─────────────────────────────
+
+def test_temperature_embedding_unavailable(service):
+    """向量搜索降级为词法匹配时 → EMBEDDING_UNAVAILABLE + fallback_used=True。"""
+    docs = [
+        Document(page_content="温度要求 23±5", metadata={
+            "仪器名称": "测试仪器",
+            "FILE_CODE": "JJG 1234-2020",
+            "温度要求": "23±5℃",
+            "相对湿度要求": "≤60%",
+            "最大温度变化范围": "±1℃",
+        }),
+    ]
+    service.db = _FakeDb(docs=docs, count=5, last_search_used_fallback=True)
+    resp = service.search_temperature_requirements("测试仪器", k=3)
+    assert resp.diagnostic.code == DiagnosticCode.EMBEDDING_UNAVAILABLE
+    assert resp.diagnostic.fallback_used is True
+    assert len(list(resp)) == 1
+
+
+def test_temperature_basis_code_embedding_unavailable(service):
+    """依据号精确过滤时向量搜索降级 → EMBEDDING_UNAVAILABLE + fallback_used=True。"""
+    filtered = [
+        Document(page_content="JJG 1234-2020 温度要求", metadata={
+            "仪器名称": "测试仪器A",
+            "FILE_CODE": "JJG 1234-2020",
+            "温度要求": "23±5℃",
+            "相对湿度要求": "≤60%",
+            "最大温度变化范围": "±1℃",
+        }),
+    ]
+    fake_db = _FakeDb(docs=[], count=5, filter_result=filtered,
+                       last_search_used_fallback=True)
+    service.db = fake_db
+
+    resp = service.search_temperature_requirements(
+        "测试仪器", criterion="JJG 1234-2020", k=3, basis_code="JJG 1234-2020",
+    )
+    assert resp.diagnostic.code == DiagnosticCode.EMBEDDING_UNAVAILABLE
+    assert resp.diagnostic.fallback_used is True

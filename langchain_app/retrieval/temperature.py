@@ -96,8 +96,15 @@ class TemperatureRetrievalService:
                     filter_condition={"FILE_CODE": {"$contains": basis_code}},
                 )
                 if filter_docs:
-                    diagnostic = Diagnostic(code=DiagnosticCode.OK,
-                                            message=f"依据号 '{basis_code}' 精确过滤命中")
+                    if self.db.last_search_used_fallback:
+                        diagnostic = Diagnostic(
+                            code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
+                            message=f"向量模型不可用，依据号 '{basis_code}' 精确过滤降级为词法匹配",
+                            fallback_used=True,
+                        )
+                    else:
+                        diagnostic = Diagnostic(code=DiagnosticCode.OK,
+                                                message=f"依据号 '{basis_code}' 精确过滤命中")
                     return response_from_documents(
                         query, filter_docs,
                         db_dir=self.db_dir, collection=self.collection_name, topk=k,
@@ -123,7 +130,15 @@ class TemperatureRetrievalService:
         try:
             docs = self.db.similarity_search(query, k)
             if docs:
-                diagnostic = Diagnostic(code=DiagnosticCode.OK)
+                # 规范 §4.3: 向量搜索不可用时，词法降级应标记 REVIEW/EMBEDDING_UNAVAILABLE
+                if self.db.last_search_used_fallback:
+                    diagnostic = Diagnostic(
+                        code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
+                        message="向量模型不可用，已降级为词法匹配",
+                        fallback_used=True,
+                    )
+                else:
+                    diagnostic = Diagnostic(code=DiagnosticCode.OK)
                 # 检查关键元数据字段是否全部缺失（所有条目都没有温度/湿度/温差数据）
                 _key_temp_fields = ("温度要求", "相对湿度要求", "最大温度变化范围")
                 all_incomplete = all(
