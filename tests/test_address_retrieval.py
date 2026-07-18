@@ -177,6 +177,42 @@ def test_address_contain_match_fallback_to_vector(service):
     assert len(list(resp)) == 1
 
 
+# ── EMBEDDING_UNAVAILABLE ─────────────────────────────────
+
+
+def test_address_embedding_unavailable_vector_fallback(service):
+    """向量搜索降级为词法匹配时 → EMBEDDING_UNAVAILABLE。"""
+    docs = [
+        Document(page_content="校准地址：北京市朝阳区，专业室：长度室", metadata={
+            "校准地址": "北京市朝阳区",
+            "专业室": "长度室",
+        }),
+    ]
+    service.db = _FakeDb(docs=docs, count=5, last_search_used_fallback=True)
+    resp = service.search_addresses("北京市朝阳区", k=3)
+    assert resp.diagnostic.code == DiagnosticCode.EMBEDDING_UNAVAILABLE
+    assert resp.diagnostic.fallback_used is True
+    assert len(list(resp)) == 1
+
+
+def test_address_exact_contain_embedding_unavailable(service):
+    """精确/包含匹配阶段降级 → EMBEDDING_UNAVAILABLE。"""
+    docs = [
+        Document(page_content="校准地址：北京市朝阳区，专业室：长度室", metadata={
+            "校准地址": "北京市朝阳区",
+            "专业室": "长度室",
+        }),
+    ]
+    fake_db = _FakeDb(docs=[], count=5, filter_result=docs,
+                       last_search_used_fallback=True)
+    service.db = fake_db
+
+    resp = service.search_addresses("北京市", k=3)
+    # 包含匹配命中，但向量降级 → EMBEDDING_UNAVAILABLE
+    assert resp.diagnostic.code == DiagnosticCode.EMBEDDING_UNAVAILABLE
+    assert resp.diagnostic.fallback_used is True
+
+
 # ── 工厂函数 ────────────────────────────────────────────
 
 def test_create_address_retrieval_service():

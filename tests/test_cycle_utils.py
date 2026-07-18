@@ -1,9 +1,6 @@
-import pytest
-
-
-chromadb = pytest.importorskip("chromadb")
-pytest.importorskip("sentence_transformers")
-pytest.importorskip("llama_index")
+"""
+Cycle utility tests — 纯函数测试，不依赖 Chroma/embedding。
+"""
 
 from langchain_app.checks.cycle import check_date_logic, parse_date
 

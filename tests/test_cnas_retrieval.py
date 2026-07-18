@@ -146,3 +146,23 @@ def test_create_cnas_retrieval_service():
     svc = create_cnas_retrieval_service(MockConfig())
     assert isinstance(svc, CnasRetrievalService)
     assert svc.db_dir == "/mock/path"
+
+
+# ── EMBEDDING_UNAVAILABLE ─────────────────────────────
+
+def test_cnas_embedding_unavailable(service):
+    """向量搜索降级为词法匹配时 → EMBEDDING_UNAVAILABLE + fallback_used=True。"""
+    docs = [
+        Document(page_content="JJG 1234-2020 频率", metadata={
+            "仪器名称": "频率计",
+            "file_code": "JJG 1234-2020",
+            "standard_name": "JJG 1234-2020",
+            "被测量": "频率",
+            "不确定度": "0.01%",
+        }),
+    ]
+    service.db = _FakeDb(docs=docs, count=5, last_search_used_fallback=True)
+    resp = service.search_calibration_data("频率计 JJG 1234-2020", k=3)
+    assert resp.diagnostic.code == DiagnosticCode.EMBEDDING_UNAVAILABLE
+    assert resp.diagnostic.fallback_used is True
+    assert len(list(resp)) == 1
