@@ -7,7 +7,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from langchain_app.retrieval.sync.sync_api import SyncResult, normalize_record_ids, run_sync
+from langchain_app.retrieval.sync.sync_api import (
+    SchemaValidationError,
+    SyncResult,
+    normalize_record_ids,
+    run_sync,
+    validate_source_records,
+)
 
 
 @pytest.fixture
@@ -194,6 +200,96 @@ class TestRunSync:
             assert "too many deletions" in result.error_message
             # 指针文件不应被写入（validate 失败）
             assert not (tmp_path / "db3" / "_active_pointer.json").exists()
+
+
+# ── Schema Validation ─────────────────────────────────────
+
+
+class TestValidateSourceRecords:
+    def test_valid_records_pass(self):
+        """有效记录 → 无警告。"""
+        records = [
+            ("key1", "text1", {"仪器名称": "A", "依据": "JJG 1", "温度要求": "23±5", "相对湿度要求": "≤60%", "FILE_CODE": "JJG1"}),
+        ]
+        warnings = validate_source_records(records, source_type="temperature")
+        assert warnings == []
+
+    def test_empty_key_raises(self):
+        """空 key → SchemaValidationError。"""
+        with pytest.raises(SchemaValidationError, match="business_key 为空"):
+            validate_source_records([("", "text", {})])
+
+    def test_empty_text_raises(self):
+        """空 text → SchemaValidationError。"""
+        with pytest.raises(SchemaValidationError, match="text 为空"):
+            validate_source_records([("k1", "", {})])
+
+    def test_non_tuple_raises(self):
+        """非三元组 → SchemaValidationError。"""
+        with pytest.raises(SchemaValidationError, match="不是 .str, str, dict. 三元组"):
+            validate_source_records([("k1",)])  # type: ignore
+
+    def test_non_dict_metadata_raises(self):
+        """metadata 非 dict → SchemaValidationError。"""
+        with pytest.raises(SchemaValidationError, match="metadata 不是 dict"):
+            validate_source_records([("k1", "text", ["bad"])])  # type: ignore
+
+    def test_missing_required_fields_emits_warning(self):
+        """temperature 类型缺少必填字段 → 警告。"""
+        records = [
+            ("key1", "text1", {"仪器名称": "A"}),  # 缺依据/温度要求等
+        ]
+        warnings = validate_source_records(records, source_type="temperature")
+        assert len(warnings) == 1
+        assert "FILE_CODE" in warnings[0]
+
+    def test_no_source_type_skips_field_check(self):
+        """不传 source_type → 不校验 metadata 字段。"""
+        records = [("key1", "text1", {})]
+        warnings = validate_source_records(records)
+        assert warnings == []
+
+    def test_address_schema(self):
+        """address 类型校验。"""
+        records = [
+            ("addr_1", "广州市", {"校准地址": "广州市", "专业室": "无线电室"}),
+        ]
+        warnings = validate_source_records(records, source_type="address")
+        assert warnings == []
+
+    def test_run_sync_rejects_bad_records(self, minimal_config, tmp_path):
+        """run_sync 收到非法记录 → success=False。"""
+        result = run_sync(
+            minimal_config,
+            db_dir=str(tmp_path / "bad_db"),
+            collection="test",
+            source_records=[("", "text", {})],  # 空 key
+        )
+        assert result.success is False
+        assert "Schema validation failed" in result.error_message
+
+    def test_run_sync_passes_warnings(self, minimal_config, tmp_path):
+        """run_sync 收到缺字段记录 → 非 fatal 警告。"""
+        records = [("key1", "text", {})]  # temperature 缺字段
+
+        with patch("langchain_app.core.VectorDatabase") as MockVectorDB:
+            mock_db = MagicMock()
+            mock_db.vector_store = MagicMock()
+            mock_db.vector_store.get.return_value = {"ids": [], "metadatas": []}
+            mock_db.count.return_value = 1
+            MockVectorDB.return_value = mock_db
+
+            result = run_sync(
+                minimal_config,
+                db_dir=str(tmp_path / "warn_db"),
+                collection="test",
+                source_records=records,
+                source_type="temperature",
+            )
+            # 缺字段是 warning 而非 error, 同步仍应继续
+            assert result.validation_warnings  # 有警告
+            # 但因为没有 source_hash 的旧库 + 无 active_pointer → 实际走 force_rebuild 或增量
+            # 至少 success 应为 True（空库场景走 force_rebuild 或增量无变更）
 
 
 class TestResolveActiveAndStaging:

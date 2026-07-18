@@ -48,6 +48,73 @@ from langchain_app.retrieval.sync.version_manager import (
 logger = logging.getLogger(__name__)
 
 
+class SchemaValidationError(ValueError):
+    """源记录不符合预期 schema。"""
+
+
+# 各 source_type 的必填 metadata 字段（空列表 = 不校验 metadata）
+SOURCE_SCHEMAS: Dict[str, List[str]] = {
+    "temperature": ["仪器名称", "依据", "温度要求", "相对湿度要求", "FILE_CODE"],
+    "address": ["校准地址", "专业室"],
+    "general_cycle": ["仪器名称", "依据", "建议校准周期"],
+    "huawei_cycle": ["仪器名称", "依据", "建议校准周期"],
+    "cnas": ["仪器名称", "校准依据", "file_code", "被测量", "测量范围", "不确定度"],
+}
+
+
+def validate_source_records(
+    source_records: List[Tuple[str, str, Dict[str, Any]]],
+    source_type: str = "",
+) -> List[str]:
+    """校验 source_records 的结构完整性和必填字段。
+
+    Args:
+        source_records: (business_key, text, metadata) 元组列表。
+        source_type: 数据源类型（如 "temperature"）。空则不校验 metadata 字段。
+
+    Returns:
+        校验警告列表（空列表 = 全部通过）。
+
+    Raises:
+        SchemaValidationError: 记录结构不完整（空 key/空 text/非 dict metadata）。
+    """
+    warnings: List[str] = []
+
+    for i, record in enumerate(source_records):
+        idx = f"[{i}]"
+
+        # 结构校验
+        if not isinstance(record, tuple) or len(record) != 3:
+            raise SchemaValidationError(
+                f"{idx} 记录不是 (str, str, dict) 三元组: {type(record)}"
+            )
+
+        key, text, metadata = record
+
+        if not isinstance(key, str) or not key.strip():
+            raise SchemaValidationError(f"{idx} business_key 为空或非字符串: {key!r}")
+        if not isinstance(text, str) or not text.strip():
+            raise SchemaValidationError(
+                f"{idx} text 为空或非字符串 (key={key!r})"
+            )
+        if not isinstance(metadata, dict):
+            raise SchemaValidationError(
+                f"{idx} metadata 不是 dict (key={key!r}): {type(metadata)}"
+            )
+
+    # 按 source_type 校验必填 metadata 字段
+    required = SOURCE_SCHEMAS.get(source_type, [])
+    if required:
+        for i, (key, text, metadata) in enumerate(source_records):
+            missing = [f for f in required if not metadata.get(f)]
+            if missing:
+                warnings.append(
+                    f"[{i}] (key={key!r}) metadata 缺少必填字段: {', '.join(missing)}"
+                )
+
+    return warnings
+
+
 def _resolve_blue_green(logical_collection: str) -> tuple[str, str]:
     """返回 (slot_a_name, slot_b_name) 两个蓝绿槽位名。"""
     return (
@@ -218,6 +285,22 @@ def run_sync(
         logger.warning(result.error_message)
         return result
 
+    # 0. Schema 校验
+    try:
+        schema_warnings = validate_source_records(source_records, source_type)
+        result.validation_warnings.extend(schema_warnings)
+        if schema_warnings:
+            logger.warning(
+                "Schema validation found %d field issues: %s",
+                len(schema_warnings), "; ".join(schema_warnings[:3]),
+            )
+    except SchemaValidationError as e:
+        result.success = False
+        result.error_message = f"Schema validation failed: {e}"
+        result.duration_seconds = time.time() - start
+        logger.error(result.error_message)
+        return result
+
     try:
         embed_model = getattr(config, "embed_model_path", "BAAI/bge-m3")
         _kb_version = kb_version or getattr(config, "sync_kb_version", "1.0")
@@ -347,7 +430,7 @@ def run_sync(
                 max_deletion_ratio=_max_del_ratio,
                 sample_queries=sample_queries,
             )
-            result.validation_warnings = warnings
+            result.validation_warnings.extend(warnings)
         except ValidationError as e:
             version_mgr.fail_sync(
                 str(e),

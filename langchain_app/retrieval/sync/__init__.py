@@ -60,16 +60,20 @@ def __getattr__(name: str) -> Any:
         }
         return _locals[name]
 
-    if name in {"SyncResult", "run_sync", "build_from_excel"}:
+    if name in {"SyncResult", "run_sync", "build_from_excel", "SchemaValidationError", "validate_source_records"}:
         from langchain_app.retrieval.sync.sync_api import (
+            SchemaValidationError,
             SyncResult,
-            run_sync,
             build_from_excel,
+            run_sync,
+            validate_source_records,
         )
         _locals = {
+            "SchemaValidationError": SchemaValidationError,
             "SyncResult": SyncResult,
-            "run_sync": run_sync,
             "build_from_excel": build_from_excel,
+            "run_sync": run_sync,
+            "validate_source_records": validate_source_records,
         }
         return _locals[name]
 
@@ -93,4 +97,6 @@ __all__ = [
     "SyncResult",
     "run_sync",
     "build_from_excel",
+    "SchemaValidationError",
+    "validate_source_records",
 ]
