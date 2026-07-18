@@ -317,6 +317,7 @@ def check_environment(
             instrument_name=instrument_name,
             criterion=criterion,
             k=getattr(cfg, "topk", 5),
+            basis_code=code,
         )
 
         diag = temp_response.diagnostic

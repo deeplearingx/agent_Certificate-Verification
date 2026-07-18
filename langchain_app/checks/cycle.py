@@ -490,6 +490,18 @@ def check_cycle_reasonableness(
                         all_db_entries.extend(db_entries)
 
         if result.get("find", 0) == 0:
+            # 文档规范 4.5：数据库异常不应误判为业务结果
+            # 若华为/通用库均出现系统异常，不降级到默认值，直接标记 ERROR
+            hw_err = result.get("_huawei_error")
+            gen_err = result.get("_general_error")
+            both_system_error = (is_huawei and hw_err and gen_err) or (not is_huawei and gen_err)
+            if both_system_error:
+                result["_system_error"] = True
+                result["find"] = 0
+                result["reason"] = "知识库系统异常，无法获取周期建议，跳过默认兜底"
+                llm_results.append(result)
+                continue
+
             default_cycle = cfg.default_cycle
             default_entry = [{
                 "仪器名称": instrument_name,
@@ -579,11 +591,17 @@ def check_cycle_reasonableness(
 
     # Phase 2: 报告检索诊断信息（系统异常等）
     diag_errors = []
+    has_system_error = False
     for r in llm_results:
         if r.get("_huawei_error"):
             diag_errors.append(f"- 华为库检索异常: {r['_huawei_error']}")
         if r.get("_general_error"):
             diag_errors.append(f"- 通用库检索异常: {r['_general_error']}")
+        if r.get("_system_error"):
+            has_system_error = True
+    if has_system_error:
+        report.add_section("\n> **🔴 ERROR** 系统异常导致周期核验无法完成\n")
+        report.add_section("> 华为/通用知识库均不可用，已跳过默认兜底，避免错误建议。请检查知识库状态后重试。\n")
     if diag_errors:
         report.add_section("\n> **⚠️ 检索诊断信息**\n")
         for err in diag_errors:

@@ -204,3 +204,32 @@ def test_cycle_check_date_logic_unaffected_by_retrieval_error(tmp_path, monkeypa
     report = cycle_module.check_cycle_reasonableness(json_path)
     # 日期逻辑依然应该报告错误（接收日期 > 校准日期）
     assert "错误" in report or "晚于" in report
+
+
+# ── 双库系统异常 → ERROR（不使用政策兜底） ──────────────────
+
+def test_cycle_check_both_system_error_shows_error_not_fallback(tmp_path, monkeypatch):
+    """华为+通用库均系统异常 → 报告标记 ERROR，不使用政策兜底。"""
+    json_path = _make_json(tmp_path, {
+        "仪器名称": "测试仪器",
+        "接收日期": "2024-01-01",
+        "校准日期": "2024-01-15",
+        "相对湿度": "50%",
+        "温度": "23℃",
+        "建议校准周期": "12个月",
+        "校准依据": ["JJG 1234-2020"],
+        "委托单位": "普通客户",
+    })
+    both_err = RetrievalResponse(query="test", hits=[],
+                                  diagnostic=Diagnostic(code=DiagnosticCode.UNEXPECTED_ERROR,
+                                                        message="数据库损坏"))
+    stub = _DiagStubCycleService(general_resp=both_err, huawei_resp=both_err)
+    monkeypatch.setattr(cycle_module, "create_cycle_retrieval_service", lambda cfg: stub)
+
+    report = cycle_module.check_cycle_reasonableness(json_path)
+    # 双库异常 → 应出现 ERROR 标记
+    assert "ERROR" in report or "系统异常" in report
+    # 不应使用政策兜底（默认值）
+    assert "政策兜底" not in report
+    # 日期逻辑不应受影响
+    assert "日期逻辑" in report

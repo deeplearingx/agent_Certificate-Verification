@@ -33,11 +33,12 @@ class _DiagStubTempService:
         self.response = response
         self.calls = []
 
-    def search_temperature_requirements(self, instrument_name, criterion=None, k=5):
+    def search_temperature_requirements(self, instrument_name, criterion=None, k=5, basis_code=None):
         self.calls.append({
             "instrument_name": instrument_name,
             "criterion": criterion,
             "k": k,
+            "basis_code": basis_code,
         })
         resp = self.response
         resp.query = instrument_name

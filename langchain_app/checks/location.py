@@ -270,6 +270,12 @@ def search_instruments_by_basis_code(
             "file_code": fc,
             "distance": hit.metadata.get("distance", 0.0),
             "kb_basis_text": metadata.get("校准依据"),
+            # 文档规范 §4.6: 标记来源页和解析证据（由 PDF 解析组写入）
+            # 当前 CNAS 数据可能尚未包含 source_page / source_table / source_row，
+            # 当这些字段在 metadata 中可用时，会自动传递到报告追溯中。
+            "source_page": metadata.get("source_page"),
+            "source_table": metadata.get("source_table"),
+            "source_row": metadata.get("source_row"),
         })
 
     # 去重：同名取最小 distance
@@ -557,9 +563,11 @@ def verify_calibration_location(
             "db_hits": hits,
         }
 
+    # 文档规范：知识库无匹配时不得判业务FAIL
+    # REVIEW/kb_coverage_gap — 知识库覆盖不足，需人工复核
     return {
-        "status": "FAIL",
-        "reason": "仪器不带*：地点必须来自地址库，但当前地点未匹配到库内校准地址",
+        "status": "REVIEW",
+        "reason": "REVIEW/kb_coverage_gap: 仪器不带*：当前地点未匹配到库内校准地址，地址知识库覆盖不足，需人工复核确认",
         "has_star": False,
         "matched_db": False,
         "contains_hit": contains_hit,
@@ -625,17 +633,28 @@ def render_cnas_instrument_table(basis_details: List[Dict[str, Any]]) -> str:
         lines.append("- *号最终判定：**False**（未检到仪器，默认False）")
         return "\n".join(lines)
 
-    lines.append("| 序号 | 依据 | used_where | 仪器名称 | 限制标记 | file_code | distance |")
-    lines.append("| --- | --- | --- | --- | --- | --- | --- |")
+    lines.append("| 序号 | 依据 | used_where | 仪器名称 | 限制标记 | file_code | distance | 来源追溯 |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for i, it in enumerate(flat, 1):
         dist = it.get("distance")
         dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else "N/A"
         marks = it.get("cnas_marks", [])
         marks_display = ", ".join(f"{m}({d})" for m, d in marks) if marks else ("*" if it.get("has_star") else "-")
+        source_info_parts = []
+        src_page = it.get("source_page")
+        src_table = it.get("source_table")
+        src_row = it.get("source_row")
+        if src_page:
+            source_info_parts.append(f"p.{src_page}")
+        if src_table:
+            source_info_parts.append(f"表{src_table}")
+        if src_row:
+            source_info_parts.append(f"行{src_row}")
+        source_display = "; ".join(source_info_parts) if source_info_parts else "—"
         lines.append(
             f"| {i} | {it.get('_basis','')} | {it.get('_used_where','')} | "
             f"{it.get('instrument_name','')} | {marks_display} | "
-            f"{it.get('file_code','')} | {dist_str} |"
+            f"{it.get('file_code','')} | {dist_str} | {source_display} |"
         )
 
     is_star = any(x.get("has_star") for x in flat)

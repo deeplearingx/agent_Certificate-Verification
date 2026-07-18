@@ -11,12 +11,13 @@ class _StubTempService:
         self.docs = docs
         self.calls = []
 
-    def search_temperature_requirements(self, instrument_name, criterion=None, k=5):
+    def search_temperature_requirements(self, instrument_name, criterion=None, k=5, basis_code=None):
         self.calls.append(
             {
                 "instrument_name": instrument_name,
                 "criterion": criterion,
                 "k": k,
+                "basis_code": basis_code,
             }
         )
         return response_from_documents(instrument_name, self.docs, topk=k)
@@ -72,6 +73,7 @@ def test_environment_check_skips_llm_when_temperature_index_only_returns_blank_r
             "instrument_name": "高稳定石英晶体频率标准",
             "criterion": "JJF 2090-2023",
             "k": 50,
+            "basis_code": "JJF 2090-2023",
         }
     ]
 
@@ -132,5 +134,6 @@ def test_environment_check_deterministic_where_possible(tmp_path, monkeypatch):
             "instrument_name": "GPS时钟接收机",
             "criterion": "JJF 1957-2021",
             "k": 50,
+            "basis_code": "JJF 1957-2021",
         }
     ]

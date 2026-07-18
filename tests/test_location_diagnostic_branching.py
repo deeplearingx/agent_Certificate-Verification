@@ -283,3 +283,34 @@ def test_location_cnas_empty_collection_shows_warning(tmp_path, monkeypatch):
 
     report = location_module.check_location(json_path)
     assert "WARNING" in report or "EMPTY_COLLECTION" in report or "空" in report
+
+
+# ── 无星号 + 地址库未命中 → REVIEW（不是 FAIL） ────────────
+
+def test_location_nonstar_addr_miss_is_review_not_fail(tmp_path, monkeypatch):
+    """无星号 + 地址检索有结果但不匹配 → REVIEW/kb_coverage_gap（不是 FAIL）。"""
+    json_path = _make_json(tmp_path, {
+        "仪器名称": "测试仪器",
+        "校准依据": ["JJG 1234-2020"],
+        "校准地点": "某市某区某路",
+    })
+    # 地址检索返回了结果，但都不匹配（距离大、不包含）
+    addr_no_match = response_from_documents("test", [
+        Document(page_content="北京市朝阳区", metadata={
+            "校准地址": "北京市朝阳区计量院",
+            "专业室": "长度室",
+            "序号": "1",
+        }),
+        Document(page_content="上海市浦东新区", metadata={
+            "校准地址": "上海市浦东新区计量所",
+            "专业室": "力学室",
+            "序号": "2",
+        }),
+    ], topk=3, diagnostic=Diagnostic(code=DiagnosticCode.OK))
+    _patch_services(monkeypatch, addr_resp=addr_no_match)
+
+    report = location_module.check_location(json_path)
+    # 文档规范：知识库无匹配时不得判FAIL → 应为REVIEW
+    assert "FAIL" not in report, "无星号+地址未命中不应判FAIL"
+    assert "REVIEW" in report or "待审" in report
+    assert "kb_coverage_gap" in report

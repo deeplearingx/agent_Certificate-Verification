@@ -5,6 +5,7 @@
 """
 
 from pathlib import Path
+import re
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
@@ -58,6 +59,11 @@ class AddressRetrievalService:
         """
         搜索校准地点
 
+        策略（按文档规范 4.6 节）：
+          1. 优先精确/包含匹配：用地址文本做 $contains 过滤
+          2. 若精确/包含匹配有结果，直接返回（精确匹配优先原则）
+          3. 若无可，回退到向量检索
+
         Args:
             address_text: 地址文本
             k: 返回结果数量
@@ -67,7 +73,7 @@ class AddressRetrievalService:
         """
         query = str(address_text)
 
-        # 1. 检查数据库目录是否存在
+        # 0. 检查数据库目录是否存在
         db_path = Path(self.db_dir)
         if not db_path.exists():
             return RetrievalResponse(
@@ -76,6 +82,45 @@ class AddressRetrievalService:
                                       message=f"vector_db path missing: {self.db_dir}"),
                 db_dir=self.db_dir, collection=self.collection_name, topk=k,
             )
+
+        # 1. 优先精确/包含匹配（规范 4.6）
+        try:
+            # 尝试 $contains 过滤：校准地址字段包含查询文本
+            contains_docs = self.db.similarity_search(
+                query, k,
+                filter_condition={"校准地址": {"$contains": query}},
+            )
+            if not contains_docs:
+                # 反向尝试：查询文本包含校准地址中的关键词
+                # 取地址文本的片段（如楼栋/园区名等）
+                for segment in re.split(r"[，,、\s]+", query):
+                    if len(segment) >= 2:
+                        seg_docs = self.db.similarity_search(
+                            segment, k=3,
+                            filter_condition={"校准地址": {"$contains": segment}},
+                        )
+                        if seg_docs:
+                            contains_docs = seg_docs
+                            break
+            if contains_docs:
+                # 检查关键字段是否全部缺失
+                _key_addr_fields = ("校准地址", "专业室")
+                all_incomplete = all(
+                    not any(str(d.metadata.get(f, "") or "").strip() for f in _key_addr_fields)
+                    for d in contains_docs
+                )
+                diagnostic = Diagnostic(
+                    code=DiagnosticCode.METADATA_INCOMPLETE if all_incomplete else DiagnosticCode.OK,
+                    message="地址知识条目关键字段全部缺失（校准地址/专业室）" if all_incomplete
+                            else f"精确/包含匹配命中",
+                )
+                return response_from_documents(
+                    query, contains_docs,
+                    db_dir=self.db_dir, collection=self.collection_name, topk=k,
+                    diagnostic=diagnostic,
+                )
+        except Exception:
+            pass  # 过滤失败则回退到常规向量检索
 
         # 2. 检查集合是否为空
         try:
@@ -90,7 +135,7 @@ class AddressRetrievalService:
         except Exception:
             pass
 
-        # 3. 执行相似度搜索
+        # 3. 向量检索（回退）
         try:
             docs = self.db.similarity_search(query, k)
             if docs:

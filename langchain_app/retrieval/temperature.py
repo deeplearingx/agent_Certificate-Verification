@@ -55,14 +55,21 @@ class TemperatureRetrievalService:
         instrument_name: str,
         criterion: Optional[str] = None,
         k: int = 5,
+        basis_code: Optional[str] = None,
     ) -> RetrievalResponse:
         """
         搜索温度条件要求
+
+        策略（按文档规范 4.4 节）：
+          1. 优先用依据号做精确过滤（$contains on FILE_CODE）
+          2. 若精确过滤有结果，直接返回（依据号优先原则）
+          3. 若无可，回退到仪器名称+依据的向量检索（仪器辅助召回）
 
         Args:
             instrument_name: 仪器名称
             criterion: 校准依据（可选）
             k: 返回结果数量
+            basis_code: 规范依据号（如 "JJG 1234"），用于优先精确过滤
 
         Returns:
             RetrievalResponse: 检索结果（含诊断码）
@@ -71,7 +78,7 @@ class TemperatureRetrievalService:
         if criterion:
             query = f"{instrument_name} {criterion}"
 
-        # 1. 检查数据库目录是否存在
+        # 0. 检查数据库目录是否存在
         db_path = Path(self.db_dir)
         if not db_path.exists():
             return RetrievalResponse(
@@ -80,6 +87,24 @@ class TemperatureRetrievalService:
                                       message=f"vector_db path missing: {self.db_dir}"),
                 db_dir=self.db_dir, collection=self.collection_name, topk=k,
             )
+
+        # 1. 依据号优先精确过滤（规范 4.4）
+        if basis_code:
+            try:
+                filter_docs = self.db.similarity_search(
+                    query, k,
+                    filter_condition={"FILE_CODE": {"$contains": basis_code}},
+                )
+                if filter_docs:
+                    diagnostic = Diagnostic(code=DiagnosticCode.OK,
+                                            message=f"依据号 '{basis_code}' 精确过滤命中")
+                    return response_from_documents(
+                        query, filter_docs,
+                        db_dir=self.db_dir, collection=self.collection_name, topk=k,
+                        diagnostic=diagnostic,
+                    )
+            except Exception:
+                pass  # 过滤失败则回退到常规搜索
 
         # 2. 检查集合是否为空
         try:
@@ -94,7 +119,7 @@ class TemperatureRetrievalService:
         except Exception:
             pass  # count 不可用时继续执行后续搜索
 
-        # 3. 执行相似度搜索
+        # 3. 仪器辅助召回（常规向量检索）
         try:
             docs = self.db.similarity_search(query, k)
             if docs:
