@@ -98,7 +98,38 @@ def main():
             )
 
         with st.expander("路径配置", expanded=False):
-            embed_model = st.text_input("Embedding Model Path", value=str(APP_CONFIG.embed_model_path))
+            import tkinter as _tk
+            from tkinter import filedialog as _filedialog
+
+            _row = st.columns([4, 1], vertical_alignment="bottom")
+            with _row[0]:
+                embed_model = st.text_input(
+                    "模型路径",
+                    value=st.session_state.get("embed_model_path", str(APP_CONFIG.embed_model_path)),
+                    placeholder="BAAI/bge-m3 或点击右侧浏览",
+                    label_visibility="collapsed",
+                )
+            with _row[1]:
+                if st.button("📂", key="browse_btn_app", help="打开资源管理器选择目录"):
+                    import ctypes
+                    try:
+                        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+                    except Exception:
+                        try:
+                            ctypes.windll.user32.SetProcessDPIAware()
+                        except Exception:
+                            pass
+                    root = _tk.Tk()
+                    root.withdraw()
+                    root.attributes("-topmost", True)
+                    folder = _filedialog.askdirectory()
+                    root.destroy()
+                    if folder:
+                        st.session_state.embed_model_path = folder
+                        st.rerun()
+
+            if embed_model:
+                st.session_state.embed_model_path = embed_model
 
     # 更新配置
     current_config = APP_CONFIG.with_overrides(

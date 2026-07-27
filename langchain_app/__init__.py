@@ -42,8 +42,6 @@ def __dir__():
         "LLMClient",
         "VectorDatabase",
         "VerificationReport",
-        "VerificationAgent",
-        "get_all_tools",
         "get_app_config"
     ]
 
@@ -63,11 +61,5 @@ def __getattr__(name):
     elif name == "VerificationReport":
         from langchain_app.core import VerificationReport
         return VerificationReport
-    elif name == "VerificationAgent":
-        from langchain_app.agents import VerificationAgent
-        return VerificationAgent
-    elif name == "get_all_tools":
-        from langchain_app.tools import get_all_tools
-        return get_all_tools
     else:
         raise AttributeError(f"module 'langchain_app' has no attribute '{name}'")
