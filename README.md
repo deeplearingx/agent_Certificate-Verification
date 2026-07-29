@@ -307,6 +307,21 @@ JSON 顶层应包含：
 {
   "__parameter_contract_schema_version": 2,
   "__md_parser_pipeline_signature": "string",
+  "__parse_provenance": {
+    "cache_schema_version": 1,
+    "source_pdf": {"name": "sample.pdf", "sha256": "string", "size": 0},
+    "source_md": {"name": "sample.md", "sha256": "string", "size": 0},
+    "parser": {
+      "version": "string",
+      "pipeline_signature": "string",
+      "parameter_contract_schema_version": 2
+    },
+    "parser_config": {
+      "llm_fallback_active": false,
+      "llm_model": ""
+    },
+    "generated_at": "ISO-8601 UTC"
+  },
   "properties": {
     "证书列表": {
       "items": {
