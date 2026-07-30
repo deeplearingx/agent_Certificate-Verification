@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sys
 import types
@@ -94,6 +95,135 @@ def test_pdf_to_md_first_step_uses_hybrid_pytorch_without_forwarding_offload_fol
     assert seen["processing_window_size"] == "16"
     assert seen["model_source"] == "modelscope"
     assert seen["cuda_alloc_conf"] == "expandable_segments:True"
+
+
+def test_pdf_to_md_first_step_keeps_optional_mineru_debug_artifacts(
+    tmp_path,
+    monkeypatch,
+):
+    config = _build_config(tmp_path)
+    config.local_md_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4")
+    parse_calls = 0
+
+    def fake_parse_doc_md_only(
+        *,
+        path_list,
+        output_dir,
+        lang,
+        backend,
+        method,
+        **kwargs,
+    ):
+        nonlocal parse_calls
+        parse_calls += 1
+        Path(output_dir, "sample.md").write_text(
+            "# parsed",
+            encoding="utf-8",
+        )
+        debug_root = Path(kwargs["debug_output_dir"])
+        debug_dir = debug_root / "sample"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        (debug_dir / "middle.json").write_text(
+            '{"pdf_info": []}',
+            encoding="utf-8",
+        )
+        (debug_dir / "model.json").write_text(
+            "[]",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("MINERU_KEEP_DEBUG_ARTIFACTS", "1")
+    fake_module = types.SimpleNamespace(
+        parse_doc_md_only=fake_parse_doc_md_only,
+    )
+    monkeypatch.setitem(sys.modules, "pdf_md", fake_module)
+    monkeypatch.setattr(
+        "langchain_app.core.embedding_loader.sys.platform",
+        "linux",
+    )
+
+    first_md_path = pdf_to_md_first_step(pdf_path, config)
+    second_md_path = pdf_to_md_first_step(pdf_path, config)
+
+    assert first_md_path == config.local_md_dir / "sample.md"
+    assert second_md_path == first_md_path
+    assert parse_calls == 1
+    debug_dir = config.local_md_dir / ".debug" / "sample"
+    assert json.loads(
+        (debug_dir / "middle.json").read_text(encoding="utf-8")
+    ) == {"pdf_info": []}
+    assert json.loads(
+        (debug_dir / "model.json").read_text(encoding="utf-8")
+    ) == []
+    cache_meta = json.loads(
+        (config.local_md_dir / "sample.md.meta.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert (
+        cache_meta["parser_config"]["keep_debug_artifacts"]
+        is True
+    )
+
+
+def test_pdf_to_md_debug_mode_rebuilds_when_debug_artifact_is_missing(
+    tmp_path,
+    monkeypatch,
+):
+    config = _build_config(tmp_path)
+    config.local_md_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4")
+    parse_calls = 0
+
+    def fake_parse_doc_md_only(
+        *,
+        path_list,
+        output_dir,
+        lang,
+        backend,
+        method,
+        **kwargs,
+    ):
+        nonlocal parse_calls
+        parse_calls += 1
+        Path(output_dir, "sample.md").write_text(
+            "# parsed",
+            encoding="utf-8",
+        )
+        debug_dir = Path(kwargs["debug_output_dir"]) / "sample"
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        (debug_dir / "middle.json").write_text(
+            '{"pdf_info": []}',
+            encoding="utf-8",
+        )
+        (debug_dir / "model.json").write_text(
+            "[]",
+            encoding="utf-8",
+        )
+
+    monkeypatch.setenv("MINERU_KEEP_DEBUG_ARTIFACTS", "true")
+    fake_module = types.SimpleNamespace(
+        parse_doc_md_only=fake_parse_doc_md_only,
+    )
+    monkeypatch.setitem(sys.modules, "pdf_md", fake_module)
+    monkeypatch.setattr(
+        "langchain_app.core.embedding_loader.sys.platform",
+        "linux",
+    )
+
+    pdf_to_md_first_step(pdf_path, config)
+    (
+        config.local_md_dir
+        / ".debug"
+        / "sample"
+        / "model.json"
+    ).unlink()
+    pdf_to_md_first_step(pdf_path, config)
+
+    assert parse_calls == 2
 
 
 def test_pdf_to_md_first_step_skips_expandable_segments_on_windows(tmp_path, monkeypatch):

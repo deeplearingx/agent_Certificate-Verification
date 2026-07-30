@@ -1,5 +1,6 @@
 # Copyright (c) Opendatalab. All rights reserved.
 import copy
+import json
 import os
 from pathlib import Path
 
@@ -22,6 +23,183 @@ from mineru.backend.vlm.vlm_analyze import doc_analyze as vlm_doc_analyze
 from mineru.backend.vlm.vlm_middle_json_mkcontent import union_make as vlm_union_make
 from mineru.backend.hybrid.hybrid_analyze import doc_analyze as hybrid_doc_analyze
 from mineru.utils.guess_suffix_or_lang import guess_suffix_by_path
+
+from langchain_app.services.mineru_caption_repair import (
+    merge_rebuilt_table_captions,
+    repair_hybrid_table_caption_bboxes,
+)
+
+
+_KEEP_DEBUG_ARTIFACTS_ENV = "MINERU_KEEP_DEBUG_ARTIFACTS"
+
+
+def _keep_debug_artifacts_enabled() -> bool:
+    return str(os.getenv(_KEEP_DEBUG_ARTIFACTS_ENV, "") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _debug_json_default(value):
+    """Best-effort JSON conversion for MinerU/numpy scalar containers."""
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, bytes):
+        return {
+            "__type__": "bytes",
+            "length": len(value),
+        }
+    tolist = getattr(value, "tolist", None)
+    if callable(tolist):
+        return tolist()
+    item = getattr(value, "item", None)
+    if callable(item):
+        return item()
+    return repr(value)
+
+
+def _write_debug_json(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.tmp")
+    tmp_path.write_text(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=2,
+            default=_debug_json_default,
+        ),
+        encoding="utf-8",
+    )
+    tmp_path.replace(path)
+
+
+def _write_mineru_debug_artifacts(
+    *,
+    pdf_file_name: str,
+    middle_json,
+    model_list,
+    md_writer: FileBasedDataWriter,
+    debug_output_dir=None,
+) -> None:
+    if not _keep_debug_artifacts_enabled():
+        return
+
+    if debug_output_dir:
+        artifact_dir = Path(debug_output_dir) / pdf_file_name
+        middle_path = artifact_dir / "middle.json"
+        model_path = artifact_dir / "model.json"
+        _write_debug_json(middle_path, middle_json)
+        _write_debug_json(model_path, model_list)
+        output_label = str(artifact_dir)
+    else:
+        md_writer.write_string(
+            f"{pdf_file_name}_middle.json",
+            json.dumps(
+                middle_json,
+                ensure_ascii=False,
+                indent=2,
+                default=_debug_json_default,
+            ),
+        )
+        md_writer.write_string(
+            f"{pdf_file_name}_model.json",
+            json.dumps(
+                model_list,
+                ensure_ascii=False,
+                indent=2,
+                default=_debug_json_default,
+            ),
+        )
+        output_label = str(
+            md_writer.base_dir
+            if hasattr(md_writer, "base_dir")
+            else "MinerU output directory"
+        )
+
+    logger.info(
+        f"[DEBUG-ARTIFACTS] middle.json and model.json saved to {output_label}"
+    )
+
+
+def _close_loaded_images(images_list) -> None:
+    for image_dict in images_list:
+        image = image_dict.get("img_pil")
+        if image is not None:
+            try:
+                image.close()
+            except Exception:
+                pass
+
+
+def _repair_hybrid_table_captions(
+    *,
+    pdf_bytes: bytes,
+    middle_json: dict,
+    model_list: list,
+    image_writer: FileBasedDataWriter,
+) -> list[dict]:
+    """Repair truncated hybrid table captions without rebuilding table bodies."""
+
+    repairs = repair_hybrid_table_caption_bboxes(model_list)
+    if not repairs:
+        return []
+
+    import pypdfium2 as pdfium
+    from mineru.backend.hybrid.hybrid_model_output_to_middle_json import (
+        blocks_to_page_info,
+    )
+    from mineru.utils.enum_class import ImageType
+    from mineru.utils.pdf_image_tools import load_images_from_pdf_doc
+    from mineru.utils.pdfium_guard import (
+        close_pdfium_document,
+        open_pdfium_document,
+        pdfium_guard,
+    )
+
+    page_indices = sorted({repair["page_index"] for repair in repairs})
+    rebuilt_pages = {}
+    pdf_doc = open_pdfium_document(pdfium.PdfDocument, pdf_bytes)
+    try:
+        for page_index in page_indices:
+            images_list = load_images_from_pdf_doc(
+                pdf_doc,
+                start_page_id=page_index,
+                end_page_id=page_index,
+                image_type=ImageType.PIL,
+                pdf_bytes=pdf_bytes,
+            )
+            try:
+                if not images_list:
+                    continue
+                with pdfium_guard():
+                    page = pdf_doc[page_index]
+                rebuilt_pages[page_index] = blocks_to_page_info(
+                    model_list[page_index],
+                    images_list[0],
+                    page,
+                    image_writer,
+                    page_index,
+                    bool(middle_json.get("_ocr_enable")),
+                    bool(middle_json.get("_vlm_ocr_enable")),
+                )
+            finally:
+                _close_loaded_images(images_list)
+    finally:
+        close_pdfium_document(pdf_doc)
+
+    applied_count = merge_rebuilt_table_captions(
+        middle_json,
+        rebuilt_pages,
+        repairs,
+    )
+    middle_json["_layout_repairs"] = repairs
+    logger.info(
+        "[TABLE-CAPTION-REPAIR] "
+        f"bbox_candidates={len(repairs)}, text_repairs={applied_count}"
+    )
+    return repairs
 
 
 def _apply_default_lmdeploy_kwargs(backend: str, kwargs: dict) -> dict:
@@ -128,11 +306,14 @@ def do_parse_md_only(
     f_make_md_mode=MakeMode.MM_MD,
     start_page_id=0,
     end_page_id=None,
+    debug_output_dir=None,
     **kwargs
 ):
     """
-    只输出最终 md（以及 md 引用所必需的 images/）。
-    不输出：_middle.json / _model.json / _content_list.json / _origin.pdf / bbox pdf
+    默认只输出最终 md（以及 md 引用所必需的 images/）。
+
+    当 MINERU_KEEP_DEBUG_ARTIFACTS=1 时额外输出 middle.json 和
+    model.json；content list、原始 PDF 和 bbox 可视化文件仍不输出。
     """
     kwargs = _apply_default_lmdeploy_kwargs(backend, kwargs)
     _apply_default_mineru_runtime_env(backend)
@@ -189,6 +370,13 @@ def do_parse_md_only(
                 f_make_md_mode=f_make_md_mode,
                 is_pipeline=True,
             )
+            _write_mineru_debug_artifacts(
+                pdf_file_name=pdf_file_name,
+                middle_json=middle_json,
+                model_list=model_list,
+                md_writer=md_writer,
+                debug_output_dir=debug_output_dir,
+            )
 
     else:
         # vlm/hybrid：span bbox 本来就禁用；我们也不输出 bbox/origin/json 等
@@ -219,6 +407,13 @@ def do_parse_md_only(
                     f_make_md_mode=f_make_md_mode,
                     is_pipeline=False,
                 )
+                _write_mineru_debug_artifacts(
+                    pdf_file_name=pdf_file_name,
+                    middle_json=middle_json,
+                    model_list=_infer_result,
+                    md_writer=md_writer,
+                    debug_output_dir=debug_output_dir,
+                )
 
         elif backend.startswith("hybrid-"):
             backend = backend[7:]
@@ -245,6 +440,13 @@ def do_parse_md_only(
                     **kwargs
                 )
                 middle_json = analyze_res[0]
+                model_list = analyze_res[1]
+                _repair_hybrid_table_captions(
+                    pdf_bytes=pdf_bytes,
+                    middle_json=middle_json,
+                    model_list=model_list,
+                    image_writer=image_writer,
+                )
                 pdf_info = middle_json["pdf_info"]
 
                 _write_md_only(
@@ -254,6 +456,13 @@ def do_parse_md_only(
                     md_writer=md_writer,
                     f_make_md_mode=f_make_md_mode,
                     is_pipeline=False,
+                )
+                _write_mineru_debug_artifacts(
+                    pdf_file_name=pdf_file_name,
+                    middle_json=middle_json,
+                    model_list=model_list,
+                    md_writer=md_writer,
+                    debug_output_dir=debug_output_dir,
                 )
 
 
@@ -284,6 +493,7 @@ def parse_doc_md_only(
     server_url=None,
     start_page_id=0,
     end_page_id=None,
+    debug_output_dir=None,
     **kwargs
 ):
     try:
@@ -310,6 +520,7 @@ def parse_doc_md_only(
             server_url=server_url,
             start_page_id=start_page_id,
             end_page_id=end_page_id,
+            debug_output_dir=debug_output_dir,
             **kwargs
         )
     except Exception as e:
