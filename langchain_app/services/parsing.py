@@ -24,6 +24,9 @@ from langchain_app.checks.parameter.foundation.contracts import parameter_contra
 from langchain_app.core.embedding_loader import configure_torch_cuda_allocator
 from langchain_app.services.field_normalizer import normalize_certificate_json_file
 from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signature
+from langchain_app.services.mineru_caption_repair import (
+    table_caption_boundary_repair_config,
+)
 from langchain_app.utils.runtime_cache import apply_default_windows_ai_cache_env, get_mineru_tmp_dir
 from langchain_app.utils.config import AppConfig
 
@@ -40,6 +43,7 @@ _PDF_MD_CACHE_SCHEMA_VERSION = 1
 _PDF_MD_BACKEND = "hybrid-auto-engine"
 _PDF_MD_METHOD = "auto"
 _PDF_MD_LMDEPLOY_BACKEND = "pytorch"
+_MINERU_KEEP_DEBUG_ARTIFACTS_ENV = "MINERU_KEEP_DEBUG_ARTIFACTS"
 
 
 def _sha256_file(path: Path) -> str:
@@ -69,8 +73,9 @@ def _pdf_md_parser_version() -> str:
 
     1. langchain_app/services/parsing.py
     2. 项目根目录 pdf_md.py
+    3. langchain_app/services/mineru_caption_repair.py
 
-    只要这两个文件中的任意一个发生变化，
+    只要这些文件中的任意一个发生变化，
     parser_version 就会变化，从而使旧 Markdown 缓存失效。
     """
     root_dir = Path(__file__).resolve().parents[2]
@@ -79,6 +84,7 @@ def _pdf_md_parser_version() -> str:
     source_files = (
         Path(__file__).resolve(),
         root_dir / "pdf_md.py",
+        root_dir / "langchain_app" / "services" / "mineru_caption_repair.py",
     )
 
     for source_path in source_files:
@@ -131,7 +137,43 @@ def _pdf_md_parser_config(lang: str) -> dict:
         ),
         "formula_enable": True,
         "table_enable": True,
+        "table_caption_boundary_repair": (
+            table_caption_boundary_repair_config()
+        ),
+        "keep_debug_artifacts": _mineru_debug_artifacts_enabled(),
     }
+
+
+def _mineru_debug_artifacts_enabled() -> bool:
+    return str(
+        os.getenv(
+            _MINERU_KEEP_DEBUG_ARTIFACTS_ENV,
+            "",
+        )
+        or ""
+    ).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _mineru_debug_artifact_root(config: AppConfig) -> Path:
+    return config.local_md_dir / ".debug"
+
+
+def _mineru_debug_artifacts_are_complete(
+    config: AppConfig,
+    stem: str,
+) -> bool:
+    if not _mineru_debug_artifacts_enabled():
+        return True
+    artifact_dir = _mineru_debug_artifact_root(config) / stem
+    return (
+        (artifact_dir / "middle.json").is_file()
+        and (artifact_dir / "model.json").is_file()
+    )
 
 
 def _pdf_md_cache_meta_path(
@@ -500,6 +542,7 @@ def _rerun_hybrid_per_page(
     pdf_path: Path,
     output_dir: Path,
     lang: str,
+    debug_output_dir: Optional[Path] = None,
     hooks=None,
 ) -> Path:
     page_count = _count_pdf_pages(pdf_path)
@@ -526,6 +569,14 @@ def _rerun_hybrid_per_page(
             lmdeploy_backend="pytorch",
             start_page_id=page_index,
             end_page_id=page_index,
+            debug_output_dir=(
+                str(
+                    debug_output_dir
+                    / f"page_{page_index + 1:03d}"
+                )
+                if debug_output_dir is not None
+                else None
+            ),
         )
         if _mineru_internal_engine_error_count(captured) > 0:
             retry_error_details.append(f"page {page_index + 1}")
@@ -581,12 +632,20 @@ def pdf_to_md_first_step(
             lang=lang,
         )
     )
+    debug_output_dir = (
+        _mineru_debug_artifact_root(config)
+        if _mineru_debug_artifacts_enabled()
+        else None
+    )
 
     # 只有 Markdown及其 sidecar metadata
     # 都与当前输入完全匹配时才复用。
     if _pdf_md_cache_is_fresh(
         cached_md,
         expected_cache_metadata,
+    ) and _mineru_debug_artifacts_are_complete(
+        config,
+        stem,
     ):
         if hooks:
             hooks.emit_status(
@@ -647,6 +706,11 @@ def pdf_to_md_first_step(
                     lmdeploy_backend=(
                         _PDF_MD_LMDEPLOY_BACKEND
                     ),
+                    debug_output_dir=(
+                        str(debug_output_dir)
+                        if debug_output_dir is not None
+                        else None
+                    ),
                 )
             except Exception as exc:
                 if not _should_retry_pipeline_after_hybrid_error(exc):
@@ -673,6 +737,11 @@ def pdf_to_md_first_step(
                     lang=lang,
                     backend="pipeline",
                     method="auto",
+                    debug_output_dir=(
+                        str(debug_output_dir)
+                        if debug_output_dir is not None
+                        else None
+                    ),
                 )
             if _mineru_internal_engine_error_count(parse_log) > 0:
                 if hooks:
@@ -684,6 +753,7 @@ def pdf_to_md_first_step(
                     pdf_path=pdf_path,
                     output_dir=tmp_out_dir,
                     lang=lang,
+                    debug_output_dir=debug_output_dir,
                     hooks=hooks,
                 )
             else:
