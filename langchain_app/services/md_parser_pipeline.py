@@ -2421,6 +2421,86 @@ def _looks_like_channel_value(value: str) -> bool:
     )
 
 
+def _find_inheritable_group_columns(headers: list[str]) -> dict[int, str]:
+    """Locate grouping dimensions whose visual merged cells may be emitted as blanks.
+
+    Channel is always safe to inherit within one table. Frequency is inherited only
+    for channel-based tables, where a single frequency commonly spans multiple
+    channel/nominal-value rows.
+    """
+    channel_columns: list[int] = []
+    frequency_columns: list[int] = []
+    for index, header in enumerate(headers):
+        text = _clean_header_text(header).lower()
+        if "通道" in text or "channel" in text:
+            channel_columns.append(index)
+        elif "频率" in text or "frequency" in text:
+            frequency_columns.append(index)
+
+    columns = {index: "channel" for index in channel_columns}
+    if channel_columns:
+        columns.update({index: "frequency" for index in frequency_columns})
+    return columns
+
+
+def _repair_collapsed_channel_frequency_cells(
+    row: list[str],
+    group_columns: dict[int, str],
+    previous_values: dict[int, str],
+) -> None:
+    """Restore a carried channel when colspan duplicated frequency into its cell."""
+    channel_columns = [index for index, kind in group_columns.items() if kind == "channel"]
+    frequency_columns = [index for index, kind in group_columns.items() if kind == "frequency"]
+
+    for channel_index in channel_columns:
+        if channel_index >= len(row):
+            continue
+
+        previous_channel = _normalize_value_text(previous_values.get(channel_index, ""))
+        current_channel = _normalize_value_text(row[channel_index])
+        if (
+            not previous_channel
+            or re.fullmatch(r"\d{1,3}", previous_channel)
+            or not re.fullmatch(r"\d{1,3}", current_channel)
+        ):
+            continue
+
+        duplicated_frequency = any(
+            abs(frequency_index - channel_index) == 1
+            and frequency_index < len(row)
+            and _normalize_value_text(row[frequency_index]) == current_channel
+            for frequency_index in frequency_columns
+        )
+        if duplicated_frequency:
+            row[channel_index] = previous_channel
+
+
+def _carry_grouped_dimension_cells(
+    row: list[str],
+    group_columns: dict[int, str],
+    previous_values: dict[int, str],
+    *,
+    fill_missing: bool,
+) -> None:
+    """Track and optionally fill semantic grouping cells in a parsed table row."""
+    if fill_missing:
+        _repair_collapsed_channel_frequency_cells(row, group_columns, previous_values)
+
+    for column_index, dimension_kind in group_columns.items():
+        if column_index >= len(row):
+            continue
+
+        current_value = _normalize_value_text(row[column_index])
+        if current_value:
+            if dimension_kind == "channel" and not _looks_like_channel_value(current_value):
+                continue
+            previous_values[column_index] = current_value
+            continue
+
+        if fill_missing and previous_values.get(column_index):
+            row[column_index] = previous_values[column_index]
+
+
 def _should_alias_to_measured(key: str) -> tuple[bool, bool]:
     """Return (matched, preferred) for Item/Parameter-like fields.
 
@@ -3437,14 +3517,16 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     if not headers:
         headers = [f"列{i+1}" for i in range(len(table_data[0]))] if table_data else []
 
-    prev_channel = None
     prev_satellite = None
+    group_columns = _find_inheritable_group_columns(headers)
+    previous_group_values: dict[int, str] = {}
     current_units = []
     for header in headers:
         unit = _extract_units_from_header(header)
         current_units.append(unit)
 
-    for row in table_data[data_start_idx:]:
+    for source_row in table_data[data_start_idx:]:
+        row = list(source_row)
         row_kind = _classify_table_row(row, headers)
         if row_kind == "empty":
             continue
@@ -3456,10 +3538,12 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             continue
 
         if row_kind == "unit":
-            if headers and headers[0] and ("channel" in headers[0].lower() or "閫氶亾" in headers[0]):
-                channel_marker = _normalize_value_text(row[0]) if row else ""
-                if _looks_like_channel_value(channel_marker):
-                    prev_channel = channel_marker
+            _carry_grouped_dimension_cells(
+                row,
+                group_columns,
+                previous_group_values,
+                fill_missing=False,
+            )
             row_units = _extract_row_units(row)
             for i, (old_unit, new_unit) in enumerate(zip(current_units, row_units)):
                 if new_unit:
@@ -3473,12 +3557,12 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             elif not current_satellite and prev_satellite:
                 row = [prev_satellite] + row[1:] if len(row) > 1 else [prev_satellite]
 
-        if headers and headers[0] and ("channel" in headers[0].lower() or "通道" in headers[0]):
-            current_channel = _normalize_value_text(row[0]) if row else None
-            if _looks_like_channel_value(current_channel):
-                prev_channel = current_channel
-            elif (not current_channel) and prev_channel:
-                row = [prev_channel] + row[1:] if len(row) > 1 else [prev_channel]
+        _carry_grouped_dimension_cells(
+            row,
+            group_columns,
+            previous_group_values,
+            fill_missing=True,
+        )
 
         details = {}
         unit_inherited = False
