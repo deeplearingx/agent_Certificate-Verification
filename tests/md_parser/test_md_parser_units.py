@@ -45,6 +45,85 @@ def test_parse_table_to_rows_does_not_attach_units_to_channel_column():
     assert rows[0]["数据明细"]["参考值 (Reference)"] == "100.000000 kHz"
 
 
+def test_parse_table_to_rows_inherits_nonleading_channel_and_grouped_frequency():
+    table_data = [
+        [
+            "频率(Frequency)",
+            "通道(Channel)",
+            "标称值(Nominal)",
+            "标准值(Reference)",
+            "误差(Error)",
+            "允许误差(Limit)",
+            "结论(Pass/Fail)",
+            "U(k=2)",
+        ],
+        ["(kHz)", "", "(Vp-p)", "(Vp-p)", "(Vp-p)", "(Vp-p)", "", "(Vp-p)"],
+        ["1", "CH1", "10.00", "10.076", "-0.076", "±0.202", "P", "0.008"],
+        ["", "", "5.00", "5.065", "-0.065", "±0.102", "P", "0.004"],
+        ["", "CH2", "3.00", "3.028", "-0.028", "±0.062", "P", "0.002"],
+        ["", "", "1.00", "", "-0.005", "±0.022", "P", "0.001"],
+    ]
+
+    rows = parse_table_to_rows(table_data, "3 正弦波输出幅度(Sine Wave Amplitude)(50 Ω)")
+
+    assert len(rows) == 4
+    assert [row["数据明细"]["通道(Channel)"] for row in rows] == ["CH1", "CH1", "CH2", "CH2"]
+    assert [row["数据明细"]["频率(Frequency)"] for row in rows] == ["1 kHz"] * 4
+    assert "标准值(Reference)" not in rows[-1]["数据明细"]
+
+
+def test_parse_table_to_rows_keeps_channel_across_frequency_colspan_rows():
+    html = """
+    <table>
+      <tr>
+        <td>通道(Channel)</td><td>频率(Frequency)</td><td>输出幅度(Amplitude)</td>
+        <td>平坦度(Flatness)</td><td>U(k=2)</td>
+      </tr>
+      <tr>
+        <td rowspan="3">CH1</td><td>(kHz)</td><td>(mVp-p)</td><td>(dB)</td><td>(dB)</td>
+      </tr>
+      <tr><td>1</td><td>100</td><td>0.00</td><td>0.02</td></tr>
+      <tr><td>25</td><td>100</td><td>0.16</td><td>0.12</td></tr>
+      <tr><td colspan="2">(kHz)</td><td>(Vp-p)</td><td>(dB)</td><td>(dB)</td></tr>
+      <tr><td colspan="2">1</td><td>5.0</td><td>0.00</td><td>0.02</td></tr>
+      <tr><td colspan="2">50</td><td>5.0</td><td>0.01</td><td>0.02</td></tr>
+    </table>
+    """
+
+    rows = parse_table_to_rows(
+        parse_table_cells(html),
+        "7 幅度平坦度(Amplitude Flatness)(Sine Wave,50Ω)",
+    )
+
+    assert len(rows) == 4
+    assert [row["数据明细"]["通道(Channel)"] for row in rows] == ["CH1"] * 4
+    assert [row["数据明细"]["频率(Frequency)"] for row in rows] == [
+        "1 kHz",
+        "25 kHz",
+        "1 kHz",
+        "50 kHz",
+    ]
+    assert [row["数据明细"]["输出幅度(Amplitude)"] for row in rows] == [
+        "100 mVp-p",
+        "100 mVp-p",
+        "5.0 Vp-p",
+        "5.0 Vp-p",
+    ]
+
+
+def test_parse_table_to_rows_preserves_explicit_numeric_channels():
+    table_data = [
+        ["通道(Channel)", "频率(Frequency)", "标准值(Reference)", "U(k=2)"],
+        ["1", "1", "10.0", "0.1"],
+        ["2", "2", "20.0", "0.2"],
+    ]
+
+    rows = parse_table_to_rows(table_data, "Frequency Measurement")
+
+    assert [row["数据明细"]["通道(Channel)"] for row in rows] == ["1", "2"]
+    assert [row["数据明细"]["频率(Frequency)"] for row in rows] == ["1", "2"]
+
+
 def test_parse_table_cells_expands_rowspan_and_preserves_column_alignment():
     html = """
     <table>
