@@ -4051,7 +4051,6 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         or duty_cycle_section
         or grouped_scope_result_section
     )
-    scope_function_channel_section = frequency_context_section
 
     if len(table_data) == 1:
         details = {}
@@ -4126,20 +4125,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         headers = _infer_scope_flatness_result_headers(headers, table_data[data_start_idx:])
 
     prev_satellite = None
-    current_units = []
-    for header in headers:
-        unit = _extract_units_from_header(header)
-        current_units.append(unit)
-    channel_column_index = next(
-        (
-            index
-            for index, header in enumerate(headers)
-            if "channel" in _clean_header_text(header).lower()
-            or "通道" in _clean_header_text(header)
-            or "閫氶亾" in _clean_header_text(header)
-        ),
-        None,
-    )
+    group_columns = _find_inheritable_group_columns(headers)
+    previous_group_values: dict[int, str] = {}
     impedance_column_index = next(
         (
             index
@@ -4149,9 +4136,25 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         ),
         None,
     )
+    current_scope_subitem = ""
+    prev_condition_frequency = ""
+    current_units = []
+    for header in headers:
+        unit = _extract_units_from_header(header)
+        current_units.append(unit)
 
-    for row in table_data[data_start_idx:]:
-        row_kind = _classify_table_row(row, headers)
+    for source_row in table_data[data_start_idx:]:
+        row = list(source_row)
+        row_repairs: list[str] = []
+        row_kind = _classify_table_row(
+            row,
+            headers,
+            frequency_as_context=frequency_context_section,
+        )
+        if voltage_amplitude_section and _is_scope_voltage_amplitude_unit_row(row, headers):
+            row_kind = "unit"
+        elif grouped_scope_result_section and _is_scope_grouped_unit_transition_row(row, headers):
+            row_kind = "unit"
         if row_kind == "empty":
             continue
 
@@ -4162,10 +4165,12 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             continue
 
         if row_kind == "unit":
-            if headers and headers[0] and ("channel" in headers[0].lower() or "閫氶亾" in headers[0]):
-                channel_marker = _normalize_value_text(row[0]) if row else ""
-                if _looks_like_channel_value(channel_marker):
-                    prev_channel = channel_marker
+            _carry_grouped_dimension_cells(
+                row,
+                group_columns,
+                previous_group_values,
+                fill_missing=False,
+            )
             row_units = _extract_row_units(row)
             for i, (old_unit, new_unit) in enumerate(zip(current_units, row_units)):
                 if new_unit:
@@ -4179,12 +4184,33 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             elif not current_satellite and prev_satellite:
                 row = [prev_satellite] + row[1:] if len(row) > 1 else [prev_satellite]
 
-        if headers and headers[0] and ("channel" in headers[0].lower() or "通道" in headers[0]):
-            current_channel = _normalize_value_text(row[0]) if row else None
-            if _looks_like_channel_value(current_channel):
-                prev_channel = current_channel
-            elif (not current_channel) and prev_channel:
-                row = [prev_channel] + row[1:] if len(row) > 1 else [prev_channel]
+        if (
+            voltage_amplitude_section
+            and impedance_column_index is not None
+            and impedance_column_index < len(row)
+        ):
+            impedance_value = _normalize_value_text(row[impedance_column_index])
+            for channel_index, dimension_kind in group_columns.items():
+                if dimension_kind != "channel" or channel_index >= len(row):
+                    continue
+                previous_channel = _normalize_value_text(
+                    previous_group_values.get(channel_index, "")
+                )
+                current_channel = _normalize_value_text(row[channel_index])
+                if (
+                    previous_channel
+                    and _looks_like_channel_value(previous_channel)
+                    and _looks_like_impedance_context_value(current_channel)
+                    and current_channel == impedance_value
+                ):
+                    row[channel_index] = previous_channel
+
+        _carry_grouped_dimension_cells(
+            row,
+            group_columns,
+            previous_group_values,
+            fill_missing=True,
+        )
 
         if voltage_amplitude_section:
             row, repair_name = _repair_scope_voltage_amplitude_shifted_row(row, headers)
