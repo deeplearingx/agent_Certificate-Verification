@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..foundation.text_utils import coerce_text as _coerce_text
@@ -25,7 +25,12 @@ from ..foundation.param_access import (
     _get_detail_mapping,
 )
 from ..foundation.contracts import contract_source_value
-from ..parsing.parser_core import parse_value_with_unit, _normalize_unit_text
+from ..parsing.parser_core import (
+    EXACT_UNIT_MULTIPLIERS,
+    extract_unit_token,
+    parse_value_with_unit,
+    _normalize_unit_text,
+)
 from ..parsing.parser_domain import _is_power_unit, _is_voltage_unit
 from .validator import verify_error_logic, verify_uncertainty_logic, extract_primary_unit_token
 from ..knowledge.kb_adapter import (
@@ -41,25 +46,64 @@ from .probe_resolution import (
     _uncertainty_representation_kind,
 )
 from ..rule_sets.reference_oscillator_rules import _is_plausible_reference_oscillator_frequency
+from .one_sided import (
+    one_sided_mode,
+    verify_one_sided_limit,
+)
 from ..rule_sets.semantic_rules import RangeEvalContext, evaluate_range
 from ..rule_sets import ParameterRuleContext
 from ..knowledge.semantic import KbCapability
 from ..reporting.report_render import _classify_review_reason
 
 
+_DECIMAL_NUMBER_PATTERN = re.compile(
+    r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+)
+
+
+def _parse_linear_value_as_decimal(value: str) -> Optional[Decimal]:
+    """Parse a linear engineering value without passing through ``float``.
+
+    Source-consistency checking is intentionally exact.  Converting a value
+    such as ``2.000002 kHz`` to a binary float before subtraction can produce
+    ``0.001999999999...`` instead of the exact decimal result ``0.002 Hz``.
+    Parse the original numeric token and apply the unit scale as Decimals so
+    exact comparison does not require (or accidentally introduce) tolerance.
+    """
+    text = _coerce_text(value)
+    number_match = _DECIMAL_NUMBER_PATTERN.search(text)
+    unit = extract_unit_token(text)
+    if number_match is None or not unit:
+        return None
+
+    multiplier = EXACT_UNIT_MULTIPLIERS.get(unit)
+    if multiplier is None:
+        return None
+
+    try:
+        number = Decimal(number_match.group(0))
+        scale = Decimal(str(multiplier))
+    except Exception:
+        return None
+    return number * scale
+
+
 def _evaluate_reference_measure_error_consistency(
     reference_value: str,
     measure_value: str,
     error_value: str,
+    nominal_value: str = "",
 ) -> Dict[str, Any]:
     reference_text = _coerce_text(reference_value)
     measure_text = _coerce_text(measure_value)
     error_text = _coerce_text(error_value)
-    if not reference_text or not measure_text or not error_text:
+    nominal_text = _coerce_text(nominal_value)
+    if not reference_text or not error_text:
         return {"detected": False, "reason": ""}
 
     reference_kind = _uncertainty_representation_kind(reference_text)
-    measure_kind = _uncertainty_representation_kind(measure_text)
+    comparison_text = nominal_text or measure_text
+    comparison_kind = _uncertainty_representation_kind(comparison_text)
     error_kind = _uncertainty_representation_kind(error_text)
     comparable_kinds = {
         "frequency_linear",
@@ -69,40 +113,135 @@ def _evaluate_reference_measure_error_consistency(
     }
     if (
         reference_kind not in comparable_kinds
-        or measure_kind not in comparable_kinds
+        or comparison_kind not in comparable_kinds
         or error_kind not in comparable_kinds
-        or reference_kind != measure_kind
+        or reference_kind != comparison_kind
         or reference_kind != error_kind
     ):
         return {"detected": False, "reason": ""}
 
-    reference_num, _ = parse_value_with_unit(reference_text, keep_sign=True)
-    measure_num, _ = parse_value_with_unit(measure_text, keep_sign=True)
-    error_num, _ = parse_value_with_unit(error_text, keep_sign=True)
-    if reference_num is None or measure_num is None or error_num is None:
+    reference_decimal = _parse_linear_value_as_decimal(reference_text)
+    comparison_decimal = _parse_linear_value_as_decimal(comparison_text)
+    observed_decimal = _parse_linear_value_as_decimal(error_text)
+    if (
+        reference_decimal is None
+        or comparison_decimal is None
+        or observed_decimal is None
+    ):
         return {"detected": False, "reason": ""}
 
-    expected_error = measure_num - reference_num
-    observed_error = error_num
-    tolerance = max(
-        1e-12,
-        abs(expected_error) * 5e-3,
-        abs(observed_error) * 5e-3,
-    )
-    if math.isclose(expected_error, observed_error, rel_tol=0.0, abs_tol=tolerance):
+    # Certificates use both nominal-reference and reference-nominal sign
+    # conventions. Source consistency therefore checks the difference
+    # magnitude; compliance is still decided separately against the limit.
+    # All arithmetic above starts from the original decimal tokens, so this
+    # remains a true zero-tolerance comparison across mixed engineering units.
+    expected_decimal = comparison_decimal - reference_decimal
+    expected_candidates_decimal = (expected_decimal, -expected_decimal)
+    if observed_decimal in expected_candidates_decimal:
         return {"detected": False, "reason": ""}
 
+    expected_error = float(expected_decimal)
+    expected_candidates = tuple(float(value) for value in expected_candidates_decimal)
+    observed_error = float(observed_decimal)
+    comparison_label = "nominal-reference" if nominal_text else "measure-reference"
     reason = (
         "parser/source anomaly: normalized reference/measure/error are inconsistent "
-        f"(measure-reference={expected_error:.12g}, error={observed_error:.12g})"
+        f"({comparison_label} magnitude={abs(expected_error):.12g}, "
+        f"error magnitude={abs(observed_error):.12g})"
     )
     return {
         "detected": True,
         "reason": reason,
         "expected_error": expected_error,
+        "expected_error_candidates": expected_candidates,
         "observed_error": observed_error,
-        "tolerance": tolerance,
+        "tolerance": 0.0,
     }
+
+
+def _classify_error_comparison_applicability(error_value: Any) -> Dict[str, Any]:
+    """Decide whether a certificate row actually requires an error comparison.
+
+    Some certificate tables do not publish an error column at all, while
+    others publish a derived error column whose every value is exactly zero.
+    In both cases the error comparator is not applicable to that measurement
+    point.  A non-zero or unparseable non-empty value still requires the
+    certificate's own allowed-error field.
+    """
+    text = _coerce_text(error_value).strip()
+    normalized = re.sub(r"\s+", "", text).lower()
+    if not normalized or normalized in {
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "无",
+        "未提供",
+        "-",
+        "--",
+        "/",
+    }:
+        return {
+            "required": False,
+            "mode": "not_applicable_missing_error",
+            "reason": "证书未提供 error_value，本测量点不适用误差比较",
+        }
+
+    parsed, _ = parse_value_with_unit(text, keep_sign=True)
+    if parsed is not None and float(parsed) == 0.0:
+        return {
+            "required": False,
+            "mode": "not_applicable_zero_error",
+            "reason": (
+                f"证书 error_value={text}，数值为0，"
+                "本测量点不需要误差限比较"
+            ),
+        }
+
+    return {
+        "required": True,
+        "mode": "certificate_error_limit",
+        "reason": "证书存在非零误差，需要与证书允许误差比较",
+    }
+
+
+def _certificate_one_sided_limit_result(
+    *,
+    measure_value: str,
+    limit_value: str,
+) -> Optional[Dict[str, Any]]:
+    """Evaluate an explicit one-sided certificate limit without instrument routing.
+
+    Instrument profiles may identify fields, but they must not decide the final
+    PASS/FAIL/REVIEW status.  Therefore any certificate type can use an explicit
+    upper or lower acceptance limit.
+    """
+    limit_text = _coerce_text(limit_value)
+    if not limit_text:
+        return None
+
+    actual_mode = one_sided_mode(limit_text)
+    if actual_mode not in {"upper", "lower"}:
+        return None
+
+    result = dict(
+        verify_one_sided_limit(
+            _coerce_text(measure_value),
+            limit_text,
+        )
+    )
+    result.update(
+        {
+            "comparison_mode": "certificate_one_sided_acceptance",
+            "calc_type": "error",
+            # The report error-stage renderer uses these generic names to
+            # display the compared value and target.  Here the compared value
+            # is the certificate measurement, not a derived error.
+            "error_value": _coerce_text(measure_value),
+            "limit_value": limit_text,
+        }
+    )
+    return result
 
 
 def _evaluate_selected_kb_results(
@@ -131,6 +270,17 @@ def _evaluate_selected_kb_results(
         selected_kb.capability_target if selected_kb else "",
     )
     explicit_limit_text = _extract_param_limit_value(param)
+    kb_error_text = _coerce_text(kb_error)
+    # Error compliance is a certificate-internal consistency check:
+    # certificate error_value vs the certificate's own allowed error/limit.
+    # CNAS capability rows generally do not publish an error_limit, so any
+    # similarly named KB field is retained only for audit and is not used here.
+    limit_for_check = explicit_limit_text
+    error_limit_source = (
+        "certificate_error_limit"
+        if explicit_limit_text
+        else "missing_certificate_error_limit"
+    )
     display_limit = explicit_limit_text or "N/A"
     contract = _get_parameter_contract(param)
     explicit_limit = bool(
@@ -143,7 +293,6 @@ def _evaluate_selected_kb_results(
         and _is_plausible_reference_oscillator_frequency(display_limit)
     ):
         display_limit = "N/A"
-    limit_for_check = explicit_limit_text
     range_probe_value = _resolve_range_probe_value(
         selected_kb,
         measure_val,
@@ -169,6 +318,7 @@ def _evaluate_selected_kb_results(
         reference_val,
         measure_val,
         error_val,
+        nominal_value=contract_source_value(contract, "nominal_value"),
     )
 
     semantic_ambiguity, range_result = evaluate_range(
@@ -185,39 +335,80 @@ def _evaluate_selected_kb_results(
             rule_context=rule_context,
         )
     )
-    error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
-    if uncertainty_gate.get("decision") == "review_skip":
+    error_applicability = _classify_error_comparison_applicability(error_val)
+    certificate_one_sided_result = (
+        _certificate_one_sided_limit_result(
+            measure_value=measure_val,
+            # This is a separate certificate-conformity check, not a KB
+            # error-limit comparison.  It applies only when the certificate
+            # has no error field; a present error (including numeric zero)
+            # follows the universal error-applicability rule below.
+            limit_value=explicit_limit_text,
+        )
+        if error_applicability["mode"] == "not_applicable_missing_error"
+        else None
+    )
+    if certificate_one_sided_result is not None:
+        error_result = certificate_one_sided_result
+        error_limit_source = "certificate_one_sided_limit"
+        display_limit = explicit_limit_text or "N/A"
+    elif not error_applicability["required"]:
+        error_result = {
+            "status": "PASS",
+            "reason": error_applicability["reason"],
+            "comparison_mode": error_applicability["mode"],
+            "calc_type": "error",
+            "error_value": _coerce_text(error_val),
+            "limit_value": "",
+        }
+        error_limit_source = "not_applicable"
+    else:
+        error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
         if (
-            not source_anomaly.get("detected")
-            and range_result.get("status") == "PASS"
-            and error_result.get("status") == "PASS"
+            _coerce_text(error_result.get("status")).upper() == "PASS"
+            and "skip" in _coerce_text(error_result.get("reason")).lower()
         ):
-            u_result = {
-                "status": "PASS",
-                "reason": (
-                    "period_accuracy fallback_cross_target accepted by policy; "
-                    + _coerce_text(uncertainty_gate.get("reason"))
-                    + ", so uncertainty comparison was skipped"
-                ),
-                "comparison_mode": "skip_compare_by_policy",
-                "calc_type": "uncertainty",
-            }
-        else:
-            u_result = {
+            error_result = {
                 "status": "REVIEW",
-                "reason": uncertainty_gate.get("reason"),
-                "comparison_mode": "review_skip",
-                "calc_type": "uncertainty",
+                "reason": (
+                    "证书 error_value 或可比较的误差限缺失，"
+                    "无法完成误差比较"
+                ),
+                "comparison_mode": "missing_error_comparison",
+                "calc_type": "error",
+                "error_value": _coerce_text(error_val),
+                "limit_value": _coerce_text(limit_for_check),
             }
+    error_result["comparison_target_source"] = error_limit_source
+    error_result["certificate_error_value"] = _coerce_text(error_val) or "N/A"
+    error_result["kb_error_limit"] = kb_error_text or "N/A"
+    error_result["certificate_limit"] = explicit_limit_text or "N/A"
+    if uncertainty_gate.get("decision") == "review_skip":
+        u_result = {
+            "status": "REVIEW",
+            "reason": uncertainty_gate.get("reason"),
+            "comparison_mode": "review_skip",
+            "calc_type": "uncertainty",
+        }
     elif uncertainty_gate.get("decision") == "skip_compare":
         u_result = {
-            "status": "PASS",
+            "status": "REVIEW",
             "reason": uncertainty_gate.get("reason"),
-            "comparison_mode": "skip_compare",
+            "comparison_mode": "review_skip",
             "calc_type": "uncertainty",
         }
     else:
         u_result = json.loads(verify_uncertainty_logic(uncertainty_probe_value, cert_u, kb_u))
+        if (
+            _coerce_text(u_result.get("status")).upper() == "PASS"
+            and "skip" in _coerce_text(u_result.get("reason")).lower()
+        ):
+            u_result = {
+                "status": "REVIEW",
+                "reason": "证书测量值、证书U或KB_U缺失，无法完成不确定度比较",
+                "comparison_mode": "missing_uncertainty_comparison",
+                "calc_type": "uncertainty",
+            }
 
     return {
         "kb_source": kb_source,
@@ -231,6 +422,7 @@ def _evaluate_selected_kb_results(
         "range_probe_value": range_probe_value,
         "uncertainty_probe_value": uncertainty_probe_value,
         "uncertainty_gate": uncertainty_gate,
+        "error_applicability": error_applicability,
         "source_anomaly": source_anomaly,
         "semantic_ambiguity": semantic_ambiguity,
         "range_result": range_result,

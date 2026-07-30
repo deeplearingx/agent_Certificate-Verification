@@ -95,7 +95,28 @@ def _extract_param_condition_text(param: Dict[str, Any]) -> str:
     if contract_condition_value:
         header = contract_source_header(contract, "condition_value")
         label = header or contract_source_value(contract, "condition_axis") or "条件"
-        return f"{label}: {contract_condition_value}"
+        parts = [f"{label}: {contract_condition_value}"]
+        semantic_target = _coerce_text(contract.get("semantic_target"))
+        semantic_subtype = _coerce_text(contract.get("semantic_subtype"))
+        if (
+            semantic_target == "amplitude_flatness"
+            or (
+                semantic_target == "power_accuracy"
+                and semantic_subtype == "voltage_amplitude"
+            )
+        ):
+            normalized = _get_normalized_mapping(param)
+            setting_value = _coerce_text(normalized.get("setting_value"))
+            if setting_value:
+                parser_meta = _get_parser_meta(param)
+                header_rules = parser_meta.get("header_rules")
+                setting_header = (
+                    _coerce_text(header_rules.get("setting_value"))
+                    if isinstance(header_rules, dict)
+                    else ""
+                )
+                parts.append(f"{setting_header or '输出幅度'}: {setting_value}")
+        return "; ".join(parts)
 
     source = _get_detail_mapping(param) or param
     if not isinstance(source, dict) or not source:
@@ -429,6 +450,25 @@ def _extract_frequency_token_from_text(text: str) -> str:
 def _extract_param_error_value(param: Dict[str, Any]) -> str:
     contract = _get_parameter_contract(param)
     contract_error = contract_source_value(contract, "error_value")
+    semantic_target = _coerce_text(contract.get("semantic_target"))
+    if semantic_target == "amplitude_flatness":
+        # “输出幅度” is a test setting, not a certificate error.  Only accept
+        # an error value when the parser can point to an explicitly labelled
+        # Error/误差 column.
+        parser_meta = _get_parser_meta(param)
+        header_rules = parser_meta.get("header_rules")
+        error_header = contract_source_header(contract, "error_value")
+        if not error_header and isinstance(header_rules, dict):
+            error_header = _coerce_text(header_rules.get("error_value"))
+        explicit_error_header = (
+            "error" in _normalize_key_for_match(error_header)
+            or "误差" in _coerce_text(error_header)
+        )
+        if explicit_error_header:
+            return contract_error or _coerce_text(
+                _get_normalized_mapping(param).get("error_value")
+            )
+        return ""
     if contract_error:
         return contract_error
 

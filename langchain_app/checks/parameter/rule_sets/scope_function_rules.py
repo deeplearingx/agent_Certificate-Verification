@@ -26,19 +26,44 @@ _UPPER_BOUND_RE = re.compile(r"[≤⩽]|<=|<|不大于|不高于")
 _UNIT_TOKEN_RE = re.compile(r"[A-Za-zΩμ%]")
 
 
+def _normalize_bound_text(spec_text: str) -> str:
+    return (
+        str(spec_text or "")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("＜", "<")
+        .replace("＞", ">")
+    )
+
+
+def one_sided_operator(spec_text: str) -> str:
+    """保留严格/含等号运算符，避免把 < 当成 ≤、把 > 当成 ≥。"""
+    text = _normalize_bound_text(spec_text)
+    if re.search(r"[≥⩾]|>=|不小于|不低于", text):
+        return ">="
+    if re.search(r"[≤⩽]|<=|不大于|不高于", text):
+        return "<="
+    if ">" in text or "大于" in text:
+        return ">"
+    if "<" in text or "小于" in text:
+        return "<"
+    return ""
+
+
 def one_sided_mode(spec_text: str) -> str:
     """识别单边限方向：'lower'（≥，下限）/ 'upper'（≤，上限）/ ''（非单边限）。"""
-    text = str(spec_text or "")
-    if _LOWER_BOUND_RE.search(text):
+    operator = one_sided_operator(spec_text)
+    if operator in {">", ">="}:
         return "lower"
-    if _UPPER_BOUND_RE.search(text):
+    if operator in {"<", "<="}:
         return "upper"
     return ""
 
 
 def _strip_bound_operator(spec_text: str) -> str:
-    text = _LOWER_BOUND_RE.sub(" ", str(spec_text or ""))
+    text = _LOWER_BOUND_RE.sub(" ", _normalize_bound_text(spec_text))
     text = _UPPER_BOUND_RE.sub(" ", text)
+    text = re.sub(r"大于|小于", " ", text)
     return text.strip()
 
 
@@ -66,8 +91,8 @@ def verify_oscilloscope_one_sided(measure_text: str, spec_text: str) -> Dict[str
     频带宽度 ≥下限：measured ≥ bound → PASS；上升时间 ≤上限：measured ≤ bound → PASS。
     非单边限规格或无法解析 → REVIEW（由 handler 决定是否交回通用引擎）。
     """
-    mode = one_sided_mode(spec_text)
-    if not mode:
+    operator = one_sided_operator(spec_text)
+    if not operator:
         return {"status": "REVIEW", "reason": "非单边限规格，交回通用判定", "calc_type": "range"}
 
     measured, _ = parse_value_with_unit(str(measure_text or ""))
@@ -75,8 +100,13 @@ def verify_oscilloscope_one_sided(measure_text: str, spec_text: str) -> Dict[str
     if measured is None or bound is None:
         return {"status": "REVIEW", "reason": "单边限或指示值无法解析，需人工复核", "calc_type": "range"}
 
-    pass_flag = measured >= bound if mode == "lower" else measured <= bound
-    op = "≥" if mode == "lower" else "≤"
+    pass_flag = {
+        ">": measured > bound,
+        ">=": measured >= bound,
+        "<": measured < bound,
+        "<=": measured <= bound,
+    }[operator]
+    op = {">": ">", ">=": "≥", "<": "<", "<=": "≤"}[operator]
     return {
         "status": "PASS" if pass_flag else "FAIL",
         "reason": f"指示值({measure_text}) 对单边限({op}{_strip_bound_operator(spec_text)}) 判定{'通过' if pass_flag else '不通过'}",

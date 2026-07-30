@@ -74,6 +74,22 @@ def test_summaries_and_reason_helpers_run_without_nameerror():
     assert isinstance(_classify_review_reason("KB无对应参数，需人工核验"), str)
 
 
+def test_duty_cycle_uncertainty_review_explains_absolute_vs_relative_percent():
+    summary = _summarize_uncertainty_check(
+        {
+            "status": "REVIEW",
+            "reason": (
+                "占空比证书 U(%) 按绝对百分点表示，而 KB Urel(%) 是相对不确定度；"
+                "当前没有经确认的换算策略"
+            ),
+        }
+    )
+
+    assert "绝对百分点" in summary
+    assert "相对不确定度" in summary
+    assert "未直接比较" in summary
+
+
 def test_build_table_row_dict_returns_mapping():
     row = _build_table_row_dict(
         point_value="CH1", param_name="频率准确度", kb_code="JJG 841",

@@ -104,7 +104,11 @@ def _contains_any(text: str, tokens: Iterable[str]) -> bool:
 
 def _normalize_uncertainty_kind(u_text: str) -> str:
     lowered = (u_text or "").lower()
-    if "urel" in lowered or "%" in lowered:
+    if "urel" in lowered:
+        return "UREL"
+    if re.search(r"(?:^|[^a-z])u\s*=", lowered):
+        return "U"
+    if "%" in lowered:
         return "UREL"
     if lowered:
         return "U"
@@ -777,6 +781,7 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
     if target in {
         "input_sensitivity",
         "power_accuracy",
+        "amplitude_flatness",
         "phase_noise",
         "modulation_quality",
         "spectral_purity",
@@ -785,6 +790,10 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
         "cnr_consistency",
     }:
         return "voltage_power"
+    if target == "rise_time":
+        return "time"
+    if target in {"overshoot", "duty_cycle"}:
+        return "ratio"
     return "unknown"
 
 
@@ -812,6 +821,13 @@ def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSe
         return ["spectral_purity"]
     if cert_point.semantic_target == "power_accuracy":
         return ["power_accuracy"]
+    if cert_point.semantic_target in {
+        "amplitude_flatness",
+        "duty_cycle",
+        "rise_time",
+        "overshoot",
+    }:
+        return [cert_point.semantic_target]
     if cert_point.semantic_target == "period_accuracy" and not base_targets:
         return ["period_accuracy", "period_range"]
     if cert_point.semantic_target == "count_accuracy" and not base_targets:
@@ -885,8 +901,7 @@ def _axis_match_score(
         upper = candidate.band_upper
         if lower is None or upper is None:
             return 160, "count candidate without normalized bounds"
-        tol = max(abs(upper - lower) * 1e-12, 1e-12)
-        if lower - tol <= axis_value <= upper + tol:
+        if lower <= axis_value <= upper:
             return 300, f"contains [{lower:.12g}, {upper:.12g}]"
         return 100, f"same semantic but out of range [{lower:.12g}, {upper:.12g}]"
 
@@ -894,8 +909,7 @@ def _axis_match_score(
         if axis_value is None:
             return 160, "axis missing, keep discrete candidate"
         for point in candidate.discrete_points:
-            tol = max(abs(point) * 1e-12, 1e-12)
-            if abs(axis_value - point) <= tol:
+            if axis_value == point:
                 return 300, f"discrete hit @ {point:.12g}"
         return 100, "same semantic, discrete point miss"
 
@@ -904,16 +918,15 @@ def _axis_match_score(
         upper = candidate.band_upper
         if lower is None or upper is None:
             return 160, "range candidate without normalized bounds"
-        tol = max(abs(upper - lower) * 1e-12, 1e-12)
         if axis_value is not None:
-            if lower - tol <= axis_value <= upper + tol:
-                if abs(axis_value - lower) <= tol or abs(axis_value - upper) <= tol:
+            if lower <= axis_value <= upper:
+                if axis_value == lower or axis_value == upper:
                     return 280, f"boundary hit [{lower:.12g}, {upper:.12g}]"
                 return 300, f"contains [{lower:.12g}, {upper:.12g}]"
             return 100, f"same semantic but out of range [{lower:.12g}, {upper:.12g}]"
         if point_interval is not None:
             interval_lower, interval_upper = point_interval
-            if max(interval_lower, lower) <= min(interval_upper, upper) + tol:
+            if max(interval_lower, lower) <= min(interval_upper, upper):
                 return 220, f"interval overlap [{lower:.12g}, {upper:.12g}]"
             return 100, f"same semantic but no overlap [{lower:.12g}, {upper:.12g}]"
         return 160, "axis missing, keep ranged candidate"
@@ -953,7 +966,10 @@ def _specificity(candidate: NormalizedKbCandidate) -> float:
     return float("inf")
 
 
-_POWER_RANGE_UNITS = re.compile(r"(?:dbm|db|mw|uw|µw|μw|w)\b", re.IGNORECASE)
+_POWER_RANGE_UNITS = re.compile(
+    r"(?:dbm|db|mvp-p|mvpp|vp-p|vpp|kv|mv|uv|µv|μv|v|mw|uw|µw|μw|w)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_power_probe_value(text: str) -> Optional[float]:
@@ -965,7 +981,7 @@ def _parse_power_probe_value(text: str) -> Optional[float]:
 
 
 def _candidate_power_interval(candidate: NormalizedKbCandidate) -> Optional[Tuple[float, float]]:
-    if candidate.result_quantity != "power_value":
+    if candidate.result_quantity not in {"power_value", "voltage_amplitude"}:
         return None
     for text in _candidate_texts(candidate.source):
         raw = _coerce_text(text)
@@ -998,12 +1014,63 @@ def _power_range_priority(cert_point: NormalizedCertPoint, candidate: Normalized
         return 1
 
     lower, upper = interval
-    tol = max(abs(upper - lower) * 1e-12, 1e-12)
-    return 0 if lower - tol <= probe_value <= upper + tol else 2
+    return 0 if lower <= probe_value <= upper else 2
 
 
 def _power_range_specificity(candidate: NormalizedKbCandidate) -> float:
     interval = _candidate_power_interval(candidate)
+    if interval is None:
+        return float("inf")
+    lower, upper = interval
+    return max(upper - lower, 0.0)
+
+
+def _target_measure_range_interval(
+    candidate: NormalizedKbCandidate,
+) -> Optional[Tuple[float, float]]:
+    target = _coerce_text(candidate.capability_target)
+    if target not in {"rise_time", "overshoot", "duty_cycle"}:
+        return None
+    for text in _candidate_texts(candidate.source):
+        raw = _coerce_text(text)
+        if not raw:
+            continue
+        if target == "rise_time":
+            parsed = _parse_range_to_base_units(raw, "time")
+        else:
+            parsed = parse_range_limit(raw)
+        if parsed is None:
+            continue
+        lower, upper = parsed
+        if lower is None or upper is None:
+            continue
+        return min(lower, upper), max(lower, upper)
+    return None
+
+
+def _target_measure_range_priority(
+    cert_point: NormalizedCertPoint,
+    candidate: NormalizedKbCandidate,
+) -> int:
+    if cert_point.semantic_target not in {"rise_time", "overshoot", "duty_cycle"}:
+        return 1
+    interval = _target_measure_range_interval(candidate)
+    if interval is None:
+        return 1
+    probe_value = None
+    for text in (cert_point.reference_value, cert_point.measure_value):
+        parsed, _ = parse_value_with_unit(_coerce_text(text), keep_sign=True)
+        if parsed is not None:
+            probe_value = parsed
+            break
+    if probe_value is None:
+        return 1
+    lower, upper = interval
+    return 0 if lower <= probe_value <= upper else 2
+
+
+def _target_measure_range_specificity(candidate: NormalizedKbCandidate) -> float:
+    interval = _target_measure_range_interval(candidate)
     if interval is None:
         return float("inf")
     lower, upper = interval
@@ -1315,6 +1382,8 @@ def select_kb_candidates(
             _axis_proximity(cert_point, candidate),
             _power_range_priority(cert_point, candidate),
             _power_range_specificity(candidate),
+            _target_measure_range_priority(cert_point, candidate),
+            _target_measure_range_specificity(candidate),
             _specificity(candidate),
             discrete_rank,
             _section_match_priority(cert_point, candidate),

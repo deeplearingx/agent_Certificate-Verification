@@ -144,7 +144,7 @@ def _resolve_uncertainty_probe_value(
 
     parser_meta = _get_parser_meta(param)
     if not parser_meta:
-        return measure_val
+        return measure_val or reference_val
 
     header_rules = parser_meta.get("header_rules")
     cert_u_header = header_rules.get("cert_u") if isinstance(header_rules, dict) else ""
@@ -166,7 +166,7 @@ def _resolve_uncertainty_probe_value(
     if inherited_probe and not _coerce_text(measure_val) and _is_reference_oscillator_param_name(param_name):
         return inherited_probe
 
-    return measure_val
+    return measure_val or reference_val
 
 
 def _uncertainty_representation_kind(text: str) -> str:
@@ -215,6 +215,24 @@ def _resolve_uncertainty_comparability(
     cert_mode = subtype_comparison_mode(cert_target, cert_subtype, "")
     candidate_mode = subtype_comparison_mode(candidate_target, candidate_subtype, "")
     cert_u_policy = subtype_text_option(cert_target, cert_subtype, "uncertainty_policy", "")
+
+    if (
+        cert_target == "duty_cycle"
+        and "urel" in _coerce_text(kb_u).lower()
+        and "urel" not in _coerce_text(cert_u).lower()
+        and "%" in _coerce_text(cert_u)
+    ):
+        return {
+            "comparable": True,
+            "decision": "compare",
+            "reason": (
+                "占空比证书 U(%) 按绝对百分点表示，而 KB Urel(%) 是相对不确定度；"
+                "使用占空比测量值将 KB Urel 换算为绝对百分点后比较"
+            ),
+            "selected_target_relation": selected_target_relation,
+            "cert_mode": cert_mode,
+            "candidate_mode": candidate_mode,
+        }
 
     if (
         used_fallback

@@ -37,9 +37,6 @@ from ..rule_sets.reference_oscillator_rules import (
     _is_structured_flat_reference_oscillator_param,
     _is_reference_frequency_param,
 )
-from ..rule_sets.input_sensitivity_rules import (
-    _resolve_input_sensitivity_business_override,
-)
 from ..knowledge.kb_adapter import (
     _candidate_matches_frequency_point,
     _fallback_select_kb_entry,
@@ -277,7 +274,24 @@ REVIEW_REASON_LABELS = {
 
 def _build_merged_reason(rows: List[ParamCheckRow], final_status: str, final_rationale: str) -> str:
     basis_states = ", ".join(f"{row.basis_code}:{row.status}" for row in rows)
+    if len(rows) == 1:
+        row = rows[0]
+        lines = [f"`最终结论` {row.basis_code}:{final_status}"]
+        detail = _coerce_text(row.reason)
+        if detail:
+            lines.append(f"`三项比较` {detail}")
+        return _format_explanation_block(lines)
+
     lines = [f"`归并结论` {final_rationale}", f"`依据状态` {basis_states}"]
+
+    if final_status == "PASS":
+        pass_notes = [
+            f"{row.basis_code}:{_coerce_text(row.reason)}"
+            for row in rows
+            if _coerce_text(row.status).upper() == "PASS" and _coerce_text(row.reason)
+        ]
+        if pass_notes:
+            lines.append("`PASS比较明细` " + "；".join(pass_notes))
 
     if final_status == "REVIEW":
         review_notes: List[str] = []
@@ -792,48 +806,7 @@ def run_agentic_batch(
                 )
                 selected_candidate = None
 
-        input_sensitivity_override = _resolve_input_sensitivity_business_override(
-            param_name=param_name,
-            selection_result=selection_result,
-            measure_val=measure_val or condition_text or point_text,
-            cert_u=cert_u,
-            error_val=error_val,
-            limit_val=_extract_param_limit_value(param),
-        )
-
-        if input_sensitivity_override is not None:
-            override_status, override_reason = input_sensitivity_override
-            notes = []
-            cert_point = getattr(selection_result, "cert_point", None) if selection_result is not None else None
-            if cert_point is not None:
-                notes.append(f"`semantic_target` {getattr(cert_point, 'semantic_target', 'unknown') or 'unknown'}")
-                notes.append(f"`axis_family` {getattr(cert_point, 'axis_family', 'N/A') or 'N/A'}")
-                notes.append(
-                    "`axis_value` "
-                    + _format_normalized_axis_value(
-                        getattr(cert_point, "axis_value", None),
-                        getattr(cert_point, "axis_family", None),
-                    )
-                )
-            notes.append(f"`业务规则` {override_reason}")
-            if planner_note:
-                notes.append(planner_note)
-            row_dict = _build_table_row_dict(
-                point_value=point_value,
-                param_name=param_name,
-                condition_text=condition_text,
-                kb_code="无",
-                kb_item="N/A",
-                match_value=_coerce_text(measure_val or condition_text, "N/A") or "N/A",
-                range_text="N/A",
-                cert_error=_coerce_text(error_val, "N/A") or "N/A",
-                limit_text=_extract_param_limit_value(param) or "N/A",
-                cert_u=cert_u or "N/A",
-                kb_u="N/A",
-                status=override_status,
-                reason=_format_explanation_block(notes),
-            )
-        elif selected_kb:
+        if selected_kb:
             evaluation = _evaluate_selected_kb_results(
                 selection_result=selection_result,
                 selected_candidate=selected_candidate,
