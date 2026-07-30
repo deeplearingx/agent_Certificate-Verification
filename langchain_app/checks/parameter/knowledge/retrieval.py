@@ -118,6 +118,19 @@ def _lexical_score(query: str, doc_text: str, metadata: Dict[str, Any]) -> float
 
 def _load_raw_records(cfg: AppConfig) -> List[tuple[str, Dict[str, Any]]]:
     db_path = Path(cfg.cnas_db_dir).resolve()
+    configured_collection = str(cfg.cnas_collection or "").strip()
+    if not configured_collection:
+        raise RuntimeError("cnas collection name is empty")
+
+    from langchain_app.retrieval.sync.version_manager import resolve_active_collection
+
+    default_collection = (
+        configured_collection
+        if configured_collection.endswith(("_a", "_b"))
+        else f"{configured_collection}_a"
+    )
+    active_collection = resolve_active_collection(str(db_path), default_collection)
+
     try:
         db_path = Path(os.path.relpath(str(db_path), start=str(Path.cwd())))
     except Exception:
@@ -127,19 +140,72 @@ def _load_raw_records(cfg: AppConfig) -> List[tuple[str, Dict[str, Any]]]:
         path=str(db_path),
         settings=chromadb.config.Settings(anonymized_telemetry=False),
     )
-    collection = client.get_collection(str(cfg.cnas_collection))
+    collection = client.get_collection(active_collection)
 
     try:
-        data = collection.peek(limit=10000)
+        total = collection.count()
     except Exception as exc:
-        raise RuntimeError(f"cnas collection peek failed: {exc}") from exc
+        raise RuntimeError(f"cnas collection count failed: {exc}") from exc
 
-    rows = []
-    documents = data.get("documents") or []
-    metadatas = data.get("metadatas") or []
-    for doc_text, metadata in zip(documents, metadatas):
-        rows.append((str(doc_text or ""), dict(metadata or {})))
+    rows: List[tuple[str, Dict[str, Any]]] = []
+    batch_size = 5000
+    for offset in range(0, total, batch_size):
+        try:
+            data = collection.get(
+                limit=min(batch_size, total - offset),
+                offset=offset,
+                include=["documents", "metadatas"],
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"cnas collection full scan failed at offset {offset}: {exc}"
+            ) from exc
+
+        documents = data.get("documents") or []
+        metadatas = data.get("metadatas") or []
+        for doc_text, metadata in zip(documents, metadatas):
+            rows.append((str(doc_text or ""), dict(metadata or {})))
     return rows
+
+
+def filter_exact_basis_entries(
+    items: List[Dict[str, Any]],
+    criterion: str,
+) -> List[Dict[str, Any]]:
+    """Return only entries whose standard code exactly matches ``criterion``.
+
+    ``search_calibration_data`` scans the complete active CNAS collection before
+    returning.  This helper performs the final, deterministic membership check
+    on those returned entries, including nested raw metadata and document text.
+    A year suffix (for example ``JJG 840-2015``) does not change the normalized
+    standard code (``JJG840``).
+    """
+    criterion_norm = _extract_criterion_norm(criterion)
+    if not criterion_norm:
+        return []
+
+    matched: List[Dict[str, Any]] = []
+    metadata_keys = (
+        "file_code",
+        "依据编号",
+        "standard_name",
+        "校准依据",
+        "依据名称",
+        "FILE_CODE",
+        "FILE_NAME",
+    )
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        doc_text = str(item.get("page_content") or item.get("文档内容") or "")
+        metadata = dict(item.get("metadata") or {})
+        for key in metadata_keys:
+            value = item.get(key)
+            if value not in (None, "") and metadata.get(key) in (None, ""):
+                metadata[key] = value
+        if _matches_criterion_norm(doc_text, metadata, criterion_norm):
+            matched.append(item)
+    return matched
 
 
 def _infer_measured_label(doc_text: str, metadata: Dict[str, Any]) -> str:
@@ -606,9 +672,65 @@ def pick_first(text: str, pattern: str) -> Optional[str]:
     return None
 
 
+def _explicit_uncertainty_expression(*values: Any) -> tuple[str, str]:
+    """Recover the explicit U/Urel kind without discarding its prefix.
+
+    CNAS records may store ``0.1%`` in metadata while the document text still
+    contains ``Urel=0.1%``.  The distinction is material for ratio measurands:
+    ``U=0.1%`` is an absolute percentage-point uncertainty, while
+    ``Urel=0.1%`` is relative to the measured value.
+    """
+    for value in values:
+        text = str(value or "").strip()
+        if not text:
+            continue
+        relative = re.search(
+            r"U\s*rel\s*=\s*([^。\n;；，,]+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if relative:
+            expression = relative.group(1).strip().rstrip("。.;；，,\"'”’」』】")
+            return "Urel", f"Urel={expression}"
+        absolute = re.search(
+            r"(?:^|[^A-Za-z])U\s*=\s*([^。\n;；，,]+)",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if absolute:
+            expression = absolute.group(1).strip().rstrip("。.;；，,\"'”’」』】")
+            return "U", f"U={expression}"
+    return "", ""
+
+
 def ensure_uncertainty(u_info: Any, doc: str) -> Dict[str, Any]:
     if isinstance(u_info, dict):
+        raw = (
+            u_info.get("raw")
+            or u_info.get("value_display")
+            or u_info.get("value")
+            or u_info.get("text")
+            or ""
+        )
+        explicit_type, explicit_display = _explicit_uncertainty_expression(raw, doc)
+        if explicit_type:
+            normalized = dict(u_info)
+            normalized["type"] = explicit_type
+            normalized["value"] = explicit_display.split("=", 1)[1]
+            normalized["value_display"] = explicit_display
+            normalized["raw"] = str(raw or explicit_display)
+            return normalized
         return u_info
+
+    explicit_type, explicit_display = _explicit_uncertainty_expression(u_info, doc)
+    if explicit_type:
+        return {
+            "type": explicit_type,
+            "value": explicit_display.split("=", 1)[1],
+            "value_display": explicit_display,
+            "raw": str(u_info or explicit_display),
+        }
+
     if not u_info or u_info == "N/A":
         return {"type": "N/A", "value": "N/A"}
 

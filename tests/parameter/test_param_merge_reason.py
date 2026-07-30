@@ -74,3 +74,48 @@ def test_build_merged_reason_reports_review_categories():
     assert "源字段缺口:1" in merged_reason
     assert "`REVIEW原因`" in merged_reason
     assert "同规程下没有可直接匹配的KB条目，需人工核验" in merged_reason
+
+
+def test_single_basis_pass_reason_keeps_all_three_comparison_details():
+    detail = (
+        "范围比较PASS（证书测量点: 120 MHz；KB范围: [0.1 Hz, 3 GHz]）；"
+        "误差比较PASS（证书error_value: 0.12 kHz；证书允许误差: 0.24 kHz）；"
+        "不确定度比较PASS（证书cert_u: 0.04 kHz；KB_U: 0.01104 kHz）"
+    )
+    merged_reason = batch_module._build_merged_reason(
+        [_make_row(basis_code="JJG 840-2015", status="PASS", reason=detail)],
+        final_status="PASS",
+        final_rationale="至少一个依据判定为 PASS，因此最终按 PASS 归并",
+    )
+
+    assert "`最终结论` JJG 840-2015:PASS" in merged_reason
+    assert "`三项比较`" in merged_reason
+    assert "范围比较PASS" in merged_reason
+    assert "误差比较PASS" in merged_reason
+    assert "不确定度比较PASS" in merged_reason
+    assert "`归并结论`" not in merged_reason
+
+
+def test_multi_basis_pass_reason_includes_pass_basis_comparison_details():
+    rows = [
+        _make_row(
+            basis_code="JJG 840-2015",
+            status="PASS",
+            reason="范围比较PASS；误差比较PASS；不确定度比较PASS",
+        ),
+        _make_row(
+            basis_code="JJF 9999-2025",
+            status="REVIEW",
+            reason="证书允许误差缺失",
+        ),
+    ]
+
+    merged_reason = batch_module._build_merged_reason(
+        rows,
+        final_status="PASS",
+        final_rationale="至少一个依据判定为 PASS，因此最终按 PASS 归并",
+    )
+
+    assert "`归并结论`" in merged_reason
+    assert "`PASS比较明细`" in merged_reason
+    assert "JJG 840-2015:范围比较PASS；误差比较PASS；不确定度比较PASS" in merged_reason

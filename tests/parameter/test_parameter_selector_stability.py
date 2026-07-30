@@ -1211,7 +1211,7 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         payload = json.loads(
             verify_uncertainty_logic("10 MHz", "Urel=2.4×10^-12", "Urel=7×10⁻¹²～2×10⁻¹⁴")
         )
-        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(payload["status"], "FAIL")
         self.assertEqual(payload["comparison_mode"], "interval_bounds")
         self.assertEqual(payload["cert_u_display"], "2.4e-12 (系数)")
         self.assertEqual(payload["kb_u_display"], "Urel=7×10⁻¹²～2×10⁻¹⁴")
@@ -1220,7 +1220,7 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         payload = json.loads(
             verify_uncertainty_logic("10 MHz", "1.0×10^-13", "Urel=1.4×10⁻¹²～2×10⁻¹⁵")
         )
-        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(payload["status"], "FAIL")
         self.assertEqual(payload["cert_kind"], "relative")
         self.assertEqual(payload["comparison_mode"], "interval_bounds")
 

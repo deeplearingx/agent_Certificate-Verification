@@ -22,7 +22,10 @@ from langchain_app.checks.parameter.rule_sets.semantic_rules import (
 )
 from langchain_app.checks.parameter.profiles.registry import PROFILE_REGISTRY
 from langchain_app.checks.parameter.rule_sets.router import _FAMILY_BUILDERS
-from langchain_app.checks.parameter.knowledge.semantic import infer_param_semantics
+from langchain_app.checks.parameter.knowledge.semantic import (
+    infer_kb_capability,
+    infer_param_semantics,
+)
 
 
 def _kb(target):
@@ -90,7 +93,7 @@ def test_dispatch_overshoot_symmetric_spec_falls_back():
 
 def test_function_generator_whitelist_has_rise_time_and_overshoot():
     wl = _whitelist("scope_function.function_generator")
-    assert {"rise_time", "overshoot"} <= wl
+    assert {"rise_time", "overshoot", "amplitude_flatness", "duty_cycle"} <= wl
     assert {"frequency_accuracy", "period_accuracy", "power_accuracy"} <= wl
 
 
@@ -105,6 +108,9 @@ def test_function_generator_excludes_other_family_targets():
     # 时频族/灵敏度等其它族语义目标不在函数发生器白名单内
     assert "input_sensitivity" not in wl
     assert "reference_oscillator" not in wl
+    rf_whitelist = _whitelist("rf_microwave.signal_source")
+    assert "amplitude_flatness" not in rf_whitelist
+    assert "duty_cycle" not in rf_whitelist
 
 
 # ---- 端到端识别路由：JJG 840 函数发生器真实章节标题 ----
@@ -117,6 +123,8 @@ def test_function_generator_excludes_other_family_targets():
         ("方波上升时间(Square Wave Rise Time)", "rise_time"),
         ("上升时间(Rise Time)", "rise_time"),
         ("过冲(Overshoot)", "overshoot"),
+        ("幅度平坦度(Amplitude Flatness)", "amplitude_flatness"),
+        ("脉冲波占空比(Pulse Wave Duty Cycle)", "duty_cycle"),
         ("输出频率(Output Frequency)", "frequency_accuracy"),
         ("正弦波输出幅度(Sine Wave Amplitude)", "power_accuracy"),
         ("频带宽度(Frequency Bandwidth)", "frequency_bandwidth"),
@@ -125,3 +133,58 @@ def test_function_generator_excludes_other_family_targets():
 def test_recognition_routes_function_generator_titles(title, expected):
     sem = infer_param_semantics(title, "标准值 2.6 ns 允许范围 ≤4")
     assert sem.semantic_target == expected
+
+
+@pytest.mark.parametrize(
+    "measured, expected",
+    [
+        ("幅度", "power_accuracy"),
+        ("幅度平坦度", "amplitude_flatness"),
+        ("前后过渡时间", "rise_time"),
+        ("过冲", "overshoot"),
+        ("脉冲占空比", "duty_cycle"),
+    ],
+)
+def test_cnas_measured_names_route_to_exact_function_generator_targets(measured, expected):
+    capability = infer_kb_capability(
+        {
+            "file_code": "JJG 840",
+            "仪器名称": "*函数信号发生器",
+            "measured": measured,
+            "measure_range_text": "1 %～99 %" if "占空比" in measured else "1 ns～1 s",
+            "u_text": "Urel=0.1 %",
+        }
+    )
+
+    assert capability.capability_target == expected
+
+
+def test_plain_cnas_amplitude_requires_function_generator_context():
+    capability = infer_kb_capability(
+        {
+            "file_code": "JJF 9999",
+            "仪器名称": "调制度测量仪",
+            "measured": "幅度",
+            "measure_range_text": "1 %～100 %",
+            "u_text": "Urel=1 %",
+        }
+    )
+
+    assert capability.semantic_subtype != "voltage_amplitude"
+    assert capability.primary_quantity != "voltage_amplitude"
+
+
+@pytest.mark.parametrize("measured", ["幅度平坦度", "直流偏置"])
+def test_function_generator_amplitude_alias_does_not_capture_neighbor_quantities(measured):
+    capability = infer_kb_capability(
+        {
+            "file_code": "JJG 840",
+            "仪器名称": "*函数信号发生器",
+            "measured": measured,
+            "measure_range_text": "10mV～100mV",
+            "u_text": "Urel=0.1 %",
+        }
+    )
+
+    assert capability.semantic_subtype != "voltage_amplitude"
+    assert capability.primary_quantity != "voltage_amplitude"

@@ -149,35 +149,34 @@ def _summarize_range_check(result: Dict[str, Any]) -> str:
     compared_value, compared_target = _extract_comparison_from_reason(reason)
     if "对称范围核验" in reason or "对称限值核验" in reason:
         prefix = {
-            "PASS": "指标值在允许区间内",
-            "FAIL": "指标值超出允许区间",
-            "REVIEW": "指标值需人工确认",
-            "ERROR": "指标值解析失败",
+            "PASS": "范围比较PASS",
+            "FAIL": "范围比较FAIL",
+            "REVIEW": "范围比较REVIEW",
+            "ERROR": "范围比较ERROR",
         }.get(status, "")
         if compared_value and compared_target:
-            return f"{prefix}（指标值: {compared_value}；允许区间: {compared_target}）"
+            return f"{prefix}（证书测量点: {compared_value}；KB范围: {compared_target}）"
         return prefix
 
     if "离散点" in reason:
         prefix = {
-            "PASS": "频点符合",
-            "FAIL": "频点未命中KB点集",
-            "REVIEW": "频点需人工确认",
-            "ERROR": "频点解析失败",
+            "PASS": "范围比较PASS",
+            "FAIL": "范围比较FAIL",
+            "REVIEW": "范围比较REVIEW",
+            "ERROR": "范围比较ERROR",
         }.get(status, "")
         if compared_value and compared_target:
-            return f"{prefix}（频点: {compared_value}；点集: {compared_target}）"
+            return f"{prefix}（证书测量点: {compared_value}；KB离散点集: {compared_target}）"
         return prefix
 
     prefix = {
-        "PASS": "范围符合",
-        "FAIL": "范围不符合",
-        "REVIEW": "范围需人工确认",
-        "ERROR": "范围解析失败",
+        "PASS": "范围比较PASS",
+        "FAIL": "范围比较FAIL",
+        "REVIEW": "范围比较REVIEW",
+        "ERROR": "范围比较ERROR",
     }.get(status, "")
     if compared_value and compared_target:
-        target_label = "允许区间" if compared_target.startswith("[") else "要求"
-        return f"{prefix}（对比值: {compared_value}；{target_label}: {compared_target}）"
+        return f"{prefix}（证书测量点: {compared_value}；KB范围: {compared_target}）"
     return prefix
 
 
@@ -187,44 +186,91 @@ def _summarize_error_check(result: Dict[str, Any]) -> str:
     reason = _coerce_text(payload.get("reason")).lower()
     if not status:
         return ""
+    target_source = _coerce_text(payload.get("comparison_target_source"))
+    comparison_mode = _coerce_text(payload.get("comparison_mode"))
+    if comparison_mode == "not_applicable_missing_error":
+        return "误差比较不适用（证书未提供error_value，本项跳过）"
+    if comparison_mode == "not_applicable_zero_error":
+        error_display = (
+            _coerce_text(payload.get("certificate_error_value"))
+            or _format_scalar_or_interval(payload.get("error_value"))
+            or "0"
+        )
+        return (
+            "误差比较不适用（"
+            f"证书error_value: {error_display}，数值为0，本项跳过）"
+        )
     if "skip" in reason:
-        return "误差项缺少证书允许误差，已跳过"
+        if target_source == "missing_certificate_error_limit":
+            return "误差比较REVIEW（证书允许误差缺失，无法完成证书内部误差比较）"
+        return "误差比较已跳过（比较字段或限值缺失）"
 
-    err_display = _format_scalar_or_interval(payload.get("error_value"))
+    err_display = (
+        _coerce_text(payload.get("certificate_error_value"))
+        or _format_scalar_or_interval(payload.get("error_value"))
+    )
     limit_display = _format_scalar_or_interval(payload.get("limit_value"))
+    if target_source == "missing_certificate_error_limit":
+        return (
+            "误差比较REVIEW（"
+            f"证书error_value: {err_display or 'N/A'}；证书允许误差: 缺失）"
+        )
+    if payload.get("comparison_mode") == "certificate_one_sided_acceptance":
+        one_sided_value = _format_scalar_or_interval(payload.get("error_value"))
+        prefix = {
+            "PASS": "证书单边验收比较PASS",
+            "FAIL": "证书单边验收比较FAIL",
+            "REVIEW": "证书单边验收比较REVIEW",
+            "ERROR": "证书单边验收比较ERROR",
+        }.get(status, "")
+        if one_sided_value and limit_display:
+            return f"{prefix}（证书测量值: {one_sided_value}；证书验收限: {limit_display}）"
+        return prefix
+
     prefix = {
-        "PASS": "误差符合",
-        "FAIL": "误差超出允许误差",
-        "REVIEW": "误差需人工确认",
-        "ERROR": "误差解析失败",
+        "PASS": "误差比较PASS",
+        "FAIL": "误差比较FAIL",
+        "REVIEW": "误差比较REVIEW",
+        "ERROR": "误差比较ERROR",
     }.get(status, "")
     if err_display and limit_display:
-        label = "允许区间" if limit_display.startswith("[") else "允许误差"
-        return f"{prefix}（对比值: {err_display}；{label}: {limit_display}）"
+        if target_source == "certificate_error_limit":
+            limit_display = _coerce_text(payload.get("certificate_limit")) or limit_display
+            return (
+                f"{prefix}（证书error_value: {err_display}；"
+                f"证书允许误差: {limit_display}）"
+            )
+        return f"{prefix}（证书error_value: {err_display}；比较限值: {limit_display}）"
     return prefix
 
 
 def _summarize_uncertainty_check(result: Dict[str, Any]) -> str:
     payload = dict(result or {})
     status = _coerce_text(payload.get("status")).upper()
-    reason = _coerce_text(payload.get("reason")).lower()
+    reason_raw = _coerce_text(payload.get("reason"))
+    reason = reason_raw.lower()
     if not status:
         return ""
     if "skip compare" in reason or "skipped" in reason:
         return "不确定度按规则跳过比较"
+    if "占空比证书 u(%)" in reason and "kb urel(%)" in reason:
+        return (
+            "不确定度需人工确认（证书 U(%) 为绝对百分点，"
+            "KB Urel(%) 为相对不确定度，口径不同，未直接比较）"
+        )
     if "not directly comparable" in reason or "需人工核验" in reason:
         return "不确定度暂时无法直接比较，需人工确认"
 
     cert_display = _coerce_text(payload.get("cert_u_display")) or _coerce_text(payload.get("cert_u"))
     kb_display = _coerce_text(payload.get("kb_u_display")) or _coerce_text(payload.get("kb_u"))
     prefix = {
-        "PASS": "不确定度符合",
-        "FAIL": "不确定度不满足要求",
-        "REVIEW": "不确定度需人工确认",
-        "ERROR": "不确定度解析失败",
+        "PASS": "不确定度比较PASS",
+        "FAIL": "不确定度比较FAIL",
+        "REVIEW": "不确定度比较REVIEW",
+        "ERROR": "不确定度比较ERROR",
     }.get(status, "")
     if cert_display and kb_display:
-        return f"{prefix}（证书U: {cert_display}；要求: {kb_display}）"
+        return f"{prefix}（证书cert_u: {cert_display}；KB_U: {kb_display}）"
     return prefix
 
 

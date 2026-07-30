@@ -38,6 +38,10 @@ CANONICAL_UNIT_MAP = {
     "khz": "kHz",
     "hz": "Hz",
     "kv": "kV",
+    "mvp-p": "mV",
+    "mvpp": "mV",
+    "vp-p": "V",
+    "vpp": "V",
     "mv": "mV",
     "uv": "uV",
     "v": "V",
@@ -90,6 +94,10 @@ EXACT_UNIT_MULTIPLIERS = {
     "MHz": 1e6,
     "kHz": 1e3,
     "Hz": 1.0,
+    "mHz": 1e-3,
+    "uHz": 1e-6,
+    "nHz": 1e-9,
+    "pHz": 1e-12,
     "kV": 1e3,
     "V": 1.0,
     "mV": 1e-3,
@@ -142,8 +150,8 @@ EXACT_UNIT_MULTIPLIERS = {
 
 VALUE_TOKEN_PATTERN = re.compile(
     r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*"
-    r"(dBc/Hz|dBc|dBmV|dBm|dB|%|°|deg|THz|GHz|MHz|kHz|Hz|"
-    r"kV|mV|uV|μV|µV|V|mA|uA|μA|µA|A|"
+    r"(dBc/Hz|dBc|dBmV|dBm|dB|%|°|deg|THz|GHz|MHz|kHz|Hz|mHz|uHz|μHz|µHz|nHz|pHz|"
+    r"mVp-p|mVpp|Vp-p|Vpp|kV|mV|uV|μV|µV|V|mA|uA|μA|µA|A|"
     r"GW|MW|kW|mW|uW|μW|µW|W|MΩ|kΩ|Ω|Mohm|kohm|ohm|F|uF|μF|µF|nF|pF|"
     r"m/s(?:\^?[23]|[²³虏鲁])?|pm|nm|um|μm|µm|mm|cm|ms|min|us|μs|µs|ns|ps|h|s/d|s/m|s|"
     r"m(?:\^?[23]|[²³虏鲁])?)?",
@@ -231,8 +239,12 @@ def _normalize_unit_text(unit: str) -> str:
     u = u.replace("²", "2").replace("³", "3").replace("^2", "2").replace("^3", "3")
     u = u.replace("虏", "2").replace("鲁", "3")
 
-    # 功率/电阻单位存在大小写语义，必须在 lower() 之前处理。
+    # 频率/功率/电阻单位存在大小写语义，必须在 lower() 之前处理。
+    # 特别是 mHz(毫赫兹) 与 MHz(兆赫兹) 相差 10^9，不能通过 lower()
+    # 共用同一个 "mhz" 映射。全小写 mhz 的 OCR 兼容仍由
+    # parse_value_with_unit() 在进入这里前按 MHz 处理。
     case_sensitive = {
+        "THz", "GHz", "MHz", "kHz", "Hz", "mHz", "uHz", "nHz", "pHz",
         "W", "kW", "MW", "GW", "mW", "uW",
         "Ω", "kΩ", "MΩ", "F", "uF", "nF", "pF",
     }
@@ -265,6 +277,7 @@ def _unit_multiplier_from_text(unit: str) -> float:
 
 UNIT_DIMENSIONS = {
     "THz": "frequency", "GHz": "frequency", "MHz": "frequency", "kHz": "frequency", "Hz": "frequency",
+    "mHz": "frequency", "uHz": "frequency", "nHz": "frequency", "pHz": "frequency",
     "kV": "voltage", "V": "voltage", "mV": "voltage", "uV": "voltage", "dBmV": "voltage_log",
     "A": "current", "mA": "current", "uA": "current",
     "W": "power", "kW": "power", "MW": "power", "GW": "power", "mW": "power", "uW": "power", "dBm": "power_log",

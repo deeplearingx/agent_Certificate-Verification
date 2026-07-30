@@ -69,11 +69,11 @@ from .foundation.contracts import (
 )
 from .knowledge.retrieval import (
     search_calibration_data,
+    filter_exact_basis_entries,
     select_best_kb_entries,
     filter_kb_entries,
     parse_kb_entry,
 )
-from langchain_app.retrieval.cnas import search_calibration_by_criterion as cnas_search_by_criterion
 from .knowledge.semantic import (
     infer_param_semantics,
     KbCapability,
@@ -130,11 +130,6 @@ from .foundation.param_access import (
     _get_parser_meta,
     _normalize_point_value,
     _is_point_only_value,
-)
-# 输入灵敏度业务 override 仍在主流程内联调用；其余 input_sensitivity 规则已由
-# rule_sets.semantic_rules 派发，无需在此导入。
-from .rule_sets.input_sensitivity_rules import (
-    _resolve_input_sensitivity_business_override,
 )
 # reference_oscillator 的探针歧义与范围 override 已由 rule_sets.semantic_rules 派发；
 # 此处仅导入主流程仍直接使用的字段探针/识别函数。
@@ -281,6 +276,7 @@ _RUNTIME_BINDING_SYMBOLS = {
     ),
     "retrieval": (
         "search_calibration_data",
+        "filter_exact_basis_entries",
         "select_best_kb_entries",
         "filter_kb_entries",
         "parse_kb_entry",
@@ -355,6 +351,26 @@ def _runtime_dependency_paths() -> List[Path]:
             continue
         path = Path(file_path).resolve()
         if path not in paths:
+            paths.append(path)
+    return paths
+
+
+def _version_dependency_paths() -> List[Path]:
+    """Return every source file that materially defines the parameter input contract."""
+    paths = list(_runtime_dependency_paths())
+    parameter_root = Path(__file__).resolve().parent
+    app_root = parameter_root.parents[1]
+    for path in (
+        parameter_root / "foundation" / "contracts.py",
+        parameter_root / "judgment" / "evaluation.py",
+        parameter_root / "judgment" / "one_sided.py",
+        parameter_root / "judgment" / "probe_resolution.py",
+        parameter_root / "reporting" / "batch.py",
+        parameter_root / "reporting" / "report_render.py",
+        app_root / "services" / "md_parser_pipeline.py",
+    ):
+        path = path.resolve()
+        if path.exists() and path not in paths:
             paths.append(path)
     return paths
 
@@ -439,7 +455,7 @@ from .reporting.batch import (
 
 def _build_param_check_version_stamp() -> str:
     """构建参数核验运行时版本戳，包含主入口和关键依赖模块。"""
-    paths = _runtime_dependency_paths()
+    paths = _version_dependency_paths()
     latest_mtime = max((path.stat().st_mtime for path in paths), default=time.time())
     digest = hashlib.sha1()
     for path in sorted(paths):
@@ -679,14 +695,6 @@ def check_parameters(
             LAST_QUERY_ERROR = str(e)
             kb_raw_items = []
 
-        kb_items = [
-            parse_kb_entry(
-                item.get("page_content") or item.get("文档内容", ""),
-                item.get("metadata", {}),
-            )
-            for item in kb_raw_items
-        ]
-
         if LAST_QUERY_ERROR:
             reason = (
                 "知识库访问失败，无法判定该依据下的参数结果；"
@@ -723,23 +731,12 @@ def check_parameters(
 
         if basis_code_norm:
             # ── CNAS 规程范围预检 ──
-            # 只处理 CNAS 库中有的规程编号；不在 CNAS 范围内的规程不属于本部门认可范围，跳过。
-            _cnas_in_scope = False
-            try:
-                _cnas_resp = cnas_search_by_criterion(criterion, cfg, k=1)
-                if _cnas_resp.diagnostic.is_ok:
-                    for _hit in _cnas_resp:
-                        _hit_basis = extract_basis_code(
-                            str(_hit.metadata.get("校准依据", "") or _hit.metadata.get("file_code", "") or "")
-                        )
-                        if _hit_basis and norm_code(_hit_basis) == basis_code_norm:
-                            _cnas_in_scope = True
-                            break
-            except Exception:
-                pass  # CNAS 检索异常不阻断主流程，继续走 KB 检索
+            # search_calibration_data 已成功扫描活动集合的全部记录。这里仅使用
+            # 规程号精确匹配结果判断认可范围，禁止再用 Top-1 向量相似度推断“存在/不存在”。
+            exact_basis_raw_items = filter_exact_basis_entries(kb_raw_items, criterion)
 
-            if not _cnas_in_scope:
-                # 规程不在 CNAS 认可范围内 → 跳过核验，仅做说明
+            if not exact_basis_raw_items:
+                # 仅当全集合查询成功且精确确认不存在时，才判定为非本部门认可范围。
                 skip_note = (
                     f"规程 {basis_code} 不在 CNAS 认可范围（非本部门负责），跳过参数核验"
                 )
@@ -765,63 +762,13 @@ def check_parameters(
                 basis_preview_sections.append("\n".join(_render_basis_preview_section(criterion, results_map)))
                 continue
 
-            # ── 参数知识库同依据条目匹配 ──
-            def _entry_basis_candidates(item: Dict[str, Any]) -> List[str]:
-                return [
-                    str(item.get("file_code", "") or ""),
-                    str(item.get("FILE_CODE", "") or ""),
-                    str(item.get("standard_name", "") or ""),
-                    str(item.get("FILE_NAME", "") or ""),
-                    str(item.get("渚濇嵁鍚嶇О", "") or ""),
-                    str(item.get("鏍″噯渚濇嵁", "") or ""),
-                ]
-
-            kb_items_same_basis = [
-                it for it in kb_items
-                if any(norm_code(candidate) == basis_code_norm for candidate in _entry_basis_candidates(it))
+            kb_items = [
+                parse_kb_entry(
+                    item.get("page_content") or item.get("文档内容", ""),
+                    item.get("metadata", {}),
+                )
+                for item in exact_basis_raw_items
             ]
-
-            if not kb_items_same_basis:
-                for it in kb_items:
-                    std_name = it.get("standard_name", "") or it.get("FILE_NAME", "") or it.get("渚濇嵁鍚嶇О", "") or it.get("鏍″噯渚濇嵁", "")
-                    m2 = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)(?:\s*-\s*\d{4})?\b", std_name, re.IGNORECASE)
-                    if m2:
-                        picked = f"{m2.group(1).upper()} {m2.group(2)}"
-                        if norm_code(picked) == basis_code_norm:
-                            kb_items_same_basis.append(it)
-
-            if not kb_items_same_basis:
-                reason = (
-                    f"知识库中找不到与规程 {basis_code} 一致的条目，"
-                    "因此该依据下全部参数按 REVIEW 处理（KB 缺项）"
-                )
-                criterion_rows.extend(
-                    _build_review_rows_for_params(all_cert_params, basis_code=criterion, reason=reason)
-                )
-                results_map[0] = (
-                    "### [REVIEW] KB 缺项\n"
-                    f"- 证书依据: {criterion}\n"
-                    f"- 提取规程代号: {basis_code}\n"
-                    f"- 结果: 知识库中找不到与该规程一致的条目，该规程在 CNAS 认可范围内但参数 KB 未覆盖，"
-                    "跳过核验并返回 REVIEW/kb_coverage_gap。\n"
-                    f"- 处理建议: 请补充/导入 {basis_code} 对应的 KB 条目后再核验。"
-                )
-                _append_audit_section(
-                    "\n".join(
-                        _render_basis_audit_section(
-                            criterion=criterion,
-                            instrument_name=instrument_name,
-                            total_params=total_params,
-                            total_measurement_points=total_measurement_points,
-                            rows=criterion_rows,
-                        )
-                    )
-                )
-                basis_preview_sections.append("\n".join(_render_basis_preview_section(criterion, results_map)))
-                all_basis_rows.extend(criterion_rows)
-                continue
-
-            kb_items = kb_items_same_basis
         else:
             reason = "无法从依据中解析 JJG/JJF 规程代号，因此该依据下全部参数按 ERROR 记录"
             criterion_rows.extend(

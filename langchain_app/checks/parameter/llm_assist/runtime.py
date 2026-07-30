@@ -220,6 +220,33 @@ def _is_missing_like_planner_binding_value(value: Any) -> bool:
     }
 
 
+def _planner_binding_matches_parameter_semantics(
+    param: Dict[str, Any],
+    target: str,
+    source_header: str,
+) -> bool:
+    """Prevent planner suggestions from changing the meaning of known columns."""
+    contract = _get_parameter_contract(param)
+    parser_meta = _get_parser_meta(param)
+    semantic_target = _coerce_text(contract.get("semantic_target"))
+    section_rule = _coerce_text(parser_meta.get("section_rule"))
+    if "amplitude_flatness" not in {semantic_target, section_rule}:
+        return True
+
+    header_key = _normalize_key_for_match(source_header)
+    if target == "measure_value":
+        return "flatness" in header_key or "平坦度" in source_header
+    if target == "condition_value":
+        return "frequency" in header_key or "频率" in source_header
+    if target == "point_value":
+        return "channel" in header_key or "通道" in source_header
+    if target == "error_value":
+        return "error" in header_key or "误差" in source_header
+    if target == "reference_value":
+        return "reference" in header_key or "标准值" in source_header or "参考值" in source_header
+    return True
+
+
 def _apply_planner_field_bindings(
     *,
     decision: Any,
@@ -240,6 +267,9 @@ def _apply_planner_field_bindings(
         value = _coerce_text(raw_source.get(source_header))
         if _is_missing_like_planner_binding_value(value):
             skipped_headers.append(f"{target} <- {source_header}")
+            continue
+        if not _planner_binding_matches_parameter_semantics(param, target, source_header):
+            skipped_headers.append(f"{target} <- {source_header} (semantic mismatch)")
             continue
         if not _validate_planner_bound_value(target, value):
             return False, f"planner field binding invalid: {target} <- {source_header}", {}, ""

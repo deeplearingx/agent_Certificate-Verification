@@ -239,8 +239,7 @@ def _verify_input_sensitivity_composite_range(
             upper_val, _ = parse_value_with_unit(outer_parts[1], keep_sign=True)
             if lower_val is not None and upper_val is not None:
                 lower, upper = (lower_val, upper_val) if lower_val <= upper_val else (upper_val, lower_val)
-                tolerance = max(abs(upper - lower) * 0.01, 1e-15)
-                pass_flag = (converted_numeric >= (lower - tolerance)) and (converted_numeric <= (upper + tolerance))
+                pass_flag = lower <= converted_numeric <= upper
                 amp_payload = {
                     "status": "PASS" if pass_flag else "FAIL",
                     "reason": (
