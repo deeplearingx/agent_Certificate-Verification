@@ -24,7 +24,7 @@ from ..foundation.param_access import (
     _get_normalized_mapping,
     _get_detail_mapping,
 )
-from ..foundation.contracts import contract_source_value
+from ..foundation.contracts import contract_source_value, subtype_bool_option
 from ..parsing.parser_core import (
     EXACT_UNIT_MULTIPLIERS,
     extract_unit_token,
@@ -52,6 +52,7 @@ from .one_sided import (
 )
 from ..rule_sets.semantic_rules import RangeEvalContext, evaluate_range
 from ..rule_sets import ParameterRuleContext
+from ..rule_sets.oscilloscope_matching import resolve_oscilloscope_formula_uncertainty
 from ..knowledge.semantic import KbCapability
 from ..reporting.report_render import _classify_review_reason
 
@@ -307,6 +308,11 @@ def _evaluate_selected_kb_results(
         selected_kb=selected_kb,
         reference_val=reference_val,
     )
+    kb_u = resolve_oscilloscope_formula_uncertainty(
+        kb_source,
+        uncertainty_probe_value,
+        kb_u,
+    )
     uncertainty_gate = _resolve_uncertainty_comparability(
         selection_result,
         selected_kb,
@@ -336,6 +342,15 @@ def _evaluate_selected_kb_results(
         )
     )
     error_applicability = _classify_error_comparison_applicability(error_val)
+    certificate_limit_optional = bool(
+        not explicit_limit_text
+        and subtype_bool_option(
+            selected_kb.capability_target,
+            _coerce_text(selected_kb.semantic_subtype),
+            "certificate_limit_optional",
+            False,
+        )
+    )
     certificate_one_sided_result = (
         _certificate_one_sided_limit_result(
             measure_value=measure_val,
@@ -348,7 +363,17 @@ def _evaluate_selected_kb_results(
         if error_applicability["mode"] == "not_applicable_missing_error"
         else None
     )
-    if certificate_one_sided_result is not None:
+    if certificate_limit_optional:
+        error_result = {
+            "status": "PASS",
+            "reason": "该示波器校准信号子项未规定证书允许误差，误差限比较不适用",
+            "comparison_mode": "certificate_limit_not_applicable",
+            "calc_type": "error",
+            "error_value": _coerce_text(error_val),
+            "limit_value": "",
+        }
+        error_limit_source = "not_applicable_by_instrument_subtype"
+    elif certificate_one_sided_result is not None:
         error_result = certificate_one_sided_result
         error_limit_source = "certificate_one_sided_limit"
         display_limit = explicit_limit_text or "N/A"

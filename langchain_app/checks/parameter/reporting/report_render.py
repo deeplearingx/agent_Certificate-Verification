@@ -188,6 +188,8 @@ def _summarize_error_check(result: Dict[str, Any]) -> str:
         return ""
     target_source = _coerce_text(payload.get("comparison_target_source"))
     comparison_mode = _coerce_text(payload.get("comparison_mode"))
+    if comparison_mode == "certificate_limit_not_applicable":
+        return "误差比较不适用（该仪器子项未规定证书允许误差）"
     if comparison_mode == "not_applicable_missing_error":
         return "误差比较不适用（证书未提供error_value，本项跳过）"
     if comparison_mode == "not_applicable_zero_error":
@@ -367,6 +369,7 @@ def _classify_review_reason(reason: str) -> str:
         for token in (
             "kb无对应参数",
             "kb未覆盖",
+            "cnas能力数据中无",
             "知识库中找不到",
             "same basis missing kb subtype",
             "no candidates for basis code",
@@ -415,6 +418,11 @@ def _render_summary_lines(
     lines.append(f"- **语义/选择歧义型待人工核验**: {summary['semantic_review']} 个测量点")
     lines.append(f"- **其他待人工核验**: {summary['other_review']} 个测量点")
     lines.append(f"- **真实核验失败**: {summary['real_fail']} 个测量点")
+    excluded_pass = int(summary.get("cnas_scope_excluded_pass", 0) or 0)
+    if excluded_pass:
+        lines.append(
+            f"- **CNAS范围外专属规则PASS（▽）**: {excluded_pass} 个测量点"
+        )
     pending = max(total_expected - summary["total"], 0)
     if pending > 0:
         lines.append("")
@@ -502,6 +510,83 @@ def _render_param_rows_table(rows: List[ParamCheckRow]) -> List[str]:
     return lines
 
 
+def _contains_rise_time_term(value: Any) -> bool:
+    text = _coerce_text(value).lower()
+    return "上升时间" in text or re.search(r"\b(?:rise|rising)[\s-]*time\b", text) is not None
+
+
+def _contains_overshoot_term(value: Any) -> bool:
+    text = _coerce_text(value).lower()
+    return "过冲" in text or "overshoot" in text
+
+
+def _row_semantic_target(row: ParamCheckRow) -> str:
+    record = _row_evaluation_record(row)
+    target = _coerce_text(getattr(record, "semantic_target", "")).lower()
+    if target in {"rise_time", "overshoot"}:
+        return target
+
+    param_name = _coerce_text(row.param_name)
+    param_name_lower = param_name.lower()
+    if re.search(r"/\s*(?:过冲|overshoot)\s*$", param_name_lower):
+        return "overshoot"
+    if re.search(r"/\s*上升时间\s*$", param_name) or re.search(
+        r"/\s*(?:(?:rise|rising)[\s-]*time)\s*$", param_name_lower
+    ):
+        return "rise_time"
+    kb_item = _coerce_text(row.raw_row.get("KB条目")).lower()
+    if _contains_rise_time_term(kb_item):
+        return "rise_time"
+    if "%" in _coerce_text(row.raw_row.get("证书匹配项")):
+        return "overshoot"
+    if _contains_rise_time_term(param_name) and _contains_overshoot_term(param_name):
+        # Legacy reports kept the parent title only for Rise-Time rows.
+        return "rise_time"
+    return ""
+
+
+def _oscilloscope_rise_overshoot_parent_name(row: ParamCheckRow) -> str:
+    target = _row_semantic_target(row)
+    if target not in {"rise_time", "overshoot"}:
+        return ""
+    name = _coerce_text(row.param_name)
+    parent_name = re.sub(
+        r"\s*/\s*(?:上升时间|过冲|(?:rise|rising)[\s-]*time|overshoot)\s*$",
+        "",
+        name,
+        flags=re.IGNORECASE,
+    ).strip()
+    if not _contains_rise_time_term(parent_name):
+        return ""
+    # A combined title explicitly names both subitems.  A suffixed title may
+    # omit “Overshoot” from the parent but still represents the same grouped
+    # measurement family; sibling rows naturally share this parent key.
+    if _contains_overshoot_term(parent_name) or parent_name != name:
+        return parent_name
+    return ""
+
+
+def _is_oscilloscope_instrument_name(instrument_name: str) -> bool:
+    text = _coerce_text(instrument_name).lower()
+    return "示波" in text or "oscilloscope" in text or "oscillograph" in text
+
+
+def _oscilloscope_grouped_result_sort_key(row: ParamCheckRow) -> Tuple[int, int, int, int]:
+    channel = _coerce_text(row.raw_row.get("点位") or row.point_value)
+    channel_match = re.search(r"\bCH\s*(\d+)\b", channel, flags=re.IGNORECASE)
+    channel_number = int(channel_match.group(1)) if channel_match else 10**6
+    target_rank = 0 if _row_semantic_target(row) == "rise_time" else 1
+    return channel_number, target_rank, row.cert_index, row.row_index
+
+
+def _render_oscilloscope_rise_overshoot_table(rows: List[ParamCheckRow]) -> List[str]:
+    # Rise-Time 与 Overshoot 仍按通道成对排列，但必须复用全系统统一的
+    # 参数核验结果表。这样既保留示波器证书的专属分组语义，也不会丢失
+    # 范围、证书误差、KB_U、判定和说明等核验结果字段。
+    ordered_rows = sorted(rows, key=_oscilloscope_grouped_result_sort_key)
+    return _render_param_rows_table(ordered_rows)
+
+
 def _resolve_review_reason_type(status: str, reason: str) -> str:
     if _coerce_text(status).upper() != "REVIEW":
         return ""
@@ -520,12 +605,15 @@ def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
         "semantic_review": 0,
         "other_review": 0,
         "real_fail": 0,
+        "cnas_scope_excluded_pass": 0,
     }
     for row in rows:
         status = _coerce_text(row.status).upper()
         note = row.reason or ""
         if status == "PASS":
             summary["pass"] += 1
+            if row.raw_row.get("special_rule_id") == "common.cnas_scope_exclusion_mark":
+                summary["cnas_scope_excluded_pass"] += 1
         elif status == "FAIL":
             summary["fail"] += 1
             summary["real_fail"] += 1
@@ -601,6 +689,7 @@ def _render_merged_summary_section(
     total_params: int,
     total_measurement_points: int,
     merged_rows: List[ParamCheckRow],
+    profile_ids: Sequence[str] = (),
 ) -> List[str]:
     lines = [
         "# 【主结果】多依据参数核验结果汇总",
@@ -613,13 +702,33 @@ def _render_merged_summary_section(
         "",
     ]
 
-    grouped: Dict[str, List[ParamCheckRow]] = {}
+    grouped: Dict[Tuple[str, str], List[ParamCheckRow]] = {}
+    # Prefer the resolved parameter profile.  Certificate metadata may be N/A
+    # while GJB 7691 still resolves unambiguously to the oscilloscope profile.
+    # The name check remains as a compatibility fallback for direct callers.
+    is_oscilloscope = (
+        "scope_function.oscilloscope" in set(profile_ids)
+        or _is_oscilloscope_instrument_name(instrument_name)
+    )
     for row in merged_rows:
-        grouped.setdefault(row.param_name, []).append(row)
+        scope_parent = (
+            _oscilloscope_rise_overshoot_parent_name(row)
+            if is_oscilloscope
+            else ""
+        )
+        group_key = (
+            ("oscilloscope_rise_overshoot", scope_parent)
+            if scope_parent
+            else ("default", row.param_name)
+        )
+        grouped.setdefault(group_key, []).append(row)
 
-    for param_name, param_rows in grouped.items():
+    for (group_type, param_name), param_rows in grouped.items():
         lines.append(f"### 参数：{param_name}")
-        lines.extend(_render_param_rows_table(param_rows))
+        if group_type == "oscilloscope_rise_overshoot":
+            lines.extend(_render_oscilloscope_rise_overshoot_table(param_rows))
+        else:
+            lines.extend(_render_param_rows_table(param_rows))
         lines.append("")
 
     lines.append("---")

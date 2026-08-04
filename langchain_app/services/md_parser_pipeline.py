@@ -767,7 +767,10 @@ def _looks_like_duty_cycle_section(project_title: str) -> bool:
 def _scope_function_grouped_subitem(value: str) -> str:
     text = _normalize_value_text(value)
     lowered = text.lower()
-    if lowered in {"上升时间", "rise time", "rising time"}:
+    if lowered == "上升时间" or re.fullmatch(
+        r"(?:rise|rising)[\s-]*time",
+        lowered,
+    ):
         return "上升时间"
     if lowered in {"过冲", "overshoot"}:
         return "过冲"
@@ -780,6 +783,26 @@ def _scope_function_subitem_target(value: str) -> str:
         return "rise_time"
     if subitem == "过冲":
         return "overshoot"
+    return ""
+
+
+def _scope_function_grouped_subitem_from_row(
+    row: list[str],
+    headers: list[str],
+) -> str:
+    """Extract Rise-Time/Overshoot from its structural table column."""
+
+    for index, cell in enumerate(row):
+        subitem = _scope_function_grouped_subitem(cell)
+        if not subitem:
+            continue
+        header = headers[index] if index < len(headers) else ""
+        header_lower = _clean_header_text(header).lower()
+        if index == 0 or any(
+            token in header_lower
+            for token in ("parameter", "参数", "item", "项目", "measured", "被测量")
+        ):
+            return subitem
     return ""
 
 
@@ -2655,8 +2678,18 @@ def _is_scope_grouped_unit_transition_row(row: list[str], headers: list[str]) ->
 
         header = headers[index] if index < len(headers) else ""
         canonical_name, _ = _match_column_alias(header)
-        if index == 0 and _scope_function_grouped_subitem(text):
-            continue
+        if _scope_function_grouped_subitem(text):
+            # rowspan expansion can carry the grouped subitem in either the
+            # first column or a dedicated Parameter/项目 column after Channel.
+            # Treat it as structural context so rows such as
+            # ``CH1 | Rise-Time | (%) | ... | (%)`` update the units for the
+            # following Overshoot row instead of being parsed as data.
+            header_lower = _clean_header_text(header).lower()
+            if index == 0 or any(
+                token in header_lower
+                for token in ("parameter", "参数", "item", "项目", "measured", "被测量")
+            ):
+                continue
         if canonical_name == "point_value" and _looks_like_channel_value(text):
             continue
         if canonical_name == "measure_value" and re.fullmatch(r"[-+]?\d+(?:\.\d+)?", text):
@@ -4041,9 +4074,10 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         section_rule == "duty_cycle"
         or _looks_like_duty_cycle_section(project_title)
     )
+    grouped_scope_title = _clean_header_text(project_title).lower()
     grouped_scope_result_section = (
-        "rise time" in _clean_header_text(project_title).lower()
-        or "上升时间" in project_title
+        "上升时间" in project_title
+        or re.search(r"\b(?:rise|rising)[\s-]*time\b", grouped_scope_title) is not None
     )
     frequency_context_section = (
         voltage_amplitude_section
@@ -4252,7 +4286,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                     details["被测量"] = normalized_value
 
         if grouped_scope_result_section:
-            raw_subitem = _scope_function_grouped_subitem(row[0] if row else "")
+            raw_subitem = _scope_function_grouped_subitem_from_row(row, headers)
             if raw_subitem:
                 current_scope_subitem = raw_subitem
             if current_scope_subitem:

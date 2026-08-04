@@ -1385,6 +1385,28 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             ).strip()
         elif uncertainty is not None:
             u_text = str(uncertainty).strip()
+
+    # Instrument adapters may attach an ephemeral capability override to a
+    # copied KB row.  No persisted CNAS row contains this private key, so the
+    # generic inference path and every other instrument profile are unchanged.
+    capability_override = entry.get("__instrument_capability_override")
+    if isinstance(capability_override, dict):
+        return KbCapability(
+            measured=measured,
+            capability_target=str(capability_override.get("capability_target") or "unknown"),
+            primary_quantity=str(capability_override.get("primary_quantity") or "unknown"),
+            result_quantity=str(capability_override.get("result_quantity") or "unknown"),
+            condition_axis=(
+                str(capability_override.get("condition_axis"))
+                if capability_override.get("condition_axis")
+                else None
+            ),
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype=str(capability_override.get("semantic_subtype") or ""),
+            unit_family=str(capability_override.get("unit_family") or "unknown"),
+            contract_confidence=1.0,
+            source=entry,
+        )
     context_text = " ".join(
         part for part in [measured.lower(), measure_range_text, u_text.lower(), str(entry.get("raw", "") or "").lower()]
         if part

@@ -18,17 +18,23 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
         semantic_targets=(
             "frequency_accuracy",
             "period_accuracy",
+            "power_accuracy",
+            "impedance_accuracy",
             "dynamic_range",
             # 示波器单边限目标：频带宽度 ≥下限、上升时间 ≤上限、过冲 <上限。
             "frequency_bandwidth",
             "rise_time",
             "overshoot",
+            # Explicit sink for GJB 7691-uncovered/missing-axis rows.  It has
+            # no KB aliases and therefore cannot match another capability.
+            "oscilloscope_unmatched",
         ),
         special_policies={
-            "gap": "幅度、垂直偏转、直流偏置、输入阻抗、触发灵敏度等仍待建模；"
-                   "frequency_bandwidth/rise_time/overshoot 已接入语义识别和单边限判定。",
+            "matching": "幅度/直流偏置按偏转因数，△T/时基按时基档位，输入阻抗按标称阻抗；"
+                        "带宽/上升时间按指示值，校准信号按标称值匹配 GJB 7691 能力项。",
+            "uncovered": "过冲、触发灵敏度、本底噪声在当前 GJB 7691 CNAS 数据中无对应能力项。",
         },
-        verification_notes=("已纳入通用 frequency/period/dynamic_range + 示波器单边限 bandwidth/rise_time/overshoot。",),
+        verification_notes=("示波器专属字段探针仅由 scope_function.oscilloscope profile 启用。",),
         priority=60,
     ),
     InstrumentProfile(

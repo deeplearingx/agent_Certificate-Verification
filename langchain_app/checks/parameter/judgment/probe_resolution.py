@@ -117,6 +117,22 @@ def _resolve_uncertainty_probe_value(
     证书列头是 plain U 且解析器标记 unit_inherited=true 时，
     U 的量纲应继承结果列，而不是标称/参考值列。
     """
+    contract = _get_parameter_contract(param)
+    param_name = _coerce_text(
+        param.get("param_name") or param.get("项目名称") or param.get("测量值")
+    ).lower()
+    if (
+        contract_source_value(contract, "semantic_subtype") == "oscilloscope_vertical_scale"
+        and contract_source_value(contract, "condition_axis") == "vertical_scale"
+        and ("直流偏置准确度" in param_name or "dc offset accuracy" in param_name)
+    ):
+        # GJB 7691's voltage CMC is selected/evaluated by the V/div scale.
+        # The certificate offset remains reference_value solely for the
+        # indicated-minus-offset source-consistency check.
+        vertical_scale = contract_source_value(contract, "condition_value")
+        if vertical_scale:
+            return vertical_scale
+
     if selected_kb is not None:
         effective_subtype = _resolve_effective_probe_subtype(
             selected_kb,
@@ -131,7 +147,6 @@ def _resolve_uncertainty_probe_value(
             "uncertainty_probe_role",
             "measure_value",
         )
-        contract = _get_parameter_contract(param)
         role_map = {
             "measure_value": contract_source_value(contract, "measure_value") or _coerce_text(measure_val),
             "error_value": contract_source_value(contract, "error_value") or _coerce_text(error_val),

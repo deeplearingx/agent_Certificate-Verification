@@ -22,7 +22,22 @@ from ..knowledge.semantic import (
     _extract_frequency_hz_from_text,
 )
 from ..knowledge.rules import SEMANTIC_TARGET_WHITELIST
-from ..rule_sets import ParameterRuleContext
+from ..rule_sets import (
+    CNAS_SCOPE_EXCLUSION_MARK,
+    CNAS_SCOPE_EXCLUSION_REASON,
+    CNAS_SCOPE_EXCLUSION_RULE_ID,
+    ParameterRuleContext,
+    is_cnas_scope_excluded_parameter,
+)
+from ..rule_sets.oscilloscope_matching import (
+    adapt_oscilloscope_kb_entries,
+    adapt_oscilloscope_parameter,
+    is_oscilloscope_rule_context,
+    resolve_oscilloscope_error_probe,
+    resolve_oscilloscope_report_cert_error,
+    resolve_oscilloscope_report_match_value,
+    resolve_oscilloscope_uncovered_review_reason,
+)
 from ..foundation.param_access import _get_parameter_contract, _get_parser_meta
 from ..parsing.param_fields import (
     _extract_param_condition_text,
@@ -157,6 +172,17 @@ def _build_error_rows_for_params(
 ) -> List[ParamCheckRow]:
     rows: List[ParamCheckRow] = []
     for row_index, param in enumerate(params, 1):
+        if is_cnas_scope_excluded_parameter(param):
+            rows.append(
+                _build_cnas_scope_excluded_pass_row(
+                    param,
+                    basis_code=basis_code,
+                    batch_label=batch_label,
+                    batch_index=batch_index,
+                    row_index=row_index,
+                )
+            )
+            continue
         param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
         condition_text = _extract_param_condition_text(param) or "N/A"
@@ -215,6 +241,17 @@ def _build_review_rows_for_params(
 ) -> List[ParamCheckRow]:
     rows: List[ParamCheckRow] = []
     for row_index, param in enumerate(params, 1):
+        if is_cnas_scope_excluded_parameter(param):
+            rows.append(
+                _build_cnas_scope_excluded_pass_row(
+                    param,
+                    basis_code=basis_code,
+                    batch_label=batch_label,
+                    batch_index=batch_index,
+                    row_index=row_index,
+                )
+            )
+            continue
         param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
         condition_text = _extract_param_condition_text(param) or "N/A"
@@ -262,6 +299,90 @@ def _build_review_rows_for_params(
         )
         rows.append(_record_to_param_check_row(record))
     return rows
+
+
+def _build_cnas_scope_excluded_pass_row(
+    param: Dict[str, Any],
+    *,
+    basis_code: str,
+    batch_label: str,
+    batch_index: int,
+    row_index: int,
+) -> ParamCheckRow:
+    """Build the universal PASS row for a name ending in ``▽``."""
+
+    param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
+    point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+    condition_text = _extract_param_condition_text(param) or "N/A"
+    measure_val = _extract_param_measure_value(param)
+    error_val = _extract_param_error_value(param)
+    cert_u = _extract_param_cert_u(param)
+    match_value = _coerce_text(measure_val, "N/A") or "N/A"
+    row_dict = _build_table_row_dict(
+        point_value=point_value,
+        param_name=param_name,
+        condition_text=condition_text,
+        kb_code="不适用",
+        kb_item="不适用",
+        match_value=match_value,
+        range_text="不适用",
+        cert_error=_coerce_text(error_val, "N/A") or "N/A",
+        limit_text="不适用",
+        cert_u=cert_u or "N/A",
+        kb_u="不适用",
+        status="PASS",
+        reason=CNAS_SCOPE_EXCLUSION_REASON,
+    )
+    row_dict.update(
+        {
+            "special_rule_id": CNAS_SCOPE_EXCLUSION_RULE_ID,
+            "special_rule_marker": CNAS_SCOPE_EXCLUSION_MARK,
+            "comparison_skipped": ["range", "error", "uncertainty"],
+        }
+    )
+    point_key = _build_point_key(
+        param=param,
+        param_name=param_name,
+        match_value=match_value,
+        point_value=point_value,
+        measure_value=measure_val,
+    )
+    evaluation_record = _build_evaluation_record(
+        basis_code=basis_code,
+        batch_label=batch_label,
+        batch_index=batch_index,
+        row_index=row_index,
+        cert_index=int(param.get("__cert_index", row_index) or row_index),
+        param_name=param_name,
+        point_key=point_key,
+        match_value=match_value,
+        point_value=point_value,
+        status="PASS",
+        reason=CNAS_SCOPE_EXCLUSION_REASON,
+        anomaly_flags=(),
+        display_fields=row_dict,
+    )
+    return _record_to_param_check_row(evaluation_record)
+
+
+def _build_cnas_scope_excluded_pass_rows(
+    params: List[Dict[str, Any]],
+    *,
+    basis_code: str,
+    batch_label: str = "Batch 0",
+    batch_index: int = 0,
+) -> List[ParamCheckRow]:
+    return [
+        _build_cnas_scope_excluded_pass_row(
+            param,
+            basis_code=basis_code,
+            batch_label=batch_label,
+            batch_index=batch_index,
+            row_index=row_index,
+        )
+        for row_index, param in enumerate(params, 1)
+        if is_cnas_scope_excluded_parameter(param)
+    ]
 
 
 REVIEW_REASON_LABELS = {
@@ -335,8 +456,16 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
     for point_key, point_rows in grouped.items():
         ordered_rows = sorted(point_rows, key=lambda item: (item.cert_index, item.basis_code, item.batch_index, item.row_index))
         statuses = {row.status for row in ordered_rows}
+        scope_excluded_rows = [
+            row
+            for row in ordered_rows
+            if row.raw_row.get("special_rule_id") == CNAS_SCOPE_EXCLUSION_RULE_ID
+        ]
 
-        if "PASS" in statuses:
+        if scope_excluded_rows:
+            final_status = "PASS"
+            final_rationale = CNAS_SCOPE_EXCLUSION_REASON
+        elif "PASS" in statuses:
             final_status = "PASS"
             final_rationale = "至少一个依据判定为 PASS，因此最终按 PASS 归并"
         elif "REVIEW" in statuses:
@@ -352,8 +481,16 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
             final_status = "REVIEW"
             final_rationale = "依据结果存在混合异常，无法证明全 FAIL 或明确 PASS，按 REVIEW 兜底"
 
-        representative = _select_representative_row(ordered_rows, final_status)
-        merged_reason = _build_merged_reason(ordered_rows, final_status, final_rationale)
+        representative = (
+            scope_excluded_rows[0]
+            if scope_excluded_rows
+            else _select_representative_row(ordered_rows, final_status)
+        )
+        merged_reason = (
+            CNAS_SCOPE_EXCLUSION_REASON
+            if scope_excluded_rows
+            else _build_merged_reason(ordered_rows, final_status, final_rationale)
+        )
         merged_row_dict = dict(representative.raw_row)
         merged_row_dict["判定"] = final_status
         merged_row_dict["说明"] = merged_reason
@@ -694,8 +831,33 @@ def run_agentic_batch(
         if rule_context is not None
         else SEMANTIC_TARGET_WHITELIST
     )
+    oscilloscope_rules_enabled = is_oscilloscope_rule_context(rule_context, criterion)
+    if oscilloscope_rules_enabled:
+        # Work on copies annotated with private, ephemeral capability hints.
+        # The source KB list and every non-oscilloscope execution remain intact.
+        kb_items = adapt_oscilloscope_kb_entries(kb_items)
 
-    for idx, param in enumerate(batch_params, 1):
+    for idx, source_param in enumerate(batch_params, 1):
+        # 证书项目名称末尾的 ▽ 明确表示该项目不在 CNAS 认可范围内。
+        # 这是所有仪器共用的最高优先级规则：在任何 profile 适配、KB 选择、
+        # LLM 规划以及范围/误差/不确定度比较之前直接生成 PASS 结果。
+        if is_cnas_scope_excluded_parameter(source_param):
+            row = _build_cnas_scope_excluded_pass_row(
+                source_param,
+                basis_code=criterion,
+                batch_label=f"Batch {batch_index}",
+                batch_index=batch_index,
+                row_index=idx,
+            )
+            rows.append(row)
+            report.add_section(_row_to_markdown_line(idx, row))
+            continue
+
+        param = (
+            adapt_oscilloscope_parameter(source_param)
+            if oscilloscope_rules_enabled
+            else source_param
+        )
         param_name = param.get("param_name", "unknown")
         point_text = str(param)
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
@@ -703,6 +865,8 @@ def run_agentic_batch(
         measure_val = _extract_param_measure_value(param)
         reference_val = _extract_param_reference_value(param)
         error_val = _extract_param_error_value(param)
+        if oscilloscope_rules_enabled:
+            error_val = resolve_oscilloscope_error_probe(param, error_val)
         cert_u = _extract_param_cert_u(param)
         # 语义层不再依赖自由文本抢 token，结构化数值优先。
         selection_context = " ".join(
@@ -922,6 +1086,20 @@ def run_agentic_batch(
             ]
 
             match_value = _resolve_match_display_value(selected_kb, measure_val, range_probe_value) or "N/A"
+            cert_error_display = _coerce_text(error_val, "N/A") or "N/A"
+            if oscilloscope_rules_enabled:
+                match_value = (
+                    resolve_oscilloscope_report_match_value(param, match_value)
+                    or "N/A"
+                )
+                cert_error_display = (
+                    resolve_oscilloscope_report_cert_error(
+                        param,
+                        error_result,
+                        cert_error_display,
+                    )
+                    or "N/A"
+                )
             explanation = _format_reason_summary(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
@@ -931,7 +1109,7 @@ def run_agentic_batch(
                 kb_item=kb_measured,
                 match_value=match_value,
                 range_text=kb_range,
-                cert_error=_coerce_text(error_val, "N/A") or "N/A",
+                cert_error=cert_error_display,
                 limit_text=display_limit,
                 cert_u=cert_u or "N/A",
                 kb_u=kb_u,
@@ -983,6 +1161,13 @@ def run_agentic_batch(
                     review_reason = _format_reason_summary(reason_parts)
             except Exception:
                 pass
+            if oscilloscope_rules_enabled:
+                # Known GJB 7691 coverage gaps must not be presented as a
+                # parser/unit problem merely because no KB candidate exists.
+                review_reason = (
+                    resolve_oscilloscope_uncovered_review_reason(param)
+                    or review_reason
+                )
             anomaly_flags.append("kb_missing")
             row_dict = _build_table_row_dict(
                 point_value=point_value,

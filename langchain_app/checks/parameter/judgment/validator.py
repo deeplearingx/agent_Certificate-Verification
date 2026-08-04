@@ -232,7 +232,30 @@ def _format_normalized_scalar(value: float, unit: str) -> str:
     """Format normalized values back in the unit shown to the user."""
     if str(unit or "").strip() == "%":
         return f"{value * 100:.12g} %"
-    return f"{value:.12g} {unit}".strip()
+    # parse_range_limit normalizes linear units to their base unit.  The
+    # explanation must convert the number back before appending the original
+    # unit; otherwise 800 kΩ was incorrectly rendered as 800000 kΩ.
+    unit_text = str(unit or "").strip()
+    display_factors = {
+        "THz": 1e12,
+        "GHz": 1e9,
+        "MHz": 1e6,
+        "kHz": 1e3,
+        "kV": 1e3,
+        "mV": 1e-3,
+        "uV": 1e-6,
+        "mA": 1e-3,
+        "uA": 1e-6,
+        "kΩ": 1e3,
+        "MΩ": 1e6,
+        "cm": 1e-2,
+        "mm": 1e-3,
+        "um": 1e-6,
+        "nm": 1e-9,
+        "pm": 1e-12,
+    }
+    factor = display_factors.get(unit_text, 1.0)
+    return f"{value / factor:.12g} {unit_text}".strip()
 
 
 def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:

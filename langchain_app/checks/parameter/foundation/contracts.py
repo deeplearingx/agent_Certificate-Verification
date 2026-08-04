@@ -66,6 +66,19 @@ class ParameterContractV2:
 
 SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
     "frequency_accuracy": {
+        "oscilloscope_calibration_frequency": {
+            # Set explicitly by the GJB 7691 oscilloscope adapter only.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"frequency"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "condition_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "certificate_limit_optional": True,
+            "agent_eligible": False,
+        },
         "output_frequency": {
             "text_aliases": (
                 "输出频率",
@@ -108,6 +121,19 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "period_accuracy": {
+        "oscilloscope_timebase_scale": {
+            # GJB 7691 publishes its timebase CMC against s/div, not against
+            # the total displayed interval.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"time", "unknown"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "condition_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "output_time_interval": {
             "text_aliases": (
                 "输出时间间隔",
@@ -410,6 +436,31 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "power_accuracy": {
+        "oscilloscope_vertical_scale": {
+            # Candidate range uses V/div; uncertainty Ux still uses the
+            # calibrated voltage reference, not the vertical scale.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "oscilloscope_calibration_level": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "condition_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "certificate_limit_optional": True,
+            "agent_eligible": False,
+        },
         "voltage_amplitude": {
             "text_aliases": (
                 "输出幅度",
@@ -467,6 +518,21 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "uncertainty_probe_role": "measure_value",
             "axis_probe_role": "condition_value",
             "comparison_mode": "range_measure",
+            "agent_eligible": False,
+        },
+    },
+    "impedance_accuracy": {
+        "oscilloscope_input_impedance": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            # The legacy selector groups impedance with voltage/power for
+            # compatibility; accept both while the point itself stays Ω-based.
+            "allowed_unit_families": {"unknown", "voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "condition_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
             "agent_eligible": False,
         },
     },
@@ -1105,8 +1171,10 @@ def _scope_function_range_target(
     unit_family: str,
     limit_value: str,
 ) -> str:
-    if not limit_value:
-        return ""
+    # 参数属于哪一种测量语义，不能由证书是否提供验收限决定。示波器带宽
+    # 表中有些档位只给出指示值和 U；这些行仍然是 frequency_bandwidth，
+    # 仍需按带宽指示值选择 CNAS 条目并完成范围/不确定度核验。
+    # limit_value 只控制证书内部的单边验收比较是否可执行。
     title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
     family = _coerce_text(unit_family).lower()
     if family == "frequency" and _contains_any_text(
@@ -1771,6 +1839,19 @@ def build_parameter_contract(
         unit_family = "ratio"
     elif semantic_target == "amplitude_flatness":
         unit_family = "voltage_power"
+
+    # Some oscilloscope tables name the value column "频带宽度 (Bandwidth)".
+    # The generic header extractor may initially place that value in
+    # item_label because "Bandwidth" also describes the measured item.  Once
+    # the semantic target is known, expose the same value as measure_value so
+    # CNAS selection never depends on a separate Limit column being present.
+    if semantic_target == "frequency_bandwidth" and not measure_value:
+        bandwidth_value, bandwidth_header = _extract_detail_value(
+            details,
+            (("frequency bandwidth", "bandwidth", "频带宽度", "带宽"),),
+        )
+        measure_value = bandwidth_value or item_label
+        measure_header = bandwidth_header or item_header
 
     # Grouped scope/function tables use “项目” to distinguish 上升时间/过冲,
     # while the actual point identity is the Channel column.  Keep the semantic

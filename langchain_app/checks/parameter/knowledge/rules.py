@@ -295,8 +295,10 @@ SEMANTIC_CATALOG = OrderedDict(
                 "unit_family": "frequency",
                 "condition_axis": None,
                 "allowed_units": {"frequency"},
-                "required_fields": ("measure_value", "limit_value"),
-                "column_requirements": (("measure_value", "limit_value"),),
+                # CNAS 能力项选择只需要带宽指示值。证书允许误差是可选的
+                # 证书内部验收字段，缺失时不得阻止 CNAS 范围和 U 比较。
+                "required_fields": ("measure_value",),
+                "column_requirements": (("measure_value",),),
                 "section_aliases": (
                     "frequency bandwidth",
                     "bandwidth",
@@ -876,6 +878,31 @@ SEMANTIC_CATALOG = OrderedDict(
                     "non_harmonic_suppression",
                     "spurious_suppression",
                 ),
+            },
+        ),
+        (
+            "oscilloscope_unmatched",
+            {
+                # Dedicated terminal semantic for GJB 7691 rows whose CNAS
+                # matching axis is missing or whose measurand is explicitly
+                # uncovered.  Empty aliases ensure no generic certificate or
+                # KB row can enter this sink accidentally; only the gated
+                # oscilloscope adapter may assign it.
+                "task_intent": "manual_review",
+                "primary_quantity": "unknown",
+                "unit_family": "unknown",
+                "condition_axis": None,
+                "allowed_units": {
+                    "frequency",
+                    "time",
+                    "voltage_power",
+                    "ratio",
+                    "unknown",
+                },
+                "required_fields": (),
+                "column_requirements": (),
+                "section_aliases": (),
+                "kb_measured_aliases": (),
             },
         ),
     ]

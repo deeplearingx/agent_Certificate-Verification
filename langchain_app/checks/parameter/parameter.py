@@ -367,6 +367,7 @@ def _version_dependency_paths() -> List[Path]:
         parameter_root / "judgment" / "probe_resolution.py",
         parameter_root / "reporting" / "batch.py",
         parameter_root / "reporting" / "report_render.py",
+        parameter_root / "rule_sets" / "oscilloscope_matching.py",
         app_root / "services" / "md_parser_pipeline.py",
     ):
         path = path.resolve()
@@ -444,6 +445,7 @@ from .llm_assist.runtime import (
 from .reporting.batch import (
     STANDARD_PARAMETER_PARSE_SOURCES,
     _resolve_document_parameter_review_reason,
+    _build_cnas_scope_excluded_pass_rows,
     _build_error_rows_for_params,
     _build_review_rows_for_params,
     _merge_param_rows,
@@ -636,6 +638,7 @@ def check_parameters(
                 total_params=total_params,
                 total_measurement_points=total_measurement_points,
                 merged_rows=merged_rows,
+                profile_ids=overview_rule_context.profile_ids,
             )
         )
 
@@ -747,7 +750,12 @@ def check_parameters(
                     f"- 提取规程代号: {basis_code}\n"
                     f"- 结果: {skip_note}。\n"
                 )
-                criterion_rows = []
+                # 即使整条规程不在本地 CNAS 能力库中，名称末尾带 ▽ 的项目
+                # 仍由通用专属规则直接 PASS，不依赖任何 KB 条目。
+                criterion_rows = _build_cnas_scope_excluded_pass_rows(
+                    all_cert_params,
+                    basis_code=criterion,
+                )
                 _append_audit_section(
                     "\n".join(
                         _render_basis_audit_section(
@@ -760,6 +768,7 @@ def check_parameters(
                     )
                 )
                 basis_preview_sections.append("\n".join(_render_basis_preview_section(criterion, results_map)))
+                all_basis_rows.extend(criterion_rows)
                 continue
 
             kb_items = [
@@ -947,6 +956,7 @@ def check_parameters(
             total_params=total_params,
             total_measurement_points=total_measurement_points,
             merged_rows=merged_rows,
+            profile_ids=overview_rule_context.profile_ids,
         )
     )
 

@@ -180,6 +180,24 @@ def test_build_parameter_contract_prefers_frequency_bandwidth_for_bandwidth_rows
     assert contract["unit_family"] == "frequency"
 
 
+def test_bandwidth_semantic_does_not_depend_on_certificate_limit_column():
+    contract = build_parameter_contract(
+        project_title="4 频带宽度(Frequecy Bandwidth)(DC Coupled)",
+        details={
+            "通道 (Channel)": "CH1",
+            "偏转因数 (Deflection)": "2 mV/div",
+            "频带宽度 (Bandwidth)": "149 MHz",
+            "U (k=2)": "1 MHz",
+        },
+        section_rule="frequency_range",
+    )
+
+    assert contract["semantic_target"] == "frequency_bandwidth"
+    assert contract["measure_value"] == "149 MHz"
+    assert contract["limit_value"] == ""
+    assert contract["unit_family"] == "frequency"
+
+
 def test_build_parameter_contract_prefers_rise_time_for_scope_rows():
     contract = build_parameter_contract(
         project_title="5 上升时间(Rise Time)",
