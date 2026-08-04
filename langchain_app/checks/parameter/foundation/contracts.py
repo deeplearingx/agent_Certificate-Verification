@@ -66,6 +66,20 @@ class ParameterContractV2:
 
 SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
     "frequency_accuracy": {
+        "counter_frequency_measurement": {
+            # Set only by the time_frequency.counter adapter.  The calibrated
+            # reference is the CNAS range/relative-CMC probe; the indicated
+            # value remains available for certificate consistency checks.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"frequency"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "oscilloscope_calibration_frequency": {
             # Set explicitly by the GJB 7691 oscilloscope adapter only.
             "text_aliases": (),
@@ -121,6 +135,19 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "period_accuracy": {
+        "counter_period_measurement": {
+            # Set only by the time_frequency.counter adapter.  It is explicit
+            # so a counter period row cannot drift into a time-interval row.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"time", "unknown"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "oscilloscope_timebase_scale": {
             # GJB 7691 publishes its timebase CMC against s/div, not against
             # the total displayed interval.

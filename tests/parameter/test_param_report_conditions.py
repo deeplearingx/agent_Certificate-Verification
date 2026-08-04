@@ -471,6 +471,30 @@ def test_reference_measure_error_consistency_flags_source_anomaly():
     assert "parser/source anomaly" in result["reason"]
 
 
+def test_reference_measure_error_consistency_accepts_explicit_display_rounding_only():
+    rounded_frequency = _evaluate_reference_measure_error_consistency(
+        "0.100000000 GHz",
+        "0.100000027 GHz",
+        "0.00003 MHz",
+    )
+    rounded_period = _evaluate_reference_measure_error_consistency(
+        "5.00000000 ns",
+        "4.9999988 ns",
+        "-0.000001 ns",
+    )
+    dropped_digit = _evaluate_reference_measure_error_consistency(
+        "10.00000000 MHz",
+        "10.00002 MHz",
+        "0.002 kHz",
+    )
+
+    assert rounded_frequency["detected"] is False
+    assert rounded_frequency["display_rounding_consistent"] is True
+    assert rounded_period["detected"] is False
+    assert rounded_period["display_rounding_consistent"] is True
+    assert dropped_digit["detected"] is True
+
+
 def test_extract_param_measure_value_does_not_reuse_range_point_for_accuracy_row():
     param = {
         "param_name": "2 计时(Time)",

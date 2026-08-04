@@ -89,6 +89,29 @@ def _parse_linear_value_as_decimal(value: str) -> Optional[Decimal]:
     return number * scale
 
 
+def _display_resolution_as_decimal(value: str) -> Optional[Decimal]:
+    """Return one displayed least-significant digit in normalized units.
+
+    This is used only by the redundant source-consistency guard.  It is never
+    used by range, error-limit, or uncertainty compliance comparisons.
+    """
+
+    text = _coerce_text(value)
+    number_match = _DECIMAL_NUMBER_PATTERN.search(text)
+    unit = extract_unit_token(text)
+    if number_match is None or not unit:
+        return None
+    multiplier = EXACT_UNIT_MULTIPLIERS.get(unit)
+    if multiplier is None:
+        return None
+    try:
+        number = Decimal(number_match.group(0))
+        quantum = Decimal(1).scaleb(number.as_tuple().exponent)
+        return abs(quantum * Decimal(str(multiplier)))
+    except Exception:
+        return None
+
+
 def _evaluate_reference_measure_error_consistency(
     reference_value: str,
     measure_value: str,
@@ -134,12 +157,28 @@ def _evaluate_reference_measure_error_consistency(
     # Certificates use both nominal-reference and reference-nominal sign
     # conventions. Source consistency therefore checks the difference
     # magnitude; compliance is still decided separately against the limit.
-    # All arithmetic above starts from the original decimal tokens, so this
-    # remains a true zero-tolerance comparison across mixed engineering units.
     expected_decimal = comparison_decimal - reference_decimal
     expected_candidates_decimal = (expected_decimal, -expected_decimal)
     if observed_decimal in expected_candidates_decimal:
         return {"detected": False, "reason": ""}
+
+    # The printed Error column may legitimately have fewer digits than the
+    # Reference/Indicated columns.  Reconcile only values covered by that
+    # explicit display resolution.  A dropped OCR digit remains far outside
+    # this interval and is still reported as a source anomaly.  This does not
+    # relax the exact error-vs-limit or certificate-U-vs-KB-U comparisons.
+    display_resolution = _display_resolution_as_decimal(error_text)
+    magnitude_delta = abs(abs(expected_decimal) - abs(observed_decimal))
+    if (
+        display_resolution is not None
+        and magnitude_delta <= display_resolution / Decimal(2)
+    ):
+        return {
+            "detected": False,
+            "reason": "",
+            "display_rounding_consistent": True,
+            "display_resolution": float(display_resolution),
+        }
 
     expected_error = float(expected_decimal)
     expected_candidates = tuple(float(value) for value in expected_candidates_decimal)

@@ -451,6 +451,18 @@ def _extract_param_error_value(param: Dict[str, Any]) -> str:
     contract = _get_parameter_contract(param)
     contract_error = contract_source_value(contract, "error_value")
     semantic_target = _coerce_text(contract.get("semantic_target"))
+    semantic_subtype = _coerce_text(contract.get("semantic_subtype"))
+    if semantic_target == "input_sensitivity":
+        # Sensitivity is the measured result.  Once a profile adapter assigns
+        # this target, do not fall back to a stale generic error binding.
+        return contract_error
+    if (
+        semantic_target == "reference_oscillator"
+        and semantic_subtype == "relative_frequency_deviation"
+    ):
+        # Relative frequency deviation is an independent measurand rather than
+        # the ordinary Error column used by the certificate-limit comparator.
+        return contract_error
     if semantic_target == "amplitude_flatness":
         # “输出幅度” is a test setting, not a certificate error.  Only accept
         # an error value when the parser can point to an explicitly labelled

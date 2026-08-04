@@ -38,6 +38,14 @@ from ..rule_sets.oscilloscope_matching import (
     resolve_oscilloscope_report_match_value,
     resolve_oscilloscope_uncovered_review_reason,
 )
+from ..rule_sets.counter_matching import (
+    adapt_counter_parameter,
+    counter_candidate_is_compatible,
+    is_counter_rule_context,
+    repair_counter_parameter_sequence,
+    resolve_counter_report_match_value,
+    resolve_counter_uncovered_review_reason,
+)
 from ..foundation.param_access import _get_parameter_contract, _get_parser_meta
 from ..parsing.param_fields import (
     _extract_param_condition_text,
@@ -832,12 +840,19 @@ def run_agentic_batch(
         else SEMANTIC_TARGET_WHITELIST
     )
     oscilloscope_rules_enabled = is_oscilloscope_rule_context(rule_context, criterion)
+    counter_rules_enabled = is_counter_rule_context(rule_context)
     if oscilloscope_rules_enabled:
         # Work on copies annotated with private, ephemeral capability hints.
         # The source KB list and every non-oscilloscope execution remain intact.
         kb_items = adapt_oscilloscope_kb_entries(kb_items)
 
-    for idx, source_param in enumerate(batch_params, 1):
+    effective_batch_params = (
+        repair_counter_parameter_sequence(batch_params)
+        if counter_rules_enabled
+        else batch_params
+    )
+
+    for idx, source_param in enumerate(effective_batch_params, 1):
         # 证书项目名称末尾的 ▽ 明确表示该项目不在 CNAS 认可范围内。
         # 这是所有仪器共用的最高优先级规则：在任何 profile 适配、KB 选择、
         # LLM 规划以及范围/误差/不确定度比较之前直接生成 PASS 结果。
@@ -853,11 +868,12 @@ def run_agentic_batch(
             report.add_section(_row_to_markdown_line(idx, row))
             continue
 
-        param = (
-            adapt_oscilloscope_parameter(source_param)
-            if oscilloscope_rules_enabled
-            else source_param
-        )
+        if oscilloscope_rules_enabled:
+            param = adapt_oscilloscope_parameter(source_param)
+        elif counter_rules_enabled:
+            param = adapt_counter_parameter(source_param)
+        else:
+            param = source_param
         param_name = param.get("param_name", "unknown")
         point_text = str(param)
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
@@ -936,6 +952,12 @@ def run_agentic_batch(
         selection_result = planner_execution.selection_result
         selected_candidate = planner_execution.selected_candidate
         selected_kb = planner_execution.selected_kb
+        if counter_rules_enabled and not counter_candidate_is_compatible(param, selected_kb):
+            # A frequency in an input-sensitivity row is a condition, not the
+            # measured quantity.  Likewise, ordinary frequency/period rows
+            # must not drift to crystal-frequency/time-interval capabilities.
+            selected_candidate = None
+            selected_kb = None
         active_selection_context = planner_execution.selection_context or selection_context
         planner_note = planner_execution.note
         if planner_execution.trace:
@@ -1100,6 +1122,11 @@ def run_agentic_batch(
                     )
                     or "N/A"
                 )
+            elif counter_rules_enabled:
+                match_value = (
+                    resolve_counter_report_match_value(param, match_value)
+                    or "N/A"
+                )
             explanation = _format_reason_summary(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
@@ -1166,6 +1193,11 @@ def run_agentic_batch(
                 # parser/unit problem merely because no KB candidate exists.
                 review_reason = (
                     resolve_oscilloscope_uncovered_review_reason(param)
+                    or review_reason
+                )
+            elif counter_rules_enabled:
+                review_reason = (
+                    resolve_counter_uncovered_review_reason(param)
                     or review_reason
                 )
             anomaly_flags.append("kb_missing")

@@ -52,6 +52,7 @@ class CnasScopeExclusionRuleTests(unittest.TestCase):
             ("数字存储示波器", "GJB 7691"),
             ("函数信号发生器", "JJG 840"),
             ("数字多用表", "JJG 315"),
+            ("数字频率计", "JJF 2196"),
         ]
         for instrument, criterion in cases:
             with self.subTest(instrument=instrument, criterion=criterion):

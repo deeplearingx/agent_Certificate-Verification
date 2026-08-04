@@ -122,6 +122,17 @@ def _resolve_uncertainty_probe_value(
         param.get("param_name") or param.get("项目名称") or param.get("测量值")
     ).lower()
     if (
+        contract_source_value(contract, "semantic_subtype")
+        == "relative_frequency_deviation"
+        and not contract_source_value(contract, "error_value")
+        and contract_source_value(contract, "measure_value")
+    ):
+        # Frequency-counter certificates publish the relative deviation as the
+        # measurand itself, while older reference-oscillator layouts store the
+        # same metric in error_value.  Preserve both layouts without changing
+        # any other instrument subtype.
+        return contract_source_value(contract, "measure_value")
+    if (
         contract_source_value(contract, "semantic_subtype") == "oscilloscope_vertical_scale"
         and contract_source_value(contract, "condition_axis") == "vertical_scale"
         and ("直流偏置准确度" in param_name or "dc offset accuracy" in param_name)
