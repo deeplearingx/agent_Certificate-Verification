@@ -4,6 +4,8 @@
 Parameter check graph node.
 """
 
+from pathlib import Path
+
 from langchain_app.checks import check_parameters, run_llm_mode
 from langchain_app.graph.state import VerificationState
 
@@ -21,12 +23,14 @@ def parameter_check_node(state: VerificationState) -> VerificationState:
     state.add_log("开始参数与不确定度核验")
 
     try:
+        pdf_category = Path(state.source_pdf_path).parent.name if state.source_pdf_path else ""
         report = check_parameters(
             state.json_path,
             cfg=state.config,
             stop_event=state.stop_event,
             embedder_obj=state.embedder,
             llm_client=state.llm_client,
+            pdf_category=pdf_category,
         )
         state.parameter_result = report
         state.add_report_section(report)

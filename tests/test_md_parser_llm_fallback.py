@@ -44,6 +44,21 @@ class FakeWrongDailyErrorLLM:
         )
 
 
+class FakeTransmissionDelayConsistencyLLM:
+    def invoke_structured(self, user_prompt, output_model, system_prompt=None):
+        return output_model(
+            action="suggest",
+            section_rule="transmission_delay_consistency",
+            field_bindings={
+                "measure_value": "传输时延一致性",
+                "cert_u": "U",
+            },
+            unit_family="time",
+            confidence=0.95,
+            reason="将标量一致性列绑定为测量值",
+        )
+
+
 def _write_daily_error_md(tmp_path: Path) -> Path:
     return _write_period_accuracy_md(tmp_path, section_title="2 日差(Error Per Day)", error_header="日差")
 
@@ -62,6 +77,29 @@ def _write_period_accuracy_md(tmp_path: Path, *, section_title: str, error_heade
                 "<table>",
                 f"<tr><th>{error_header}</th><th>允许误差</th><th>结论</th><th>U</th></tr>",
                 "<tr><td>-0.65</td><td>±4320.00</td><td>P</td><td>0.03</td></tr>",
+                "</table>",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return md_path
+
+
+def _write_transmission_delay_consistency_md(tmp_path: Path) -> Path:
+    md_path = tmp_path / "transmission_delay_consistency.md"
+    md_path.write_text(
+        "\n".join(
+            [
+                "# 校准证书",
+                "证书编号：TEST-005",
+                "仪器名称：脉冲分配放大器",
+                "校准依据：JJF 1725-2018",
+                "",
+                "5 传输时延一致性 (Transmission Delay Consistency)",
+                "<table>",
+                "<tr><th>传输时延一致性</th><th>U</th></tr>",
+                "<tr><td>(ns)</td><td>(ns)</td></tr>",
+                "<tr><td>0.03</td><td>0.20</td></tr>",
                 "</table>",
             ]
         ),
@@ -296,6 +334,20 @@ def test_parse_md_to_json_daily_error_normalizes_wrong_llm_semantic_to_period_ac
     assert row["__parameter_contract"]["limit_value"] == "±4320.00"
     assert row["__parameter_contract"]["unit_family"] == "time"
     assert row["__parser_meta"].get("llm_fallback_applied") is not True
+
+
+def test_parse_md_to_json_llm_repairs_scalar_transmission_delay_consistency_row(tmp_path):
+    md_path = _write_transmission_delay_consistency_md(tmp_path)
+
+    result = parse_md_to_json(str(md_path), llm_client=FakeTransmissionDelayConsistencyLLM())
+
+    row = result["依据参数_中间数据"][0]
+    assert row["__parser_meta"]["section_rule"] == "transmission_delay_consistency"
+    assert row["__parser_meta"]["llm_fallback_applied"] is True
+    assert row["__normalized_fields"]["measure_value"] == "0.03 ns"
+    assert row["__normalized_fields"]["cert_u"] == "0.20 ns"
+    assert row["__parameter_contract"]["semantic_target"] == "transmission_delay_consistency"
+    assert row["__parameter_contract"]["measure_value"] == "0.03 ns"
 
 
 def test_parse_md_to_json_monthly_difference_maps_to_period_accuracy_with_time_units(tmp_path):

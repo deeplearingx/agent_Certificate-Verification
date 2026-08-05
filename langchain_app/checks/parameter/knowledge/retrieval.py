@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 import chromadb
 
 from langchain_app.utils import get_app_config, AppConfig
+from ..parsing.parser_core import extract_basis_code, norm_code
 from langchain_app.retrieval.types import (
     Diagnostic,
     DiagnosticCode,
@@ -43,10 +44,45 @@ def _normalize_match_text(text: str) -> str:
 
 
 def _extract_criterion_norm(text: str) -> str:
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)(?:\s*-\s*\d{4})?\b", text or "", re.IGNORECASE)
-    if not m:
+    return norm_code(extract_basis_code(text or "") or "")
+
+
+def _is_placeholder_basis_code(value: Any) -> bool:
+    normalized = _normalize_match_text(str(value or ""))
+    return not normalized or normalized in {"未知规程", "unknown", "na", "n/a"}
+
+
+def _resolve_entry_file_code(doc_text: str, metadata: Dict[str, Any]) -> str:
+    """Recover a canonical basis code when legacy metadata says ``未知规程``."""
+    for value in (metadata.get("file_code"), metadata.get("依据编号")):
+        text = str(value or "").strip()
+        if not _is_placeholder_basis_code(text):
+            return text
+    for value in (
+        metadata.get("standard_name"),
+        metadata.get("校准依据"),
+        metadata.get("依据名称"),
+        doc_text,
+    ):
+        text = str(value or "").strip()
+        if _is_placeholder_basis_code(text):
+            continue
+        code = extract_basis_code(text)
+        if code:
+            return code
+    return ""
+
+
+def _repair_gbk_mojibake(value: Any) -> str:
+    """Repair the UTF-8-as-GBK labels present in legacy CNAS metadata."""
+    text = str(value or "").strip()
+    if not text:
         return ""
-    return f"{m.group(1).upper()}{m.group(2)}"
+    try:
+        repaired = text.encode("gbk").decode("utf-8")
+    except (UnicodeEncodeError, UnicodeDecodeError):
+        return text
+    return repaired if repaired else text
 
 
 def _entry_basis_candidates(doc_text: str, metadata: Dict[str, Any]) -> List[str]:
@@ -127,7 +163,18 @@ def _load_raw_records(cfg: AppConfig) -> List[tuple[str, Dict[str, Any]]]:
         path=str(db_path),
         settings=chromadb.config.Settings(anonymized_telemetry=False),
     )
-    collection = client.get_collection(str(cfg.cnas_collection))
+    # CNAS 同时支持历史单集合和蓝绿同步集合。参数核验必须读取活动槽，
+    # 否则范围预检已经切换到新 KB，而参数选择仍在使用旧 KB，二者会产生
+    # 相互矛盾的“同规程不存在”结论。
+    logical_collection = str(cfg.cnas_collection)
+    from langchain_app.retrieval.sync.version_manager import resolve_active_collection
+
+    active_collection = resolve_active_collection(str(db_path), f"{logical_collection}_a")
+    try:
+        collection = client.get_collection(active_collection)
+    except Exception:
+        # 兼容尚未迁移蓝绿集合的历史安装。
+        collection = client.get_collection(logical_collection)
 
     try:
         data = collection.peek(limit=10000)
@@ -143,6 +190,14 @@ def _load_raw_records(cfg: AppConfig) -> List[tuple[str, Dict[str, Any]]]:
 
 
 def _infer_measured_label(doc_text: str, metadata: Dict[str, Any]) -> str:
+    # CNAS records normally carry an authoritative per-row measured label.
+    # raw_block includes sibling rows, so inspecting it first can turn a plain
+    # frequency/period entry into an input-sensitivity entry.
+    for key in ("被测量", "measured", "项目名称"):
+        value = metadata.get(key)
+        if value not in (None, ""):
+            return _repair_gbk_mojibake(value)
+
     text = str(doc_text or "")
     lowered = text.lower()
     meta_blob = " ".join(
@@ -192,10 +247,10 @@ def _infer_measured_label(doc_text: str, metadata: Dict[str, Any]) -> str:
     if "relative frequency deviation" in lowered or "??" in text:
         return "crystal"
 
-    for key in ("被测量", "measured", "项目名称", "???", "??", "??", "??"):
+    for key in ("???", "??", "??", "??"):
         value = metadata.get(key)
         if value not in (None, ""):
-            return str(value).strip()
+            return _repair_gbk_mojibake(value)
     return ""
 
 
@@ -258,7 +313,7 @@ def search_calibration_data(
             "仪器名称": _first_present(metadata, "仪器名称", "instrument_name"),
             "依据编号": _first_present(metadata, "依据编号", "file_code"),
             "依据名称": _first_present(metadata, "依据名称", "standard_name", "校准依据"),
-            "FILE_CODE": _first_present(metadata, "file_code", "依据编号"),
+            "FILE_CODE": _resolve_entry_file_code(doc_text, metadata),
             "INSTRUMENT_NAME": _first_present(metadata, "仪器名称", "instrument_name"),
             "FILE_NAME": _first_present(metadata, "standard_name", "依据名称", "校准依据"),
             "校准依据": _first_present(metadata, "校准依据", "standard_name", "依据名称"),
@@ -541,7 +596,7 @@ def parse_kb_entry(doc: str, meta: Dict[str, Any]) -> Dict[str, Any]:
     ]
     _metadata_complete = len(_missing) == 0
 
-    file_code = meta.get("file_code") or meta.get("依据编号") or None
+    file_code = _resolve_entry_file_code(doc, meta) or None
     if not file_code:
         m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)", standard_name, re.IGNORECASE)
         if m:
@@ -549,12 +604,7 @@ def parse_kb_entry(doc: str, meta: Dict[str, Any]) -> Dict[str, Any]:
     if not file_code:
         file_code = standard_name if standard_name != "N/A" else "未知规程"
 
-    measured = (
-        meta.get("被测量")
-        or meta.get("measured")
-        or pick_first(doc, r"被测量[：:]\s*(.+?)(?:[。；\n]|$)")
-        or "N/A"
-    )
+    measured = _infer_measured_label(doc, meta) or "N/A"
 
     measure_range_text = (
         meta.get("测量范围")

@@ -1,6 +1,8 @@
 from langchain_app.checks.parameter.rule_sets import resolve_parameter_rule_context
 from langchain_app.checks.parameter.rule_sets.common import InstrumentRuleSet
-from langchain_app.checks.parameter.knowledge.selector import normalize_cert_point
+from langchain_app.checks.parameter.knowledge.selector import normalize_cert_point, select_kb_candidates
+from langchain_app.checks.parameter.knowledge.semantic import infer_kb_capability
+from langchain_app.checks.parameter.reporting.report_render import _summarize_range_check
 
 
 def test_rule_router_selects_gnss_flow_with_signal_quality_targets():
@@ -11,7 +13,8 @@ def test_rule_router_selects_gnss_flow_with_signal_quality_targets():
     assert "modulation_quality" in context.semantic_whitelist
     assert "position_consistency" in context.semantic_whitelist
     assert "impedance_accuracy" not in context.semantic_whitelist
-    assert "input_sensitivity" not in context.semantic_whitelist
+    # GNSS 信号转发器真实证书包含接收灵敏度，复用时间频率族的复合灵敏度规则。
+    assert "input_sensitivity" in context.semantic_whitelist
     assert "period_accuracy" not in context.semantic_whitelist
 
 
@@ -21,8 +24,8 @@ def test_time_frequency_rule_set_declares_stage_a_field_probes():
     context = resolve_parameter_rule_context(instrument_name="GNSS signal simulator")
     assert context.rule_set.family == "time_frequency"
     assert context.probe_for("reference_oscillator") == "reference_oscillator_frequency_probe"
-    assert context.probe_for("input_sensitivity") == ""
-    assert context.comparison_mode_for("input_sensitivity") == ""
+    assert context.probe_for("input_sensitivity") == "sensitivity_composite_probe"
+    assert context.comparison_mode_for("input_sensitivity") == "input_sensitivity_composite_range"
     # 未声明的 subtype 回落空串（走通用）
     assert context.probe_for("frequency_accuracy") == ""
 
@@ -57,6 +60,7 @@ def test_rule_router_selects_gnss_flow_from_criterion():
     assert context.rule_set.rule_set_id == "rule_set.time_frequency.gnss"
     assert "phase_noise" in context.semantic_whitelist
     assert "power_accuracy" in context.semantic_whitelist
+    assert "noise_factor" in context.semantic_whitelist
 
 
 def test_selector_rejects_semantic_target_outside_current_rule_set():
@@ -100,6 +104,165 @@ def test_selector_accepts_semantic_target_inside_current_rule_set():
 
     assert cert_point.semantic_target == "power_accuracy"
     assert cert_point.required_fields_ok is True
+
+
+def test_pulse_distribution_profile_enables_real_certificate_targets():
+    context = resolve_parameter_rule_context(instrument_name="脉冲分配放大器")
+
+    assert context.rule_set.rule_set_id == "rule_set.time_frequency.time_interval"
+    assert {"power_accuracy", "rise_time", "transmission_delay"} <= set(context.semantic_whitelist)
+
+
+def test_jjf1725_pulse_distribution_kb_items_keep_their_semantics():
+    cases = (
+        ("输出幅度", "2 V～10 V", "4.0%", "power_accuracy"),
+        ("上升时间", "1 ns～5 ns", "U=0.4ns", "rise_time"),
+        ("传输时延", "5 ns～50 ns", "U=0.14ns", "transmission_delay"),
+    )
+
+    for measured, measure_range_text, u_text, expected_target in cases:
+        capability = infer_kb_capability(
+            {
+                "FILE_CODE": "JJF1725",
+                "measured": measured,
+                "measure_range_text": measure_range_text,
+                "u_text": u_text,
+            }
+        )
+        assert capability.capability_target == expected_target
+
+
+def test_jjf2197_maximum_input_frequency_offset_uses_relative_frequency_axis():
+    cert_point, semantic = normalize_cert_point(
+        basis_code="JJF 2197-2025",
+        section_label="最大输入频差 (Maximum Input Frequency Offset)",
+        param_name="最大输入频差",
+        point_text="设定值 1.0×10^-8；最大输入频差 3.2×10^-8；U 3.0×10^-8",
+        cert_u="3.0×10^-8",
+        measure_value="3.2×10^-8",
+        point_value="1.0×10^-8",
+        parameter_contract={
+            "semantic_target": "frequency_accuracy",
+            "condition_value": "1.0×10^-8",
+            "measure_value": "3.2×10^-8",
+            "cert_u": "3.0×10^-8",
+            "unit_family": "frequency",
+        },
+        semantic_whitelist=("frequency_accuracy",),
+    )
+    outcome = select_kb_candidates(
+        cert_point,
+        semantic,
+        [{
+            "FILE_CODE": "JJF2197",
+            "measured": "频率",
+            "measure_range_text": "最大输入频差：1×10^-4～1×10^-11",
+            "u_text": "Urel=3×10^-8",
+        }],
+    )
+
+    assert semantic.unit_family == "ratio"
+    assert cert_point.axis_family == "relative_frequency_offset"
+    assert cert_point.axis_value == 1.0e-8
+    assert outcome.selected_candidate is not None
+    assert outcome.selected_candidate.condition_axis == "relative_frequency_offset"
+
+
+def test_transmission_delay_requires_same_basis_kb_capability_coverage():
+    cert_point, semantic = normalize_cert_point(
+        basis_code="JJF 1725-2018",
+        section_label="Transmission Delay",
+        param_name="Transmission Delay",
+        point_text="61.8 ns",
+        cert_u="0.20 ns",
+        measure_value="30.8 ns",
+        parameter_contract={
+            "semantic_target": "transmission_delay",
+            "measure_value": "30.8 ns",
+            "cert_u": "0.20 ns",
+            "confidence": 0.85,
+        },
+        semantic_whitelist=("transmission_delay",),
+    )
+    outcome = select_kb_candidates(
+        cert_point,
+        semantic,
+        [
+            {
+                "FILE_CODE": "JJF1725",
+                "measured": "传输时延",
+                "measure_range_text": "5 ns～50 ns",
+                "u_text": "U=0.14ns",
+            }
+        ],
+    )
+
+    assert outcome.selected_candidate is not None
+    assert outcome.selected_candidate.capability_target == "transmission_delay"
+
+
+def test_transmission_delay_outside_kb_capability_is_not_a_certificate_fail():
+    cert_point, semantic = normalize_cert_point(
+        basis_code="JJF 1725-2018",
+        section_label="Transmission Delay",
+        param_name="Transmission Delay",
+        point_text="61.8 ns",
+        cert_u="0.20 ns",
+        measure_value="61.8 ns",
+        parameter_contract={
+            "semantic_target": "transmission_delay",
+            "measure_value": "61.8 ns",
+            "cert_u": "0.20 ns",
+            "confidence": 0.85,
+        },
+        semantic_whitelist=("transmission_delay",),
+    )
+    outcome = select_kb_candidates(
+        cert_point,
+        semantic,
+        [{
+            "FILE_CODE": "JJF1725",
+            "measured": "传输时延",
+            "measure_range_text": "5 ns～50 ns",
+            "u_text": "U=0.14ns",
+        }],
+    )
+
+    assert outcome.selected_candidate is None
+    assert any("capability scope excludes" in reason for reason in outcome.candidate_reasons.values())
+
+
+def test_jjf1725_timing_capabilities_do_not_merge_distinct_metrics():
+    cases = (
+        ("传输时延一致性", "0.5 ns～2 ns", "transmission_delay_consistency"),
+        ("抖动", "20 ps～1 ns", "jitter"),
+    )
+    for measured, measure_range_text, expected_target in cases:
+        capability = infer_kb_capability(
+            {
+                "FILE_CODE": "JJF1725",
+                "measured": measured,
+                "measure_range_text": measure_range_text,
+                "u_text": "U=0.14ns",
+            }
+        )
+        assert capability.capability_target == expected_target
+
+
+def test_capability_coverage_has_a_distinct_report_summary():
+    assert _summarize_range_check({
+        "status": "PASS",
+        "calc_type": "capability_coverage",
+        "reason": "certificate value is in scope",
+    }) == "KB能力范围已覆盖（未将能力范围当作证书允差）"
+
+
+def test_capability_coverage_gap_has_a_distinct_report_summary():
+    assert _summarize_range_check({
+        "status": "REVIEW",
+        "calc_type": "capability_coverage_gap",
+        "reason": "证书测量点超出已选同规程 KB 的能力范围，未找到可覆盖能力项，不自动判定 FAIL",
+    }) == "KB能力范围未覆盖（证书测量点超出已选同规程 KB 能力范围）"
 
 
 # ---- 阶段 A：仪器专属策略字段的向后兼容默认值 ----

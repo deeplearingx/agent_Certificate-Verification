@@ -1,5 +1,7 @@
 from md_parser_no_llm import parse_md_to_json, parse_table_cells, parse_table_to_rows
-from langchain_app.services.md_parser_pipeline import _is_recognized_unit
+from langchain_app.services.md_parser_pipeline import _is_recognized_unit, _repair_markdown_mojibake
+from langchain_app.checks.parameter.foundation.contracts import contract_source_value
+from langchain_app.services.md_parser_pipeline import extract_certificate_specs, extract_meta_generic
 
 
 def test_parse_table_to_rows_attaches_units_from_unit_rows():
@@ -17,6 +19,188 @@ def test_parse_table_to_rows_attaches_units_from_unit_rows():
     assert rows[0]["数据明细"]["灵敏度 (Sensitivity)"] == "4 mV"
     assert rows[1]["数据明细"]["通道 (Channel)"] == "1"
     assert rows[1]["数据明细"]["频率 (Frequency)"] == "10 MHz"
+
+
+def test_parse_table_to_rows_splits_embedded_oscillator_section_heading():
+    """A merged HTML table must not turn the next section heading into data."""
+    table_data = [
+        ["频率\n(Frequency)", "测量值\n(Measurement Value)", "U\n(k=2)"],
+        ["(MHz)", "(/)", "(/)"],
+        ["10", "8.9×10-8", "4.0×10-8"],
+        [
+            "10 1s频率稳定度(1s Frequency Stability)",
+            "10 1s频率稳定度(1s Frequency Stability)",
+            "10 1s频率稳定度(1s Frequency Stability)",
+        ],
+        ["频率", "测量值", "U"],
+        ["(Frequency)", "(Measurement Value)", "(k=2)"],
+        ["(MHz)", "(/)", "(/)"],
+        ["10", "2.5×10-10", "1.0×10-10"],
+    ]
+
+    rows = parse_table_to_rows(table_data, "9 相对频率偏差(Relative Frequency Deviation)")
+
+    assert [row["项目名称"] for row in rows] == [
+        "9 相对频率偏差(Relative Frequency Deviation)",
+        "10 1s频率稳定度(1s Frequency Stability)",
+    ]
+    assert rows[0]["__normalized_fields"]["condition_value"] == "10 MHz"
+    assert rows[0]["__normalized_fields"]["measure_value"] == "8.9×10^-8"
+    assert rows[1]["__normalized_fields"]["condition_value"] == "10 MHz"
+    assert rows[1]["__normalized_fields"]["measure_value"] == "2.5×10^-10"
+
+
+def test_parse_table_to_rows_backfills_unit_row_emitted_after_first_data_row():
+    """MinerU may emit a unit row after the first period measurement row."""
+    rows = parse_table_to_rows(
+        [
+            ["通道(Channel)", "标准值(Reference)", "指示值(Indicated)", "误差(Error)", "U(k=2)"],
+            ["A", "10.0", "9.999999780", "-0.000220", "0.000006"],
+            ["", "(μs)", "(μs)", "(ns)", "(ns)"],
+            ["", "0.1", "0.1000000002", "0.0000002", "0.0000006"],
+            ["", "(ns)", "(ns)", "(ns)", "(ns)"],
+            ["", "2.5", "2.50000000", "0.00000000", "0.00000006"],
+        ],
+        "5 周期测量(Period Measurement)",
+    )
+
+    assert rows[0]["数据明细"]["标准值(Reference)"] == "10.0 μs"
+    assert rows[0]["数据明细"]["指示值(Indicated)"] == "9.999999780 μs"
+    assert rows[0]["数据明细"]["误差(Error)"] == "-0.000220 ns"
+    assert rows[0]["数据明细"]["U(k=2)"] == "0.000006 ns"
+    assert rows[0]["__parser_meta"]["unit_inherited"] is True
+
+
+def test_power_linearity_inherits_blank_frequency_and_binds_metric_as_error():
+    rows = parse_table_to_rows(
+        [
+            ["频率(Frequency)", "步进(Step)", "功率线性度(Power Linearity)", "U(k=2)"],
+            ["(MHz)", "(dB)", "(dB)", "(dB)"],
+            ["1602", "10", "-0.2", "0.1"],
+            ["", "20", "0.4", "0.1"],
+        ],
+        "4 信号回放-功率线性度(Signal Playback-Power Linearity)",
+    )
+
+    assert rows[1]["数据明细"]["频率(Frequency)"] == "1602 MHz"
+    contract = rows[1]["__parameter_contract"]
+    assert contract_source_value(contract, "condition_value") == "1602 MHz"
+    assert contract_source_value(contract, "error_value") == "0.4 dB"
+
+
+def test_header_bound_u_unit_does_not_consume_the_sibling_unit_row_as_data():
+    table_data = [
+        ["幅度 (Amplitude)", "标称值 (Nominal)", "测量值 (Measurement Value)", "误差 (Error)", "U (k=2) (ns)"],
+        ["(V)", "(ns)", "(ns)", "(ns)", "2.4"],
+        ["+1", "5", "5.1", "-0.1", "2.4"],
+    ]
+
+    rows = parse_table_to_rows(table_data, "单脉冲宽度")
+
+    assert len(rows) == 1
+    assert rows[0]["数据明细"]["标称值 (Nominal)"] == "5 ns"
+    assert rows[0]["数据明细"]["测量值 (Measurement Value)"] == "5.1 ns"
+
+
+def test_extract_certificate_specs_preserves_parenthesized_jjf_qualifier():
+    meta = {}
+    extract_certificate_specs(
+        "# 2. 本次校准的技术依据(Reference documents)：\n\n"
+        "JJF(电子)0029-2019 全球导航卫星系统（GNSS）信号转发器校准规范\n"
+        "# 6. 说明\nJJF1059.1-2012《测量不确定度评定与表示》",
+        meta,
+    )
+    assert meta["校准依据"] == ["JJF(电子)0029-2019"]
+
+
+def test_extract_certificate_specs_stops_at_plain_numbered_heading():
+    """普通编号分节时，不能把后续不确定度评定规范作为校准依据。"""
+    meta = {}
+    extract_certificate_specs(
+        "2. 本次校准的技术依据(Reference documents)：\n\n"
+        "JJG 238-2018 时间间隔测量仪检定规程\n\n"
+        "3. 本次校准所使用的主要测量标准：\n"
+        "示波器\n\n"
+        "6. 本证书中给出的扩展不确定度依据JJF1059.1-2012评定。",
+        meta,
+    )
+    assert meta["校准依据"] == ["JJG 238-2018"]
+
+
+def test_repair_markdown_mojibake_before_field_and_section_parsing():
+    damaged = "ÒÇÆ÷Ãû³Æ£º Êý×ÖºÁÃë¼Æ\n2 ¼ÆÊ±(Time)\n"
+
+    repaired = _repair_markdown_mojibake(damaged)
+
+    assert "仪器名称： 数字毫秒计" in repaired
+    assert "2 计时(Time)" in repaired
+
+
+def test_extract_meta_generic_repairs_shifted_bilingual_header_values():
+    text = """委托单位：
+Client
+委托方地址：
+Address
+仪器名称：
+Description
+型号/规格：
+Model/Type
+制造商：
+Manufacturer
+出厂编号：
+Serial No.
+管理号：
+Asset No.
+湖南卫导信息科技有限公司
+湖南省长沙市高新开发区尖山路39号
+GNSS卫星导航信号转发器
+ZYRGB-R003
+浙江中裕
+CSKP-06-0468
+/
+# 1. 说明
+"""
+    meta = extract_meta_generic(text)
+    assert meta["委托方地址"] == "湖南省长沙市高新开发区尖山路39号"
+    assert meta["仪器名称"] == "GNSS卫星导航信号转发器"
+    assert meta["型号规格"] == "ZYRGB-R003"
+    assert meta["制造商"] == "浙江中裕"
+    assert meta["机身号"] == "CSKP-06-0468"
+
+
+def test_maximum_input_frequency_offset_binds_set_value_as_condition():
+    rows = parse_table_to_rows(
+        [
+            ["设定值", "最大输入频差", "U"],
+            ["()", "()", "()"],
+            ["1.0×10^-8", "3.2×10^-8", "3.0×10^-8"],
+        ],
+        "4 最大输入频差(Maximum Input Frequency Offset)",
+    )
+
+    row = rows[0]
+    assert row["__normalized_fields"]["condition_value"] == "1.0×10^-8"
+    assert row["__normalized_fields"]["measure_value"] == "3.2×10^-8"
+    assert row["__parameter_contract"]["condition_value"] == "1.0×10^-8"
+    assert row["__parameter_contract"]["measure_value"] == "3.2×10^-8"
+
+
+def test_comparison_uncertainty_uses_sampling_time_as_point_and_metric_as_measurement():
+    rows = parse_table_to_rows(
+        [
+            ["频率 (Frequency)", "取样时间τ (Sampling Time)", "取样时间τ (Sampling Time)", "U"],
+            ["(MHz)", "(s)", "()", "()"],
+            ["10", "1", "3.5×10^-13", "1.0×10^-13"],
+        ],
+        "2 比对不确定度 (Comparison Uncertainty)",
+    )
+
+    row = rows[0]
+    fields = row["__normalized_fields"]
+    assert fields["condition_value"] == "10 MHz"
+    assert fields["point_value"] == "1 s"
+    assert fields["measure_value"] == "3.5×10^-13"
+    assert "error_value" not in fields
 
 
 def test_parse_table_to_rows_keeps_non_numeric_status_without_units():
@@ -171,9 +355,10 @@ def test_parse_table_to_rows_preserves_sampling_time_from_grouped_reference_osci
     assert rows[0]["数据明细"]["取样时间τ(Sampling Time) (s)"] == "1 s"
     assert rows[0]["数据明细"]["取样时间τ(Sampling Time)"] == "3.5×10^-13"
     assert rows[0]["__normalized_fields"]["point_value"] == "1 s"
-    assert rows[0]["__normalized_fields"]["error_value"] == "3.5×10^-13"
+    assert rows[0]["__normalized_fields"]["measure_value"] == "3.5×10^-13"
+    assert "error_value" not in rows[0]["__normalized_fields"]
     assert rows[0]["__parameter_contract"]["item_label"] == "1 s"
-    assert rows[0]["__parameter_contract"]["error_value"] == "3.5×10^-13"
+    assert rows[0]["__parameter_contract"]["measure_value"] == "3.5×10^-13"
 
 
 def test_parse_table_to_rows_attaches_ascii_motion_units_from_unit_rows():
@@ -189,6 +374,80 @@ def test_parse_table_to_rows_attaches_ascii_motion_units_from_unit_rows():
     assert rows[0]["数据明细"]["标准值 (Reference)"] == "36000.005 m/s2"
     assert rows[0]["数据明细"]["误差 (Error)"] == "-0.005 m/s2"
     assert rows[0]["数据明细"]["U (k=2)"] == "0.30 m/s2"
+
+
+def test_parse_table_to_rows_derives_missing_nominal_from_reference_minus_error():
+    rows = parse_table_to_rows(
+        [
+            ["标称值 (Nominal)", "标准值 (Reference)", "误差 (Error)", "U (k=2)"],
+            ["(ms)", "(ms)", "(ms)", "(ms)"],
+            ["100.000", "100.002", "0.002", "0.01"],
+            ["", "200.002", "0.002", "0.01"],
+        ],
+        "时间间隔测量(Time Interval Measurement)",
+    )
+
+    row = rows[1]
+    assert "标称值 (Nominal)" not in row["数据明细"]
+    assert row["__normalized_fields"]["nominal_value"] == "200 ms"
+    assert row["__parameter_contract"]["nominal_value"] == "200 ms"
+    assert row["__parser_meta"]["derived_fields"]["nominal_value"] == "200 ms"
+    assert row["__parser_meta"]["derived_fields"]["formula"] == "reference_value - error_value"
+
+
+def test_parse_table_to_rows_marks_triangle_row_as_out_of_scope():
+    rows = parse_table_to_rows(
+        [
+            ["Nominal", "Reference", "Error", "U (k=2)"],
+            ["(ms)", "(ms)", "(ms)", "(ms)"],
+            ["1 ▽", "1", "0", "0.1"],
+        ],
+        "Time Interval Measurement",
+    )
+
+    assert rows[0]["__cnas_scope"] == "out_of_scope"
+    assert rows[0]["__parser_meta"]["cnas_scope_mark"] == "▽"
+
+
+def test_parse_table_to_rows_records_one_plus_error_convention_for_the_table():
+    rows = parse_table_to_rows(
+        [
+            ["Nominal", "Reference", "Error", "U (k=2)"],
+            ["(s)", "(s)", "(s)", "(s)"],
+            ["10.0", "10.02", "-0.02", "0.01"],
+            ["30.0", "30.03", "-0.03", "0.01"],
+        ],
+        "Time",
+    )
+
+    assert len(rows) == 2
+    for row in rows:
+        assert row["__parser_meta"]["nominal_reference_error_convention"] == (
+            "reference_plus_error_equals_nominal"
+        )
+        assert row["__parser_meta"]["nominal_reference_error_convention_evidence"] == {
+            "reference_plus_error_votes": 2,
+            "reference_minus_error_votes": 0,
+            "eligible_rows": 2,
+        }
+
+
+def test_parse_table_to_rows_accepts_zero_error_identity_as_minus_convention():
+    rows = parse_table_to_rows(
+        [
+            ["Nominal", "Reference", "Error", "U (k=2)"],
+            ["(次)", "(次)", "(次)", "(次)"],
+            ["10", "10", "0", "1"],
+            ["5000", "5000", "0", "1"],
+        ],
+        "Counter Accuracy",
+    )
+
+    assert len(rows) == 2
+    for row in rows:
+        assert row["__parser_meta"]["nominal_reference_error_convention"] == (
+            "reference_minus_error_equals_nominal"
+        )
 
 
 def test_parse_table_to_rows_attaches_scope_and_impedance_units_from_contextual_unit_row():
@@ -311,3 +570,21 @@ def test_real_time_interval_sample_keeps_composite_minute_second_value():
     assert rows[1]["__normalized_fields"]["reference_value"] == "15.00000 min"
     assert rows[1]["__normalized_fields"]["measure_value"] == "15 min 0.1 s"
     assert rows[1]["__normalized_fields"]["error_value"] == "0.1 s"
+
+
+def test_consecutive_phase_noise_and_bandwidth_headings_bind_by_table_signature():
+    result = parse_md_to_json("local_md/2GB24013527-0009.md")
+    rows = result["依据参数_中间数据"]
+    phase_noise_rows = [
+        row for row in rows
+        if row.get("__parameter_contract", {}).get("semantic_target") == "phase_noise"
+    ]
+    bandwidth_rows = [
+        row for row in rows
+        if "通道带宽" in str(row.get("项目名称") or row.get("测量值") or "")
+    ]
+
+    assert len(phase_noise_rows) == 6
+    assert all("dBc/Hz" in str(row["数据明细"]) for row in phase_noise_rows)
+    assert len(bandwidth_rows) == 1
+    assert "40.0 MHz" in str(bandwidth_rows[0]["数据明细"])

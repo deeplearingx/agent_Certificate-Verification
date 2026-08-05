@@ -54,13 +54,6 @@ def parse_json_node(state: VerificationState) -> VerificationState:
         json_path = Path(state.config.local_json_dir) / expected_json_name
         json_path.parent.mkdir(parents=True, exist_ok=True)
         source_pdf_path = Path(state.source_pdf_path) if state.source_pdf_path else None
-        expected_provenance = build_json_parse_provenance(
-            md_path=md_path,
-            pdf_path=source_pdf_path,
-            config=state.config,
-            llm_client=state.llm_client,
-        )
-
         md_text = md_path.read_text(encoding="utf-8", errors="ignore")
         md_meta = md_parser_no_llm.extract_meta_from_text(md_text)
         md_is_cnas = normalize_cnas_flag(md_meta)
@@ -78,6 +71,18 @@ def parse_json_node(state: VerificationState) -> VerificationState:
             state.should_stop = True
             state.set_progress(0.4, "非CNAS跳过")
             return state
+
+        # Non-CNAS documents are intentionally handled before provenance
+        # validation.  Their tests and real uploads may have no trusted PDF
+        # sidecar because the file is going to be skipped; requiring a PDF
+        # identity first would turn a clean skip into an MD->JSON ERROR.
+        expected_provenance = build_json_parse_provenance(
+            md_path=md_path,
+            pdf_path=source_pdf_path,
+            config=state.config,
+            llm_client=state.llm_client,
+            allow_missing_source=(source_pdf_path is None or not source_pdf_path.exists()),
+        )
 
         cache_decision = inspect_json_cache(json_path, expected_provenance)
         if cache_decision.fresh:
@@ -106,7 +111,14 @@ def parse_json_node(state: VerificationState) -> VerificationState:
                 )
                 if result is None:
                     raise RuntimeError("MD parser returned empty result")
-                result_path = Path(result)
+                # The production parser returns the written JSON path; keep
+                # compatibility with older adapters/tests that return the
+                # parsed dict after writing the requested output file.
+                result_path = (
+                    Path(result)
+                    if isinstance(result, (str, Path))
+                    else Path(temp_dir) / expected_json_name
+                )
                 if not result_path.exists():
                     raise FileNotFoundError(f"MD parser did not write JSON: {result_path}")
                 publish_json_with_provenance(

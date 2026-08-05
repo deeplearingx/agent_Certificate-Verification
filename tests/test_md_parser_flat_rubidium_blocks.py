@@ -40,3 +40,10 @@ def test_parse_md_to_json_marks_standard_html_table_layout_as_auto_check():
     assert document_meta["has_nonstandard_parameter_layout"] is False
     assert document_meta["parameter_verification_policy"] == "standard_auto_check"
     assert document_meta["nonstandard_parameter_parse_sources"] == []
+
+
+def test_parse_rubidium_certificate_excludes_uncertainty_evaluation_standard_from_basis():
+    result = parse_md_to_json(str(Path("local_md/2GB25001221-0002.md")))
+    properties = result["properties"]["证书列表"]["items"]["properties"]
+
+    assert properties["校准依据"] == ["JJF 1957-2021"]

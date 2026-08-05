@@ -26,11 +26,18 @@ def _payload(raw: str) -> dict:
         ("1 kΩ", 1e3),
         ("1 mW", 1e-3),
         ("1 nF", 1e-9),
+        ("0.03 mHz", 3e-5),
     ],
 )
 def test_linear_engineering_units_are_normalized_to_base_units(raw, expected):
     value, kind = parse_value_with_unit(raw, keep_sign=True)
     assert value == pytest.approx(expected)
+    assert kind == "abs"
+
+
+def test_decimal_comma_with_unit_is_parsed_as_decimal_fraction():
+    value, kind = parse_value_with_unit("2,4 ns", keep_sign=True)
+    assert value == pytest.approx(2.4e-9)
     assert kind == "abs"
 
 
@@ -89,3 +96,9 @@ def test_uncertainty_with_incompatible_absolute_units_is_review():
     payload = _payload(verify_uncertainty_logic("10 MHz", "1 Hz", "1 mV"))
     assert payload["status"] == "REVIEW"
     assert payload["reason_type"] == "unit_family_mismatch"
+
+
+def test_millihertz_certificate_u_is_not_promoted_to_megahertz():
+    payload = _payload(verify_uncertainty_logic("10 MHz", "0.03 mHz", "Urel=3×10⁻⁹"))
+    assert payload["status"] == "FAIL"
+    assert payload["cert_kind"] == "absolute"

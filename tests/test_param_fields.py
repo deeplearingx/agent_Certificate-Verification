@@ -58,6 +58,21 @@ def test_all_extractors_run_without_nameerror():
         assert isinstance(_build_measure_context_from_detail(param.get("数据明细", {}), param["项目名称"]), str)
 
 
+def test_nominal_standard_error_table_preserves_the_error_operands():
+    param = {
+        "项目名称": "连续脉冲周期",
+        "__parameter_contract": {
+            "row_shape": "nominal_reference_error_u",
+            "nominal_value": "10.00000000 μs",
+            "reference_value": "10.000007 μs",
+            "error_value": "0.007 ns",
+        },
+    }
+
+    assert _extract_param_reference_value(param) == "10.00000000 μs"
+    assert _extract_param_measure_value(param) == "10.000007 μs"
+
+
 def test_extract_limit_and_cert_u_values():
     assert _extract_param_limit_value(SENSITIVITY_PARAM) == "≤-15 dBm"
     assert _extract_param_cert_u(SENSITIVITY_PARAM) == "U=0.2 dB"

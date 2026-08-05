@@ -46,6 +46,22 @@ class RiseTimeRangeHandler(_OneSidedTargetHandler):
     # 示波器 + 函数发生器共用：方波上升时间 ≤上限。
     name = "rise_time"
 
+    def range_strategy(self, ctx: RangeEvalContext) -> Optional[Dict[str, Any]]:
+        contract = ctx.param.get("__parameter_contract") or {}
+        normalized = ctx.param.get("__normalized_fields") or {}
+        has_certificate_limit = bool(
+            str(contract.get("limit_value") or normalized.get("limit_value") or "").strip()
+        )
+        if not has_certificate_limit:
+            if str(getattr(ctx.selected_kb, "capability_target", "") or "") != self.name:
+                return None
+            return {
+                "status": "PASS",
+                "reason": "证书测量值已落入同规程 KB 能力范围；该范围仅用于确认能力覆盖，不作为证书允差判定",
+                "calc_type": "capability_coverage",
+            }
+        return super().range_strategy(ctx)
+
 
 class OvershootRangeHandler(_OneSidedTargetHandler):
     # 函数发生器/示波器过冲 <上限（单位多为 %）。

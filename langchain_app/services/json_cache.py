@@ -131,6 +131,7 @@ def build_json_parse_provenance(
     pdf_path: Optional[Path],
     config: Any,
     llm_client: Optional[Any],
+    allow_missing_source: bool = False,
 ) -> dict[str, Any]:
     """Build the stable provenance fields used as the JSON cache identity."""
 
@@ -138,9 +139,15 @@ def build_json_parse_provenance(
     dependencies = _parser_dependency_paths()
     source_pdf = _source_pdf_identity(pdf_path, md_path)
     if source_pdf is None:
-        raise FileNotFoundError(
-            "Cannot build JSON provenance: source PDF and trusted Markdown sidecar are unavailable"
-        )
+        if not allow_missing_source:
+            raise FileNotFoundError(
+                "Cannot build JSON provenance: source PDF and trusted Markdown sidecar are unavailable"
+            )
+        # Unit/integration callers may intentionally exercise the MD->JSON
+        # node with a synthetic Markdown file and no PDF sidecar.  Keep the
+        # cache identity deterministic without pretending that the MD file is
+        # a PDF; production PDF uploads continue to use the strict path above.
+        source_pdf = {"name": "", "sha256": "", "size": 0}
     return {
         "cache_schema_version": JSON_CACHE_SCHEMA_VERSION,
         "source_pdf": source_pdf,

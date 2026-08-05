@@ -52,6 +52,59 @@ def test_parser_and_selector_share_single_section_alias_source():
     assert "signal quality" in rules_module.PARAMETER_NAME_RULES["evm"]
 
 
+def test_frequency_point_column_does_not_override_numeric_measurement_value():
+    row = _build_measurement_row(
+        "6 输入端电压驻波比(Input Voltage Standing Wave Ratio)",
+        {
+            "频点(Frequency Point)": "GALILEO-L5",
+            "测量值(Measurement Value)": "1.13",
+            "U(k=2)": "0.05",
+        },
+        parse_source="html_table",
+    )
+
+    assert row is not None
+    assert row["__normalized_fields"]["condition_value"] == "GALILEO-L5"
+    assert row["__normalized_fields"]["measure_value"] == "1.13"
+    assert row["__parameter_contract"]["condition_value"] == "GALILEO-L5"
+    assert row["__parameter_contract"]["measure_value"] == "1.13"
+
+
+def test_reference_oscillator_stability_duplicate_headers_keep_time_and_metric_separate():
+    row = _build_measurement_row(
+        "3 短期频率稳定度",
+        {
+            "输出频率 (Frequency) (MHz)": "10 MHz",
+            "短期频率稳定度 (Short-Term)": "σ(10s)",
+            "短期频率稳定度 (Short-Term) [2]": "2.5×10^-12",
+            "U (k=2)": "2.4×10^-12",
+        },
+        parse_source="html_table",
+        section_rule="reference_oscillator",
+    )
+
+    assert row is not None
+    assert row["__normalized_fields"]["point_value"] == "10 s"
+    assert row["__normalized_fields"]["error_value"] == "2.5×10^-12"
+    assert "measure_value" not in row["__normalized_fields"]
+    assert row["__parameter_contract"]["error_value"] == "2.5×10^-12"
+    assert row["__parameter_contract"]["condition_value"] == "10 MHz"
+
+
+def test_frequency_reproducibility_formula_header_is_not_a_measurement_row():
+    row = _build_measurement_row(
+        "8 频率复现性(Frequency Reproducibility)",
+        {
+            "相对频率偏差": "y1(τ)",
+            "相对频率偏差 [2]": "y2(τ)",
+        },
+        parse_source="html_table",
+        section_rule="reference_oscillator",
+    )
+
+    assert row is None
+
+
 def test_power_level_rows_extract_generic_power_measure_point_and_error():
     result = parse_md_to_json(str(Path("local_md/1GA25005090-0265.md")))
     params = parameter_module.collect_certificate_params(result)

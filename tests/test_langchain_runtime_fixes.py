@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import sys
 import types
 from pathlib import Path
@@ -14,7 +15,7 @@ from langchain_app.checks.cycle import verify_cycle_with_llm
 from langchain_app.checks.location import is_specific_location, llm_is_specific_location
 from langchain_app.core import LLMInvocationError
 from langchain_app.core.pipeline import run_verification
-from langchain_app.core.llm_client import LLMClient
+from langchain_app.core.llm_client import LLMClient, describe_llm_exception
 from langchain_app.graph.nodes.location_check import location_check_node
 from langchain_app.graph.state import VerificationState, create_initial_state
 from langchain_app.tools import example_tools
@@ -239,6 +240,73 @@ def test_llm_client_invoke_structured_falls_back_to_json_text_when_tool_choice_u
 
     assert result.action == "abstain"
     assert result.confidence == 0.0
+
+
+def test_llm_client_invoke_structured_falls_back_after_provider_returns_empty_json():
+    client = LLMClient.__new__(LLMClient)
+
+    class _OutModel(BaseModel):
+        action: str
+        confidence: float
+
+    class _StructuredFail:
+        def invoke(self, messages):
+            raise json.JSONDecodeError("Expecting value", "", 0)
+
+    class _TextChain:
+        def invoke(self, messages):
+            return '{"action":"abstain","confidence":0.0}'
+
+    class _FakeLLM:
+        def with_structured_output(self, output_model):
+            return _StructuredFail()
+
+        def __or__(self, parser):
+            return _TextChain()
+
+    client.llm = _FakeLLM()
+
+    result = client.invoke_structured("prompt", _OutModel)
+
+    assert result.action == "abstain"
+    assert result.confidence == 0.0
+
+
+def test_llm_client_invoke_structured_falls_back_after_provider_returns_unterminated_json():
+    client = LLMClient.__new__(LLMClient)
+
+    class _OutModel(BaseModel):
+        action: str
+        confidence: float
+
+    class _StructuredFail:
+        def invoke(self, messages):
+            raise json.JSONDecodeError("Unterminated string starting at", '{"action":"', 10)
+
+    class _TextChain:
+        def invoke(self, messages):
+            return '{"action":"abstain","confidence":0.0}'
+
+    class _FakeLLM:
+        def with_structured_output(self, output_model):
+            return _StructuredFail()
+
+        def __or__(self, parser):
+            return _TextChain()
+
+    client.llm = _FakeLLM()
+
+    result = client.invoke_structured("prompt", _OutModel)
+
+    assert result.action == "abstain"
+    assert result.confidence == 0.0
+
+
+def test_describe_llm_exception_labels_provider_balance_exhaustion():
+    details = describe_llm_exception(RuntimeError("Error code: 402 - Insufficient Balance"))
+
+    assert details["error_stage"] == "request_invoke"
+    assert details["error_code"] == "InsufficientBalance"
 
 
 def test_run_verification_falls_back_to_report_sections(monkeypatch, tmp_path):

@@ -14,7 +14,7 @@ CNAS 检索服务独立测试 — CnasRetrievalService
 import pytest
 from langchain_core.documents import Document
 
-from langchain_app.retrieval.cnas import CnasRetrievalService
+from langchain_app.retrieval.cnas import CnasRetrievalService, _criterion_file_code
 from langchain_app.retrieval.types import DiagnosticCode, RetrievalResponse
 
 
@@ -166,3 +166,8 @@ def test_cnas_embedding_unavailable(service):
     assert resp.diagnostic.code == DiagnosticCode.EMBEDDING_UNAVAILABLE
     assert resp.diagnostic.fallback_used is True
     assert len(list(resp)) == 1
+
+
+def test_cnas_criterion_key_preserves_specialty_qualifier():
+    assert _criterion_file_code("JJF(电子)0029-2019") == "JJF电子0029"
+    assert _criterion_file_code("JJG 238-2018") == "JJG238"

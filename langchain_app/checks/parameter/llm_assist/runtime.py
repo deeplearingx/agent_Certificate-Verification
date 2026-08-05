@@ -148,7 +148,12 @@ def _write_planner_trace_sidecar(
         "trace_count": len(traces),
         "traces": traces,
     }
-    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    # Planner traces can contain provenance paths supplied by the runtime.
+    # Preserve them as text instead of dropping the entire audit sidecar.
+    output_path.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+        encoding="utf-8",
+    )
     return output_path
 
 
@@ -769,6 +774,12 @@ def _should_trigger_semantic_auditor(
     source_anomaly: Optional[Dict[str, Any]] = None,
     semantic_ambiguity: Optional[Dict[str, Any]] = None,
 ) -> Tuple[bool, List[str]]:
+    # The selector has a same-basis, same-physical-item KB candidate but has
+    # rejected it because the certificate point is outside the KB CMC scope.
+    # This is a deterministic coverage outcome, not an LLM disambiguation task.
+    rationale = _coerce_text(getattr(getattr(selection_result, "audit", None), "rationale", ""))
+    if "KB能力范围未覆盖" in rationale:
+        return False, []
     try:
         min_signals = int(getattr(cfg, "llm_suspicion_min_signals", 2) or 2)
     except (TypeError, ValueError):
@@ -922,6 +933,8 @@ def _run_parameter_semantic_auditor(
             "error_stage": _coerce_text(request_result.error_stage),
             "error_code": _coerce_text(request_result.error_code),
             "error_message": _coerce_text(request_result.error_message),
+            "attempt_count": int(getattr(request_result, "attempt_count", 0) or 0),
+            "retried_structured_parse": bool(getattr(request_result, "retried_structured_parse", False)),
         },
         "decision": model_dump_compat(request_result.decision),
         "validation": {
@@ -1258,6 +1271,7 @@ def _run_parameter_planner(
                 parser_meta=_get_parser_meta(param),
                 semantic_target_override=sanitized_decision.semantic_target,
                 candidate_target_preference=replay_target_preference,
+                llm_nominated_candidate_ids=list(sanitized_decision.candidate_ids),
                 semantic_whitelist=semantic_whitelist,
                 override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
             )
@@ -1288,6 +1302,7 @@ def _run_parameter_planner(
             parser_meta=_get_parser_meta(param),
             semantic_target_override=sanitized_decision.semantic_target,
             candidate_target_preference=replay_target_preference,
+            llm_nominated_candidate_ids=list(sanitized_decision.candidate_ids),
             semantic_whitelist=semantic_whitelist,
             override_note=f"Planner semantic suggestion accepted: {sanitized_decision.semantic_target}",
         )

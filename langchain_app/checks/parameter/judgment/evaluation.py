@@ -24,8 +24,13 @@ from ..foundation.param_access import (
     _get_normalized_mapping,
     _get_detail_mapping,
 )
-from ..foundation.contracts import contract_source_value
-from ..parsing.parser_core import parse_value_with_unit, _normalize_unit_text
+from ..foundation.contracts import contract_source_header, contract_source_value
+from ..parsing.parser_core import (
+    parse_value_with_unit,
+    _normalize_unit_text,
+    extract_unit_token,
+    unit_dimension,
+)
 from ..parsing.parser_domain import _is_power_unit, _is_voltage_unit
 from .validator import verify_error_logic, verify_uncertainty_logic, extract_primary_unit_token
 from ..knowledge.kb_adapter import (
@@ -82,7 +87,14 @@ def _evaluate_reference_measure_error_consistency(
     if reference_num is None or measure_num is None or error_num is None:
         return {"detected": False, "reason": ""}
 
+    # Calibration certificates use both error conventions: ``measured -
+    # reference`` and ``reference - measured``.  The ``误差`` header by itself
+    # does not identify which convention was used, and the downstream limit
+    # checks already compare the error magnitude where appropriate.  Treat a
+    # row as source-inconsistent only when it agrees with neither convention;
+    # otherwise a valid reverse-sign certificate would be turned into REVIEW.
     expected_error = measure_num - reference_num
+    reverse_expected_error = reference_num - measure_num
     observed_error = error_num
     tolerance = max(
         1e-12,
@@ -90,11 +102,23 @@ def _evaluate_reference_measure_error_consistency(
         abs(observed_error) * 5e-3,
     )
     if math.isclose(expected_error, observed_error, rel_tol=0.0, abs_tol=tolerance):
-        return {"detected": False, "reason": ""}
+        return {
+            "detected": False,
+            "reason": "",
+            "error_sign_convention": "measure_minus_reference",
+        }
+    if math.isclose(reverse_expected_error, observed_error, rel_tol=0.0, abs_tol=tolerance):
+        return {
+            "detected": False,
+            "reason": "",
+            "error_sign_convention": "reference_minus_measure",
+        }
 
     reason = (
         "parser/source anomaly: normalized reference/measure/error are inconsistent "
-        f"(measure-reference={expected_error:.12g}, error={observed_error:.12g})"
+        "(neither measure-reference="
+        f"{expected_error:.12g} nor reference-measure={reverse_expected_error:.12g} "
+        f"matches error={observed_error:.12g})"
     )
     return {
         "detected": True,
@@ -103,6 +127,324 @@ def _evaluate_reference_measure_error_consistency(
         "observed_error": observed_error,
         "tolerance": tolerance,
     }
+
+
+def _evaluate_nominal_reference_error_consistency(param: Dict[str, Any]) -> Dict[str, Any]:
+    """Validate an explicit Nominal/Reference/Error layout using its table convention.
+
+    The parser records one convention for the complete source table.  A row
+    that contradicts an established convention is a source-data FAIL; a table
+    with mixed or insufficient evidence stays REVIEW rather than silently
+    selecting a formula per row.
+    """
+    contract = _get_parameter_contract(param)
+    row_shape = _coerce_text(contract.get("row_shape"))
+    source_headers = contract.get("source_headers") if isinstance(contract, dict) else {}
+    is_explicit_layout = row_shape in {"nominal_reference_error_u", "item_nominal_reference_error_u"}
+    if not is_explicit_layout and not (
+        isinstance(source_headers, dict)
+        and all(_coerce_text(source_headers.get(field)) for field in ("nominal_value", "reference_value", "error_value"))
+    ):
+        return {"detected": False, "reason": ""}
+
+    parser_meta = param.get("__parser_meta", {}) if isinstance(param, dict) else {}
+    convention = _coerce_text(
+        parser_meta.get("nominal_reference_error_convention")
+        if isinstance(parser_meta, dict)
+        else ""
+    )
+    if convention in {
+        "ambiguous_mixed_sign_conventions",
+        "zero_error_or_insufficient_evidence",
+        "insufficient_evidence",
+    }:
+        return {
+            "detected": True,
+            "severity": "REVIEW",
+            "formula": convention,
+            "reason": "同一参数表无法稳定识别标准值/误差的符号约定，需人工确认",
+        }
+
+    nominal_value = contract_source_value(contract, "nominal_value")
+    reference_value = contract_source_value(contract, "reference_value")
+    error_value = contract_source_value(contract, "error_value")
+    if not nominal_value or not reference_value or not error_value:
+        return {"detected": False, "reason": ""}
+
+    nominal_unit = extract_unit_token(nominal_value)
+    reference_unit = extract_unit_token(reference_value)
+    error_unit = extract_unit_token(error_value)
+    if (
+        not nominal_unit
+        or not reference_unit
+        or not error_unit
+        or any(unit.lower().startswith("db") for unit in (nominal_unit, reference_unit, error_unit))
+        or unit_dimension(nominal_unit) == "unknown"
+        or unit_dimension(nominal_unit) != unit_dimension(reference_unit)
+        or unit_dimension(nominal_unit) != unit_dimension(error_unit)
+    ):
+        return {"detected": False, "reason": ""}
+
+    nominal_num, _ = parse_value_with_unit(nominal_value, keep_sign=True)
+    reference_num, _ = parse_value_with_unit(reference_value, keep_sign=True)
+    error_num, _ = parse_value_with_unit(error_value, keep_sign=True)
+    if nominal_num is None or reference_num is None or error_num is None:
+        return {"detected": False, "reason": ""}
+
+    if convention == "reference_plus_error_equals_nominal":
+        expected_nominal = reference_num + error_num
+        formula = convention
+        formula_text = "标准值＋误差"
+    else:
+        # Backward compatibility for historical JSON without parser metadata.
+        expected_nominal = reference_num - error_num
+        formula = "reference_minus_error_equals_nominal"
+        formula_text = "标准值−误差"
+    tolerance = max(1e-12, max(abs(expected_nominal), abs(nominal_num), 1.0) * 1e-9)
+    if math.isclose(expected_nominal, nominal_num, rel_tol=0.0, abs_tol=tolerance):
+        return {
+            "detected": False,
+            "reason": "",
+            "formula": formula,
+        }
+
+    return {
+        "detected": True,
+        "severity": "FAIL",
+        "formula": formula,
+        "reason": (
+            f"证书数据不一致：{formula_text}应等于标称值，"
+            f"但计算值为 {expected_nominal:.12g}，标称值为 {nominal_num:.12g}"
+        ),
+        "expected_nominal": expected_nominal,
+        "observed_nominal": nominal_num,
+        "tolerance": tolerance,
+    }
+
+
+def _evaluate_warmup_heading_nominal_frequency_consistency(
+    param: Dict[str, Any],
+    nominal_value: str,
+) -> Dict[str, Any]:
+    """Detect contradictory output frequencies in warm-up characteristic rows.
+
+    A section heading such as ``开机特性(5 MHz)`` declares the output-frequency
+    condition for its table.  If the table's nominal-frequency column instead
+    says ``10 MHz``, neither field may silently override the other.  This is a
+    source-document conflict, not a KB selection problem.
+    """
+    contract = _get_parameter_contract(param)
+    subtype = _coerce_text(contract.get("semantic_subtype"))
+    section = _coerce_text(
+        param.get("项目名称")
+        or param.get("测量值")
+        or param.get("param_name")
+    )
+    if subtype != "warmup_characteristics" or not re.search(r"开机特性|warm\s*-?\s*up", section, re.I):
+        return {"detected": False, "reason": ""}
+
+    heading_match = re.search(
+        r"(?:开机特性|warm\s*-?\s*up[^()（）]*)\s*[（(]\s*"
+        r"([-+]?\d+(?:\.\d+)?)\s*(GHz|MHz|kHz|Hz)\s*[）)]",
+        section,
+        flags=re.I,
+    )
+    if not heading_match:
+        return {"detected": False, "reason": ""}
+
+    heading_frequency, _ = parse_value_with_unit(heading_match.group(0))
+    nominal_frequency, _ = parse_value_with_unit(_coerce_text(nominal_value))
+    if heading_frequency is None or nominal_frequency is None:
+        return {"detected": False, "reason": ""}
+
+    tolerance = max(abs(heading_frequency), abs(nominal_frequency), 1.0) * 1e-9
+    if math.isclose(heading_frequency, nominal_frequency, rel_tol=0.0, abs_tol=tolerance):
+        return {"detected": False, "reason": ""}
+
+    return {
+        "detected": True,
+        "reason": (
+            "parser/source anomaly: warm-up section heading declares "
+            f"{heading_match.group(1)} {heading_match.group(2)}, but the nominal-frequency field is "
+            f"{_coerce_text(nominal_value)}"
+        ),
+        "heading_frequency": heading_match.group(0),
+        "nominal_frequency": _coerce_text(nominal_value),
+    }
+
+
+def _relative_frequency_cert_u_for_comparison(
+    param: Dict[str, Any],
+    selected_kb: KbCapability,
+    cert_u: str,
+    kb_u: str,
+) -> str:
+    """Give unitless frequency-standard U the same relative form as KB Urel.
+
+    Frequency-standard certificates commonly print only a scientific-number
+    coefficient under the ``U(k=2)`` column.  For the relative-frequency
+    subtypes below, a same-basis KB ``Urel`` proves that this column is a
+    dimensionless relative uncertainty, not an absolute uncertainty in the
+    preceding error value's unit.
+    """
+    raw_cert_u = _coerce_text(cert_u)
+    if not raw_cert_u or not re.search(r"\burel\b", _coerce_text(kb_u), re.I):
+        return raw_cert_u
+    capability_target = _coerce_text(getattr(selected_kb, "capability_target", ""))
+    if capability_target not in {"reference_oscillator", "frequency_accuracy"}:
+        return raw_cert_u
+
+    subtype = _coerce_text(_get_parameter_contract(param).get("semantic_subtype"))
+    relative_subtypes = {
+        "timebase_accuracy",
+        "carrier_frequency_error",
+        "warmup_characteristics",
+        "frequency_stability",
+        "relative_frequency_deviation",
+        "frequency_reproducibility",
+        "daily_frequency_drift",
+    }
+    if subtype not in relative_subtypes:
+        return raw_cert_u
+    explicit_unit_pattern = (
+        r"(?<![A-Za-z])(?:dBmV|dBm|dBc|GHz|MHz|kHz|Hz|"
+        r"kV|mV|uV|μV|V|mA|uA|μA|A|ms|μs|us|ns|ps|s)\b"
+    )
+    if re.search(r"\burel\b|%|relative|相对", raw_cert_u, re.I) or re.search(explicit_unit_pattern, raw_cert_u, re.I):
+        return raw_cert_u
+    if not re.fullmatch(r"(?:U\s*(?:\(\s*k\s*=\s*2\s*\))?\s*=\s*)?[-+]?\d+(?:\.\d+)?(?:\s*[×xX*]\s*10\s*\^?\s*[-+]?\d+|[eE][-+]?\d+)?", raw_cert_u):
+        return raw_cert_u
+    return f"Urel={raw_cert_u}"
+
+
+def _is_relative_uncertainty_text(value: str) -> bool:
+    text = _coerce_text(value)
+    return bool(re.search(r"(?:\burel\b|\brelative\b|相对|%)", text, re.IGNORECASE))
+
+
+def _is_numeric_physical_value(value: str, expected_dimension: str = "") -> bool:
+    """Return whether ``value`` can safely be used as a relative-U base.
+
+    Relative CMC conversion must use a physical reference/nominal value.  A
+    unitless scientific-number error (for example ``-2.26e-1``) is not a
+    valid base for a frequency Urel, even though it is numerically parseable.
+    """
+    text = _coerce_text(value)
+    if not text or _is_relative_uncertainty_text(text):
+        return False
+    parsed, _ = parse_value_with_unit(text)
+    if parsed is None:
+        return False
+    unit = extract_unit_token(text)
+    if not unit:
+        return False
+    if expected_dimension:
+        return unit_dimension(unit) == expected_dimension
+    return unit_dimension(unit) != "unknown"
+
+
+def _resolve_uncertainty_reference_value(
+    *,
+    param: Dict[str, Any],
+    selected_kb: KbCapability,
+    cert_u: str,
+    kb_u: str,
+    default_probe: str,
+    reference_val: str,
+    measure_val: str,
+) -> Tuple[str, str]:
+    """Resolve the base used when an absolute U is compared with KB Urel.
+
+    The project rule is explicit: KB ``Urel`` is converted with the
+    certificate's standard/reference/nominal value.  The measured error is
+    never a legal fallback.  JJF 2197 keeps its approved set-value rule.
+    """
+    if not (_is_relative_uncertainty_text(cert_u) or _is_relative_uncertainty_text(kb_u)):
+        return _coerce_text(default_probe), "测量值"
+    if _is_relative_uncertainty_text(cert_u) and _is_relative_uncertainty_text(kb_u):
+        # Both values are coefficients; validator compares them directly.
+        return _coerce_text(default_probe), "测量值"
+
+    contract = _get_parameter_contract(param)
+    capability_target = _coerce_text(getattr(selected_kb, "capability_target", ""))
+    selected_axis = _coerce_text(getattr(selected_kb, "condition_axis", ""))
+    expected_dimension = "frequency" if capability_target in {
+        "frequency_accuracy",
+        "reference_oscillator",
+    } else ""
+
+    # JJF 2197: Urel is explicitly relative to the same-row set value.
+    if selected_axis == "relative_frequency_offset":
+        set_value = contract_source_value(contract, "condition_value")
+        # JJF 2197 的设定值本身可以是无量纲科学计数法（例如 1e-8），
+        # 它是规程定义的相对频差基准，不要求带 Hz 等物理单位。这里仅
+        # 检查能否解析为数值，不能套用“物理量基准”校验，否则会把已
+        # 明确的同条件相对频差规则错误地降级为 REVIEW。
+        set_numeric, _ = parse_value_with_unit(set_value)
+        if set_numeric is not None:
+            return set_value, "设定值"
+
+    candidates = (
+        (contract_source_value(contract, "reference_value") or _coerce_text(reference_val), "标准值/参考值"),
+        (contract_source_value(contract, "nominal_value"), "标称值"),
+    )
+    # A frequency-axis condition is a valid reference only after explicit
+    # standard/nominal fields are exhausted.  It is not a generic fallback.
+    condition_value = contract_source_value(contract, "condition_value")
+    if expected_dimension and _coerce_text(condition_value):
+        candidates += ((condition_value, "条件频率"),)
+
+    for value, label in candidates:
+        if _is_numeric_physical_value(value, expected_dimension):
+            return value, label
+
+    # A measured physical quantity is the last permitted fallback.  Do not
+    # use the error field: it is the quantity being compared, not its base.
+    if _is_numeric_physical_value(measure_val, expected_dimension):
+        return _coerce_text(measure_val), "测量值"
+    return "", "标准值/参考值"
+
+
+def _requires_sampling_time_specific_uncertainty_kb(
+    *,
+    param: Dict[str, Any],
+    selected_kb: KbCapability,
+    kb_source: Dict[str, Any],
+    kb_u: str,
+) -> bool:
+    """Guard sampling-time rows whose CMC varies with sampling time.
+
+    A broad CMC interval, without a sampling/gate-time condition in the KB,
+    does not identify which endpoint applies to a particular certificate row.
+    It is therefore evidence of KB coverage, but not enough evidence for a
+    PASS or FAIL decision.
+    """
+
+    contract = _get_parameter_contract(param)
+    subtype = _coerce_text(contract.get("semantic_subtype")) or _coerce_text(selected_kb.semantic_subtype)
+    if subtype not in {"comparison_uncertainty", "frequency_stability"} or not re.search(
+        r"[~～]", _coerce_text(kb_u)
+    ):
+        return False
+
+    # Contract v2 normalizes table point values to ``item_label``; retain the
+    # legacy point_value fallback for older cached JSON.
+    point_header = _coerce_text(
+        contract_source_header(contract, "item_label")
+        or contract_source_header(contract, "point_value")
+    ).lower()
+    point_value = _coerce_text(contract.get("item_label") or contract.get("point_value"))
+    has_sampling_point = bool(point_value) and any(
+        token in point_header for token in ("取样", "sampling", "gate", "闸门")
+    )
+    if not has_sampling_point:
+        return False
+
+    kb_text = " ".join(
+        _coerce_text(kb_source.get(key))
+        for key in ("measure_range_text", "measure_range", "raw", "raw_block", "measured")
+    ).lower()
+    return not any(token in kb_text for token in ("取样", "sampling", "gate", "闸门"))
 
 
 def _evaluate_selected_kb_results(
@@ -158,6 +500,15 @@ def _evaluate_selected_kb_results(
         selected_kb=selected_kb,
         reference_val=reference_val,
     )
+    uncertainty_reference_value, uncertainty_reference_label = _resolve_uncertainty_reference_value(
+        param=param,
+        selected_kb=selected_kb,
+        cert_u=cert_u,
+        kb_u=kb_u,
+        default_probe=uncertainty_probe_value,
+        reference_val=reference_val,
+        measure_val=measure_val,
+    )
     uncertainty_gate = _resolve_uncertainty_comparability(
         selection_result,
         selected_kb,
@@ -165,11 +516,18 @@ def _evaluate_selected_kb_results(
         kb_u=kb_u,
         probe_value=uncertainty_probe_value,
     )
-    source_anomaly = _evaluate_reference_measure_error_consistency(
-        reference_val,
-        measure_val,
-        error_val,
-    )
+    source_anomaly = _evaluate_nominal_reference_error_consistency(param)
+    if not source_anomaly.get("detected"):
+        source_anomaly = _evaluate_reference_measure_error_consistency(
+            reference_val,
+            measure_val,
+            error_val,
+        )
+    if not source_anomaly.get("detected"):
+        source_anomaly = _evaluate_warmup_heading_nominal_frequency_consistency(
+            param,
+            reference_val,
+        )
 
     semantic_ambiguity, range_result = evaluate_range(
         RangeEvalContext(
@@ -186,7 +544,28 @@ def _evaluate_selected_kb_results(
         )
     )
     error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
-    if uncertainty_gate.get("decision") == "review_skip":
+    if source_anomaly.get("severity") == "FAIL":
+        error_result = {
+            "status": "FAIL",
+            "reason": source_anomaly["reason"],
+            "calc_type": "source_consistency",
+        }
+    if _requires_sampling_time_specific_uncertainty_kb(
+        param=param,
+        selected_kb=selected_kb,
+        kb_source=kb_source,
+        kb_u=kb_u,
+    ):
+        u_result = {
+            "status": "REVIEW",
+            "reason": (
+                "KB不确定度仅给出总区间，未给出与证书取样时间对应的能力值；"
+                "无法确认当前点位适用的 CMC，不自动判定 PASS/FAIL"
+            ),
+            "comparison_mode": "sampling_time_kb_gap",
+            "calc_type": "uncertainty",
+        }
+    elif uncertainty_gate.get("decision") == "review_skip":
         if (
             not source_anomaly.get("detected")
             and range_result.get("status") == "PASS"
@@ -217,7 +596,29 @@ def _evaluate_selected_kb_results(
             "calc_type": "uncertainty",
         }
     else:
-        u_result = json.loads(verify_uncertainty_logic(uncertainty_probe_value, cert_u, kb_u))
+        cert_u_for_comparison = _relative_frequency_cert_u_for_comparison(
+            param,
+            selected_kb,
+            cert_u,
+            kb_u,
+        )
+        mixed_relative_forms = _is_relative_uncertainty_text(cert_u_for_comparison) != _is_relative_uncertainty_text(kb_u)
+        if mixed_relative_forms and not uncertainty_reference_value:
+            u_result = {
+                "status": "REVIEW",
+                "reason": "KB Urel 与证书绝对不确定度无法按证书标准值/参考值/标称值换算，需人工核验",
+                "comparison_mode": "relative_to_absolute_missing_reference",
+                "calc_type": "uncertainty",
+            }
+        else:
+            u_result = json.loads(
+                verify_uncertainty_logic(
+                    uncertainty_reference_value,
+                    cert_u_for_comparison,
+                    kb_u,
+                    relative_reference_label=uncertainty_reference_label,
+                )
+            )
 
     return {
         "kb_source": kb_source,
@@ -230,6 +631,8 @@ def _evaluate_selected_kb_results(
         "limit_for_check": limit_for_check,
         "range_probe_value": range_probe_value,
         "uncertainty_probe_value": uncertainty_probe_value,
+        "uncertainty_reference_value": uncertainty_reference_value,
+        "uncertainty_reference_label": uncertainty_reference_label,
         "uncertainty_gate": uncertainty_gate,
         "source_anomaly": source_anomaly,
         "semantic_ambiguity": semantic_ambiguity,

@@ -1,0 +1,113 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>校准证书智能核验系统架构图</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: "Microsoft YaHei", "PingFang SC", Arial, sans-serif;
+      background: #eef2f7;
+      color: #172033;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 20px; background: #eef2f7; }
+    .toolbar {
+      max-width: 1600px;
+      margin: 0 auto 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+    button, .download {
+      border: 1px solid #c7d0de;
+      border-radius: 9px;
+      padding: 9px 15px;
+      background: #fff;
+      color: #42526a;
+      font: inherit;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button[aria-pressed="true"] {
+      border-color: #2f6bff;
+      background: #2f6bff;
+      color: #fff;
+    }
+    button:focus-visible, .download:focus-visible { outline: 3px solid rgba(47,107,255,.25); outline-offset: 2px; }
+    .hint { color: #637085; font-size: 14px; }
+    .stage {
+      max-width: 1600px;
+      margin: 0 auto;
+      background: #fff;
+      box-shadow: 0 12px 32px rgba(23,32,51,.12);
+    }
+    .slide { display: block; width: 100%; aspect-ratio: 16 / 9; }
+    .slide[hidden] { display: none; }
+    .slide img { display: block; width: 100%; height: 100%; object-fit: contain; }
+    .downloads {
+      max-width: 1600px;
+      margin: 12px auto 0;
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .download { font-size: 14px; }
+    @media (max-width: 700px) {
+      body { padding: 10px; }
+      .toolbar { align-items: flex-start; }
+      .hint { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <div class="tabs" role="group" aria-label="架构图页面">
+      <button type="button" data-page="system" aria-pressed="true">01 总体架构</button>
+      <button type="button" data-page="parameter" aria-pressed="false">02 参数核验</button>
+      <button type="button" data-page="result" aria-pressed="false">03 结果展示</button>
+    </div>
+    <div class="hint">16:9 · 1600×900 · SVG 可直接插入 PowerPoint</div>
+  </div>
+
+  <main class="stage">
+    <section class="slide" data-slide="system" aria-label="总体技术架构图">
+      <img src="architecture-diagrams/01-system-architecture.svg" alt="校准证书智能核验系统总体技术架构图">
+    </section>
+    <section class="slide" data-slide="parameter" aria-label="参数核验内核架构图" hidden>
+      <img src="architecture-diagrams/02-parameter-core.svg" alt="参数核验内核架构图">
+    </section>
+    <section class="slide" data-slide="result" aria-label="最终核验结果展示图" hidden>
+      <img src="architecture-diagrams/03-result-display.svg" alt="最终核验结果展示示意图">
+    </section>
+  </main>
+
+  <div class="downloads" aria-label="下载当前架构图">
+    <a class="download" data-download="system" href="architecture-diagrams/01-system-architecture.svg" download>下载当前 SVG</a>
+    <a class="download" data-download="parameter" href="architecture-diagrams/02-parameter-core.svg" download hidden>下载当前 SVG</a>
+    <a class="download" data-download="result" href="architecture-diagrams/03-result-display.svg" download hidden>下载当前 SVG</a>
+  </div>
+
+  <script>
+    (() => {
+      const buttons = Array.from(document.querySelectorAll('[data-page]'));
+      const slides = Array.from(document.querySelectorAll('[data-slide]'));
+      const downloads = Array.from(document.querySelectorAll('[data-download]'));
+
+      buttons.forEach((button) => {
+        button.addEventListener('click', () => {
+          const page = button.dataset.page;
+          buttons.forEach((item) => item.setAttribute('aria-pressed', String(item === button)));
+          slides.forEach((slide) => { slide.hidden = slide.dataset.slide !== page; });
+          downloads.forEach((link) => { link.hidden = link.dataset.download !== page; });
+        });
+      });
+    })();
+  </script>
+</body>
+</html>

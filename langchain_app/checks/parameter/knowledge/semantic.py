@@ -110,11 +110,32 @@ VOLT_POWER_UNITS = re.compile(VOLT_POWER_UNIT_PATTERN, re.IGNORECASE)
 MOTION_UNITS = re.compile(MOTION_UNIT_PATTERN, re.IGNORECASE)
 LENGTH_UNITS = re.compile(LENGTH_UNIT_PATTERN, re.IGNORECASE)
 _REFERENCE_OSCILLATOR_FIXED_POINTS_HZ = (1e6, 2e6, 5e6, 10e6)
+_MAXIMUM_INPUT_FREQUENCY_OFFSET_TOKENS = (
+    "maximum input frequency offset",
+    "最大输入频差",
+)
 
 
 def _contains_any(text: str, tokens: List[str]) -> bool:
     lowered = (text or "").lower()
     return any(token in lowered for token in tokens)
+
+
+def is_maximum_input_relative_frequency_offset(*texts: Any) -> bool:
+    """Whether a JJF 2197 row is the unitless relative-frequency-offset item.
+
+    JJF 2197 writes ``最大输入频差`` values such as ``1×10⁻⁸`` without
+    Hz.  They are relative frequency offsets (dimensionless coefficients),
+    rather than absolute frequency differences.  Keep this recognition tied
+    to the named metric so generic unitless scientific values remain subject
+    to the ordinary ambiguity safeguards.
+    """
+    combined = " | ".join(_structured_text(text).lower() for text in texts if _structured_text(text))
+    compact = re.sub(r"\s+", "", combined)
+    return (
+        "jjf2197" in compact
+        and _contains_any(combined, list(_MAXIMUM_INPUT_FREQUENCY_OFFSET_TOKENS))
+    )
 
 
 def _extract_frequency_point_hz(text: str) -> Optional[float]:
@@ -251,9 +272,10 @@ def infer_uncertainty_kind(cert_u: str) -> str:
 def norm_code(s: str) -> str:
     """规范化代码"""
     s = (s or "").strip()
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)", s, re.IGNORECASE)
+    m = re.search(r"\b(JJ[GF]|GJB)\s*(?:[（(]\s*([^）)]+?)\s*[）)])?\s*(\d+)", s, re.IGNORECASE)
     if m:
-        return f"{m.group(1).upper()}{m.group(2)}"
+        qualifier = re.sub(r"\s+", "", m.group(2) or "")
+        return f"{m.group(1).upper()}{qualifier}{m.group(3)}"
     return re.sub(r"\s+", "", s).upper()
 
 
@@ -262,9 +284,10 @@ def extract_basis_code(criterion: str) -> Optional[str]:
     if not criterion:
         return None
     s = str(criterion)
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)(?:\s*-\s*\d{4})?\b", s, re.IGNORECASE)
+    m = re.search(r"\b(JJ[GF]|GJB)\s*(?:[（(]\s*([^）)]+?)\s*[）)])?\s*(\d+)(?:\s*-\s*\d{4})?\b", s, re.IGNORECASE)
     if m:
-        return f"{m.group(1).upper()} {m.group(2)}"
+        qualifier = re.sub(r"\s+", "", m.group(2) or "")
+        return f"{m.group(1).upper()}{qualifier} {m.group(3)}"
     return None
 
 
@@ -287,6 +310,9 @@ _SEMANTIC_RULE_PRIORITY = {
     # 通用的 frequency/period accuracy/range，否则 "上升时间" 会被 period_range(300) 抢走。
     "frequency_bandwidth": 430,
     "rise_time": 430,
+    "transmission_delay": 430,
+    "transmission_delay_consistency": 430,
+    "jitter": 430,
     "overshoot": 430,
     "frequency_accuracy": 420,
     "period_accuracy": 420,
@@ -296,6 +322,7 @@ _SEMANTIC_RULE_PRIORITY = {
     "frequency_range": 300,
     "period_range": 300,
     "power_accuracy": 280,
+    "noise_factor": 290,
     "phase_noise": 260,
     "modulation_quality": 260,
     "cnr_consistency": 258,
@@ -961,6 +988,21 @@ def infer_param_semantics(
             },
         )
 
+    if _contains_any(text, PARAMETER_NAME_RULES["noise_factor"]):
+        return ParamSemantic(
+            task_intent="noise_check",
+            primary_quantity="noise_factor",
+            unit_family="voltage_power",
+            condition_axis="frequency_band" if FREQ_UNITS.search(text) else None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
     if _contains_any(text, PARAMETER_NAME_RULES["vswr_accuracy"]):
         return ParamSemantic(
             task_intent="accuracy_check",
@@ -1400,6 +1442,26 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             source=entry,
         )
 
+    # JJF 2197's "最大输入频差" is stated as a unitless scientific
+    # coefficient.  Its KB entry is labelled broadly as "频率", so inspect
+    # the capability-range text before the generic frequency rule below.
+    if is_maximum_input_relative_frequency_offset(
+        entry.get("FILE_CODE"),
+        entry.get("file_code"),
+        entry.get("standard_name"),
+        measured,
+        measure_range_text,
+        context_text,
+    ):
+        return _make_capability(
+            capability_target="frequency_accuracy",
+            primary_quantity="relative_frequency",
+            result_quantity="relative_frequency",
+            condition_axis="relative_frequency_offset",
+            unit_family="ratio",
+            semantic_subtype="maximum_input_frequency_offset",
+        )
+
     if measured_lower in AMBIGUOUS_CRYSTAL_FREQUENCY_MEASURED_ALIASES:
         if is_reference_oscillator_metric:
             return _make_capability(
@@ -1463,12 +1525,57 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             unit_family="unknown",
         )
 
+    if measured_lower in KB_MEASURED_RULES["rise_time"]:
+        return _make_capability(
+            capability_target="rise_time",
+            primary_quantity="time",
+            result_quantity="time",
+            condition_axis=None,
+            unit_family="time",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["transmission_delay"]:
+        return _make_capability(
+            capability_target="transmission_delay",
+            primary_quantity="time",
+            result_quantity="time",
+            condition_axis=None,
+            unit_family="time",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["transmission_delay_consistency"]:
+        return _make_capability(
+            capability_target="transmission_delay_consistency",
+            primary_quantity="time",
+            result_quantity="time",
+            condition_axis=None,
+            unit_family="time",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["jitter"]:
+        return _make_capability(
+            capability_target="jitter",
+            primary_quantity="time",
+            result_quantity="time",
+            condition_axis=None,
+            unit_family="time",
+        )
+
     if measured_lower in KB_MEASURED_RULES["frequency_range"] and is_reference_oscillator_metric:
         return _make_capability(
             capability_target="reference_oscillator",
             primary_quantity="relative_frequency",
             result_quantity="relative_frequency",
             condition_axis=None,
+            unit_family="frequency",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["frequency_accuracy"]:
+        return _make_capability(
+            capability_target="frequency_accuracy",
+            primary_quantity="frequency",
+            result_quantity="frequency_error_or_value",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
             unit_family="frequency",
         )
 
@@ -1531,6 +1638,15 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             source=entry,
         )
 
+    if measured_lower in KB_MEASURED_RULES["noise_factor"]:
+        return _make_capability(
+            capability_target="noise_factor",
+            primary_quantity="noise_factor",
+            result_quantity="noise_factor",
+            condition_axis="frequency_band" if FREQ_UNITS.search(measure_range_text) else None,
+            unit_family="voltage_power",
+        )
+
     if measured_lower in KB_MEASURED_RULES["modulation_quality"]:
         return _make_capability(
             capability_target="modulation_quality",
@@ -1587,18 +1703,24 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
                 condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
                 unit_family="voltage_power",
                 semantic_subtype="power_resolution",
-            )
+        )
         power_context = " ".join(part for part in [measured_lower, context_text] if part)
         power_axis = "frequency_band" if _extract_frequency_band_hz(entry) else None
-        if _contains_any(power_context, ["power deviation", "功率偏差", "偏差", "deviation", "accuracy", "准确度", "误差"]):
+        if _contains_any(power_context, ["power linearity", "功率线性度"]):
             result_quantity = "power_error"
+            semantic_subtype = "power_linearity"
+        elif _contains_any(power_context, ["power deviation", "功率偏差", "偏差", "deviation", "accuracy", "准确度", "误差"]):
+            result_quantity = "power_error"
+            semantic_subtype = "power_error"
         elif _contains_any(
             power_context,
             ["range", "范围", "power range", "功率范围", "power level", "功率电平", "level", "电平"],
         ):
             result_quantity = "power_value"
+            semantic_subtype = "power_range"
         else:
             result_quantity = "power_value"
+            semantic_subtype = "power_range"
         return KbCapability(
             measured=measured,
             capability_target="power_accuracy",
@@ -1606,7 +1728,7 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             result_quantity=result_quantity,
             condition_axis=power_axis,
             uncertainty_kind=infer_uncertainty_kind(u_text),
-            semantic_subtype="power_error" if result_quantity == "power_error" else "power_range",
+            semantic_subtype=semantic_subtype,
             source=entry,
         )
 
@@ -1951,6 +2073,7 @@ def _extract_frequency_band_hz(source: Dict[str, Any]) -> Optional[Tuple[float, 
         single = _parse_frequency_to_hz(candidate)
         if single is not None:
             return single, single
+
     return None
 
 
@@ -2121,6 +2244,11 @@ def _is_count_accuracy_measured_label(measured_lower: str) -> bool:
             "计数准确度",
             "计数精度",
             "count accuracy",
+            "number of receiving channels",
+            "receiving channels",
+            "channel count",
+            "接收通道数",
+            "通道数",
         ],
     )
 
@@ -2191,6 +2319,7 @@ def select_basis_with_audit(
     semantic_target_override: str = "",
     semantic_subtype_hint: str = "",
     candidate_target_preference: str = "",
+    llm_nominated_candidate_ids: Optional[Sequence[str]] = None,
     semantic_whitelist: Optional[Sequence[str]] = None,
     override_note: str = "",
 ) -> SelectionResult:
@@ -2242,6 +2371,7 @@ def select_basis_with_audit(
         param,
         kb_entries,
         candidate_target_preference=candidate_target_preference,
+        llm_nominated_candidate_ids=llm_nominated_candidate_ids or (),
     )
 
     selected_capabilities: List[KbCapability] = []

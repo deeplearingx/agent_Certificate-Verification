@@ -143,6 +143,10 @@ def _summarize_range_check(result: Dict[str, Any]) -> str:
     lowered = reason.lower()
     if not status:
         return ""
+    if _coerce_text(payload.get("calc_type")) == "capability_coverage":
+        return "KB能力范围已覆盖（未将能力范围当作证书允差）"
+    if _coerce_text(payload.get("calc_type")) == "capability_coverage_gap":
+        return "KB能力范围未覆盖（证书测量点超出已选同规程 KB 能力范围）"
     if "skip" in lowered:
         return "范围信息不足，已跳过"
 
@@ -210,6 +214,8 @@ def _summarize_uncertainty_check(result: Dict[str, Any]) -> str:
     reason = _coerce_text(payload.get("reason")).lower()
     if not status:
         return ""
+    if _coerce_text(payload.get("comparison_mode")) == "sampling_time_kb_gap":
+        return "KB未给出与当前取样时间对应的CMC，需人工确认"
     if "skip compare" in reason or "skipped" in reason:
         return "不确定度按规则跳过比较"
     if "not directly comparable" in reason or "需人工核验" in reason:
@@ -250,6 +256,8 @@ def _summarize_check_result(label: str, result: Optional[Dict[str, Any]]) -> str
 def _summarize_source_anomaly(source_anomaly: Dict[str, Any]) -> str:
     if not dict(source_anomaly or {}).get("detected"):
         return ""
+    if _coerce_text(dict(source_anomaly or {}).get("severity")).upper() == "REVIEW":
+        return _coerce_text(dict(source_anomaly or {}).get("reason")) or "证书源字段存在歧义，需人工确认"
     return "证书源数据前后不一致，需人工确认"
 
 
@@ -321,6 +329,11 @@ def _classify_review_reason(reason: str) -> str:
         for token in (
             "kb无对应参数",
             "kb未覆盖",
+            "kb能力范围未覆盖",
+            "超出已选同规程 kb 能力范围",
+            "未找到可覆盖能力项",
+            "kb未给出与当前取样时间对应的cmc",
+            "kb不确定度仅给出总区间",
             "知识库中找不到",
             "same basis missing kb subtype",
             "no candidates for basis code",
@@ -359,6 +372,11 @@ def _render_summary_lines(
         f"- **通过(PASS)**: {summary['pass']} 个测量点",
         f"- **失败(FAIL)**: {summary['fail']} 个测量点",
     ]
+    policy_pass = int(summary.get("policy_pass", 0) or 0)
+    if policy_pass > 0:
+        lines.append(
+            f"- **策略放行(PASS)**: {policy_pass} 个测量点（未执行 KB 数值比对）"
+        )
     if summary["review"] > 0:
         lines.append(f"- **需人工复核(REVIEW)**: {summary['review']} 个测量点")
     if summary["error"] > 0:
@@ -474,12 +492,31 @@ def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
         "semantic_review": 0,
         "other_review": 0,
         "real_fail": 0,
+        "policy_pass": 0,
     }
     for row in rows:
         status = _coerce_text(row.status).upper()
-        note = row.reason or ""
+        # Some batch adapters keep the human-readable business-rule reason
+        # only in ``raw_row['说明']`` while ``row.reason`` contains the
+        # compact evaluation summary.  Use both so policy PASS counts are
+        # visible in the final report instead of silently becoming zero.
+        note = row.reason or _coerce_text(row.raw_row.get("说明"))
         if status == "PASS":
             summary["pass"] += 1
+            record = _row_evaluation_record(row)
+            semantic_target = _coerce_text(
+                getattr(record, "semantic_target", "") if record is not None else ""
+            ).lower()
+            policy_target = semantic_target == "input_sensitivity" or (
+                "输入灵敏度" in _coerce_text(row.param_name)
+                or "trigger sensitivity" in _coerce_text(row.param_name).lower()
+            )
+            if (
+                "按输入灵敏度特殊规则" in note
+                or "输入灵敏度类参数仅检查文本是否存在乱码" in note
+                or policy_target
+            ):
+                summary["policy_pass"] += 1
         elif status == "FAIL":
             summary["fail"] += 1
             summary["real_fail"] += 1

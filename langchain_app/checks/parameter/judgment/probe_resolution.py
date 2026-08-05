@@ -305,6 +305,11 @@ def _resolve_range_probe_value(
         return measure_probe
     if selected_kb.capability_target == "period_range":
         return reference_probe or measure_probe
+    # For count accuracy, both table layouts are valid: one exposes an
+    # indicated count and the other only reference/nominal count.  The
+    # reference count is the calibration point in either case.
+    if selected_kb.capability_target == "count_accuracy":
+        return reference_probe or measure_probe
     if param is not None:
         contract = _get_parameter_contract(param)
         effective_subtype = _resolve_effective_probe_subtype(

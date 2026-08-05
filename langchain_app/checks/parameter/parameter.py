@@ -13,6 +13,7 @@ import hashlib
 import math
 import importlib
 import logging
+import sys
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +25,7 @@ from threading import Lock
 from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.core.llm_client import describe_llm_exception
+from langchain_app.retrieval.types import DiagnosticCode
 from .parsing import parser_core as _parser_core_module
 from .parsing import parser_domain as _parser_domain_module
 from .knowledge import retrieval as _retrieval_module
@@ -73,7 +75,6 @@ from .knowledge.retrieval import (
     filter_kb_entries,
     parse_kb_entry,
 )
-from langchain_app.retrieval.cnas import search_calibration_by_criterion as cnas_search_by_criterion
 from .knowledge.semantic import (
     infer_param_semantics,
     KbCapability,
@@ -131,6 +132,25 @@ from .foundation.param_access import (
     _normalize_point_value,
     _is_point_only_value,
 )
+
+
+def _console_safe_text(value: Any, *, encoding: Optional[str] = None) -> str:
+    """Return text that can be written to the active Windows console safely.
+
+    Parameter KB entries may legitimately include Unicode superscript exponents
+    (for example ``10⁻¹¹``).  A GBK console cannot encode those glyphs; logging
+    must never abort the verification after the KB has already been selected.
+    """
+
+    text = str(value)
+    target_encoding = encoding or getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(target_encoding)
+    except UnicodeEncodeError:
+        return text.encode(target_encoding, errors="backslashreplace").decode(target_encoding)
+    except LookupError:
+        return text
+    return text
 # 输入灵敏度业务 override 仍在主流程内联调用；其余 input_sensitivity 规则已由
 # rule_sets.semantic_rules 派发，无需在此导入。
 from .rule_sets.input_sensitivity_rules import (
@@ -230,6 +250,9 @@ from .foundation.param_types import (
 )
 from .judgment.evaluation import (
     _evaluate_reference_measure_error_consistency,
+    _evaluate_nominal_reference_error_consistency,
+    _evaluate_warmup_heading_nominal_frequency_consistency,
+    _relative_frequency_cert_u_for_comparison,
     _evaluate_selected_kb_results,
     _resolve_selected_kb_status,
     _normalize_merge_token,
@@ -449,12 +472,39 @@ def _build_param_check_version_stamp() -> str:
     return f"langchain_app/checks/parameter bundle | files={len(paths)} | latest_mtime={mtime} | sha1={digest.hexdigest()[:10]}"
 
 
+def _resolve_cnas_scope(response: Any, basis_code_norm: str) -> tuple[str, str]:
+    """Classify CNAS scope without confusing an unavailable KB with out-of-scope.
+
+    Returns ``(state, note)`` where state is one of ``in_scope``,
+    ``out_of_scope`` or ``unknown``.  Only an ``OK`` retrieval with no same-basis
+    hit can prove that a criterion is out of scope.  Empty collections and
+    retrieval diagnostics must continue to the parameter-KB path, which will
+    render a traceable REVIEW rather than silently skipping the certificate.
+    """
+    diagnostic = getattr(response, "diagnostic", None)
+    code = getattr(diagnostic, "code", None)
+    if code is not DiagnosticCode.OK:
+        code_value = getattr(code, "value", str(code or "UNKNOWN"))
+        message = str(getattr(diagnostic, "message", "") or "")
+        return "unknown", f"CNAS 适用范围无法确认 [{code_value}]: {message}".strip()
+
+    for hit in response:
+        metadata = getattr(hit, "metadata", {}) or {}
+        hit_basis = extract_basis_code(
+            str(metadata.get("校准依据", "") or metadata.get("file_code", "") or "")
+        )
+        if hit_basis and norm_code(hit_basis) == basis_code_norm:
+            return "in_scope", ""
+    return "out_of_scope", "CNAS 检索正常，但未找到同一规程号的能力记录"
+
+
 def check_parameters(
     json_file: str,
     cfg: Optional[AppConfig] = None,
     stop_event=None,
     embedder_obj=None,
     llm_client: Optional[LLMClient] = None,
+    pdf_category: str = "",
 ) -> str:
     """
     参数与不确定度核验主入口（与原始函数兼容）
@@ -464,6 +514,7 @@ def check_parameters(
         cfg: 配置对象
         stop_event: 停止事件
         embedder_obj: 嵌入模型对象
+        pdf_category: PDF 所属分类目录；批量流程中用于覆盖受损元数据的路由
 
     Returns:
         核验报告（Markdown 格式）
@@ -544,6 +595,7 @@ def check_parameters(
     overview_rule_context = resolve_parameter_rule_context(
         instrument_name=instrument_name,
         criterion=" ".join(_coerce_text(item) for item in criteria_list),
+        pdf_category=pdf_category,
     )
 
     report_lines = [
@@ -665,6 +717,7 @@ def check_parameters(
         rule_context = resolve_parameter_rule_context(
             instrument_name=instrument_name,
             criterion=criterion,
+            pdf_category=pdf_category,
         )
 
         try:
@@ -723,22 +776,24 @@ def check_parameters(
 
         if basis_code_norm:
             # ── CNAS 规程范围预检 ──
-            # 只处理 CNAS 库中有的规程编号；不在 CNAS 范围内的规程不属于本部门认可范围，跳过。
-            _cnas_in_scope = False
+            # 只有在 CNAS 检索正常且明确无同规程记录时，才可判定非本部门范围。
+            # 空集合、索引异常或降级检索均不能证明“非本部门负责”。
+            _cnas_scope_state = "unknown"
+            _cnas_scope_note = "CNAS 适用范围未查询"
             try:
-                _cnas_resp = cnas_search_by_criterion(criterion, cfg, k=1)
-                if _cnas_resp.diagnostic.is_ok:
-                    for _hit in _cnas_resp:
-                        _hit_basis = extract_basis_code(
-                            str(_hit.metadata.get("校准依据", "") or _hit.metadata.get("file_code", "") or "")
-                        )
-                        if _hit_basis and norm_code(_hit_basis) == basis_code_norm:
-                            _cnas_in_scope = True
-                            break
-            except Exception:
-                pass  # CNAS 检索异常不阻断主流程，继续走 KB 检索
+                # CNAS 检索依赖向量库；保持该可选依赖在运行期加载，
+                # 使解析、纯规则和 fixture 测试不需要初始化 chromadb。
+                from langchain_app.retrieval.cnas import search_calibration_by_criterion
 
-            if not _cnas_in_scope:
+                _cnas_resp = search_calibration_by_criterion(criterion, cfg, k=1)
+                _cnas_scope_state, _cnas_scope_note = _resolve_cnas_scope(
+                    _cnas_resp,
+                    basis_code_norm,
+                )
+            except Exception as exc:
+                _cnas_scope_note = f"CNAS 适用范围预检异常: {exc}"
+
+            if _cnas_scope_state == "out_of_scope":
                 # 规程不在 CNAS 认可范围内 → 跳过核验，仅做说明
                 skip_note = (
                     f"规程 {basis_code} 不在 CNAS 认可范围（非本部门负责），跳过参数核验"
@@ -764,6 +819,9 @@ def check_parameters(
                 )
                 basis_preview_sections.append("\n".join(_render_basis_preview_section(criterion, results_map)))
                 continue
+
+            if _cnas_scope_state == "unknown":
+                print(f"  [复核] {_cnas_scope_note}；继续检查参数知识库覆盖情况")
 
             # ── 参数知识库同依据条目匹配 ──
             def _entry_basis_candidates(item: Dict[str, Any]) -> List[str]:
@@ -791,9 +849,14 @@ def check_parameters(
                             kb_items_same_basis.append(it)
 
             if not kb_items_same_basis:
+                scope_context = (
+                    "该规程在 CNAS 认可范围内但参数 KB 未覆盖"
+                    if _cnas_scope_state == "in_scope"
+                    else f"{_cnas_scope_note}；参数 KB 也未返回同规程条目"
+                )
                 reason = (
                     f"知识库中找不到与规程 {basis_code} 一致的条目，"
-                    "因此该依据下全部参数按 REVIEW 处理（KB 缺项）"
+                    f"因此该依据下全部参数按 REVIEW 处理（{scope_context}）"
                 )
                 criterion_rows.extend(
                     _build_review_rows_for_params(all_cert_params, basis_code=criterion, reason=reason)
@@ -802,7 +865,7 @@ def check_parameters(
                     "### [REVIEW] KB 缺项\n"
                     f"- 证书依据: {criterion}\n"
                     f"- 提取规程代号: {basis_code}\n"
-                    f"- 结果: 知识库中找不到与该规程一致的条目，该规程在 CNAS 认可范围内但参数 KB 未覆盖，"
+                    f"- 结果: 知识库中找不到与该规程一致的条目，{scope_context}，"
                     "跳过核验并返回 REVIEW/kb_coverage_gap。\n"
                     f"- 处理建议: 请补充/导入 {basis_code} 对应的 KB 条目后再核验。"
                 )
@@ -860,7 +923,7 @@ def check_parameters(
                 rng = item.get('measure_range_text', '-')
                 if len(rng) > 50:
                     rng = rng[:47] + "..."
-                print(f"  {i:02d}. [{std}] {measured} | 范围: {rng}")
+                print(_console_safe_text(f"  {i:02d}. [{std}] {measured} | 范围: {rng}"))
             if len(kb_items) > preview_count:
                 print(f"  ... 其余 {len(kb_items) - preview_count} 条未在控制台展开，但已纳入后续核验。")
             print("=" * 60 + "\n")
@@ -891,7 +954,8 @@ def check_parameters(
             print(f"[警告] 自动优化线程数：从 {cfg.max_workers} 减少到 5，避免API限流")
 
         print(f"[启动] 启动并发处理: 共 {total_batches} 个批次，线程数: {max_w}")
-        print(f"📊 参数分组: {list(param_groups.keys())}")
+        # Windows 控制台可能仍使用 GBK，日志保持 ASCII/中文以避免 emoji 导致核验中断。
+        print(f"参数分组: {list(param_groups.keys())}")
 
         batch_start_time = [time.time() for _ in range(total_batches + 1)]
         batch_rows_map: Dict[int, List[ParamCheckRow]] = {}

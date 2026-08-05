@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import sys
 import types
+import json
 from pathlib import Path
 
 from langchain_app.services.parsing import pdf_to_md_first_step
@@ -54,7 +55,6 @@ def test_apply_default_windows_ai_cache_env_sets_expected_dirs(tmp_path, monkeyp
         "HF_HOME",
         "HF_HUB_CACHE",
         "HUGGINGFACE_HUB_CACHE",
-        "TRANSFORMERS_CACHE",
         "MODELSCOPE_CACHE",
         "MODELSCOPE_HOME",
         "TORCH_HOME",
@@ -63,6 +63,10 @@ def test_apply_default_windows_ai_cache_env_sets_expected_dirs(tmp_path, monkeyp
         "TMP",
         "TEMP",
         "DOC_VERIFICATION_MINERU_TMP_DIR",
+        "KMP_DUPLICATE_LIB_OK",
+        "OMP_NUM_THREADS",
+        "MKL_NUM_THREADS",
+        "TORCH_COMPILE_DISABLE",
     ):
         monkeypatch.delenv(env_name, raising=False)
 
@@ -74,11 +78,42 @@ def test_apply_default_windows_ai_cache_env_sets_expected_dirs(tmp_path, monkeyp
     assert os.environ["TORCH_HOME"] == str(root / "torch")
     assert os.environ["TMP"] == str(root / "temp")
     assert os.environ["DOC_VERIFICATION_MINERU_TMP_DIR"] == str(root / "mineru_output")
+    assert os.environ["KMP_DUPLICATE_LIB_OK"] == "TRUE"
+    assert os.environ["OMP_NUM_THREADS"] == "1"
+    assert os.environ["MKL_NUM_THREADS"] == "1"
+    assert os.environ["TORCH_COMPILE_DISABLE"] == "1"
+    assert "TRANSFORMERS_CACHE" not in os.environ
     assert (root / "hf").is_dir()
     assert (root / "modelscope").is_dir()
     assert (root / "torch").is_dir()
     assert (root / "temp").is_dir()
     assert (root / "mineru_output").is_dir()
+
+
+def test_apply_default_windows_ai_cache_env_prefers_complete_local_mineru_vlm(tmp_path, monkeypatch):
+    from langchain_app.utils import runtime_cache
+
+    root = tmp_path / "ai_cache"
+    model_dir = root / "modelscope" / "models" / "OpenDataLab" / "MinerU2___5-2509-1___2B"
+    model_dir.mkdir(parents=True)
+    (model_dir / "model.safetensors").write_bytes(b"weights")
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    pipeline_dir = root / "modelscope" / "models" / "OpenDataLab" / "PDF-Extract-Kit-1___0"
+    (pipeline_dir / "models" / "OCR" / "paddleocr_torch").mkdir(parents=True)
+
+    monkeypatch.setattr(runtime_cache.sys, "platform", "win32")
+    monkeypatch.setenv("AI_CACHE_ROOT", str(root))
+    monkeypatch.delenv("MINERU_MODEL_SOURCE", raising=False)
+    monkeypatch.delenv("MINERU_TOOLS_CONFIG_JSON", raising=False)
+
+    runtime_cache.apply_default_windows_ai_cache_env()
+
+    config_path = root / "mineru.local.json"
+    config_payload = json.loads(config_path.read_text(encoding="utf-8"))
+    assert os.environ["MINERU_MODEL_SOURCE"] == "local"
+    assert os.environ["MINERU_TOOLS_CONFIG_JSON"] == str(config_path)
+    assert config_payload["models-dir"]["vlm"] == str(model_dir)
+    assert config_payload["models-dir"]["pipeline"] == str(pipeline_dir)
 
 
 def test_pdf_to_md_first_step_uses_windows_ai_cache_mineru_tmp_dir(tmp_path, monkeypatch):

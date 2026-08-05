@@ -15,6 +15,7 @@ from ..parsing.parser_domain import (
     _parse_frequency_range,
     _parse_frequency_to_hz,
     _parse_range_to_base_units,
+    _parse_value_to_base_unit,
 )
 from .rules import REFERENCE_OSCILLATOR_OBJECT_TOKENS, STRUCTURED_PREFILTER_TARGETS
 from .semantic import (
@@ -23,6 +24,7 @@ from .semantic import (
     build_semantic_from_target_hint,
     infer_kb_capability,
     infer_param_semantics,
+    is_maximum_input_relative_frequency_offset,
 )
 
 
@@ -380,6 +382,50 @@ def _target_allowed(target: str, semantic_whitelist: Tuple[str, ...]) -> bool:
     return not semantic_whitelist or normalized in semantic_whitelist
 
 
+def _shared_pulse_edge_time_target(section_label: str, param_name: str) -> str:
+    """Return the canonical target for JJF-style pulse fall-time headings.
+
+    Historical cached JSON can contain ``period_range`` because its parser did
+    not yet recognise the fall-time header.  The certificate heading itself is
+    unambiguous and JJF 1902 exposes a shared rise/fall-time capability, so it
+    is safe to correct this narrow stale-contract conflict at selection time.
+    """
+
+    text = " ".join(_coerce_text(value).lower() for value in (section_label, param_name) if _coerce_text(value))
+    if _contains_any(text, ("pulse fall time", "falling time", "脉冲下降时间", "下降时间")):
+        return "rise_time"
+    return ""
+
+
+def _gnss_signal_relative_frequency_target(section_label: str, param_name: str, point_blob: str) -> str:
+    """Route GNSS carrier relative-frequency rows to carrier frequency CMC.
+
+    A reference oscillator's relative-frequency test and a GNSS signal's
+    carrier relative-frequency deviation use the same wording but not the
+    same calibration object.  The latter is identifiable from the actual
+    constellation point labels and must compare with the same-basis carrier
+    frequency capability, not an oscillator capability.
+    """
+    text = " ".join(
+        _coerce_text(value).lower() for value in (section_label, param_name, point_blob) if _coerce_text(value)
+    )
+    has_relative_frequency = _contains_any(text, ("relative frequency deviation", "相对频率偏差"))
+    has_constellation_point = _contains_any(text, ("bds-", "gps-", "glonass-", "galileo-"))
+    return "frequency_accuracy" if has_relative_frequency and has_constellation_point else ""
+
+
+def _noise_factor_target(section_label: str, param_name: str) -> str:
+    """Correct stale contracts that classify noise factor as power accuracy.
+
+    Noise factor is a dimensionless dB ratio.  Its name is explicit enough to
+    override the historical broad power rule, but only when the active
+    instrument profile permits the dedicated ``noise_factor`` target.
+    """
+
+    text = " ".join(_coerce_text(value).lower() for value in (section_label, param_name) if _coerce_text(value))
+    return "noise_factor" if _contains_any(text, ("noise factor", "noise figure", "噪声系数")) else ""
+
+
 def _select_param_semantic(
     *,
     param_name: str,
@@ -400,6 +446,37 @@ def _select_param_semantic(
     parser_target = parser_section_hint or parser_section_rule
     contract_target = _coerce_text(parameter_contract.get("semantic_target")).lower()
     contract_confidence = float(parameter_contract.get("confidence") or 0.0)
+    section_override_target = _shared_pulse_edge_time_target(section_label, param_name)
+    if not section_override_target:
+        section_override_target = _gnss_signal_relative_frequency_target(section_label, param_name, point_blob)
+    if not section_override_target:
+        section_override_target = _noise_factor_target(section_label, param_name)
+    if section_override_target and _target_allowed(section_override_target, allowed_targets):
+        hinted_semantic = build_semantic_from_target_hint(
+            semantic_target=section_override_target,
+            section_label=section_label or param_name,
+            point_text=point_blob,
+            cert_u=cert_u,
+            structured_fields=structured_fields,
+            parameter_contract=parameter_contract,
+            hint_confidence=max(contract_confidence, 0.9),
+            hint_alias=section_override_target,
+        )
+        if hinted_semantic is not None:
+            return replace(
+                hinted_semantic,
+                features={
+                    **hinted_semantic.features,
+                    "semantic_source": "section_override",
+                    "canonical_semantic_target": section_override_target,
+                    "contract_target_accepted": False,
+                    "parser_hint_accepted": False,
+                    "parser_hint_target": parser_target,
+                    "parser_hint_alias": hint_alias,
+                    "parser_hint_confidence": float(hint_confidence or 0.0),
+                    "stale_contract_target": contract_target,
+                },
+            )
     if contract_target and contract_target != "unknown" and _target_allowed(contract_target, allowed_targets):
         hinted_semantic = build_semantic_from_target_hint(
             semantic_target=contract_target,
@@ -519,6 +596,7 @@ def normalize_cert_point(
     ]
     point_blob = " ".join(part for part in point_blob_parts if part).strip()
     structured_fields = {
+        "nominal_value": _coerce_text(contract.get("nominal_value")),
         "measure_value": measure_value,
         "reference_value": reference_value,
         "error_value": error_value,
@@ -536,6 +614,22 @@ def normalize_cert_point(
         parser_meta=parser_meta,
         semantic_whitelist=allowed_targets,
     )
+    is_relative_frequency_offset = is_maximum_input_relative_frequency_offset(
+        basis_code,
+        section_label,
+        param_name,
+        point_blob,
+    )
+    if is_relative_frequency_offset:
+        # The confirmed JJF 2197 convention is a dimensionless relative
+        # frequency offset.  This changes neither the source value nor the
+        # semantic target; it only provides the correct matching axis/unit.
+        param_semantic = replace(
+            param_semantic,
+            primary_quantity="relative_frequency",
+            unit_family="ratio",
+            condition_axis="relative_frequency_offset",
+        )
     section_group = _infer_section_group(section_label, param_name)
 
     freq_axis = None
@@ -566,7 +660,10 @@ def normalize_cert_point(
 
     axis_family: Optional[str] = None
     axis_value: Optional[float] = None
-    if section_group == "time_base" and freq_axis is not None:
+    if is_relative_frequency_offset:
+        axis_family = "relative_frequency_offset"
+        axis_value, _ = parse_value_with_unit(contract_condition_value or point_value, keep_sign=True)
+    elif section_group == "time_base" and freq_axis is not None:
         axis_family = "frequency_band"
         axis_value = freq_axis
     elif param_semantic.task_intent == "reference_check" and freq_axis is not None:
@@ -601,10 +698,27 @@ def normalize_cert_point(
         axis_value = time_axis
 
     contract_target = _coerce_text(contract.get("semantic_target")).lower()
-    accepted_contract_target = contract_target if _target_allowed(contract_target, allowed_targets) else ""
+    # A narrow section-level correction (currently shared pulse fall-time)
+    # takes precedence over stale cached contract targets.
+    semantic_source = _coerce_text(param_semantic.features.get("semantic_source"))
+    accepted_contract_target = (
+        contract_target
+        if semantic_source != "section_override" and _target_allowed(contract_target, allowed_targets)
+        else ""
+    )
     semantic_target = accepted_contract_target or _derive_semantic_target(param_semantic, section_group, axis_family, point_blob)
     normalization_notes: List[str] = list(param_semantic.features.get("normalization_notes", ()) or ())
     required_fields_ok = bool(param_semantic.features.get("required_fields_ok", semantic_target != "unknown"))
+    if is_relative_frequency_offset:
+        # JJF 2197 uses the explicit three-column layout: set value, maximum
+        # input frequency offset, and U.  It intentionally has neither a
+        # reference-value nor an error-value column.
+        required_fields_ok = bool(contract_condition_value and measure_value and cert_u)
+        normalization_notes = [
+            note
+            for note in normalization_notes
+            if "missing required fields" not in note and "column requirements not satisfied" not in note
+        ]
     if not _target_allowed(semantic_target, allowed_targets):
         normalization_notes.append(f"semantic target not allowed by instrument rule set: {semantic_target}")
         semantic_target = "unknown"
@@ -667,7 +781,39 @@ def _normalize_candidate_band(capability: KbCapability) -> Tuple[str, Optional[f
                 deduped = tuple(sorted({float(point) for point in points}))
                 return "discrete", None, None, deduped
             parsed = _parse_frequency_range(text)
+            # CNAS entries frequently use full-width Chinese parentheses, for
+            # example ``（0～100）Hz``.  The domain frequency parser does not
+            # recognize that wrapper, while the generic range parser does and
+            # still normalizes MHz/kHz to Hz.  Do not fall through to ``raw``
+            # text, where the first numeric token is often the U value.
+            if parsed is None and re.search(r"(?:hz|khz|mhz|ghz|thz)\b", text, re.IGNORECASE):
+                parsed = parse_range_limit(text)
             if parsed:
+                lower, upper = parsed
+                if lower is not None and upper is not None:
+                    return "range", min(lower, upper), max(lower, upper), tuple()
+
+    # Carrier-frequency deviation uses a frequency-valued *result* range
+    # (for example ``（0～100）Hz``), not a carrier-frequency condition axis.
+    # Keep its condition_axis unset, but still normalize the result range so
+    # range verification cannot fall through to the U value in raw text.
+    if (
+        capability.capability_target == "frequency_accuracy"
+        and capability.semantic_subtype == "carrier_frequency_error"
+    ):
+        for text in texts:
+            if not re.search(r"(?:hz|khz|mhz|ghz|thz)\b", text, re.IGNORECASE):
+                continue
+            parsed = parse_range_limit(text)
+            if parsed:
+                lower, upper = parsed
+                if lower is not None and upper is not None:
+                    return "range", min(lower, upper), max(lower, upper), tuple()
+
+    if capability.condition_axis == "relative_frequency_offset":
+        for text in texts:
+            parsed = parse_range_limit(text)
+            if parsed is not None:
                 lower, upper = parsed
                 if lower is not None and upper is not None:
                     return "range", min(lower, upper), max(lower, upper), tuple()
@@ -745,13 +891,30 @@ def normalize_kb_candidate(entry: Dict[str, Any]) -> NormalizedKbCandidate:
     )
 
 
+_CAPABILITY_SCOPE_TARGETS = {
+    "power_accuracy",
+    "noise_factor",
+    "rise_time",
+    "transmission_delay",
+    "transmission_delay_consistency",
+    "jitter",
+}
+
+
 def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
     if candidate.unit_family and candidate.unit_family != "unknown":
         return candidate.unit_family
     target = candidate.capability_target
     if target in {"frequency_accuracy", "frequency_range", "reference_oscillator"}:
         return "frequency"
-    if target in {"period_accuracy", "period_range"}:
+    if target in {
+        "period_accuracy",
+        "period_range",
+        "rise_time",
+        "transmission_delay",
+        "transmission_delay_consistency",
+        "jitter",
+    }:
         return "time"
     if target == "count_accuracy":
         return "count"
@@ -778,6 +941,7 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
         "input_sensitivity",
         "power_accuracy",
         "phase_noise",
+        "noise_factor",
         "modulation_quality",
         "spectral_purity",
         "vswr_accuracy",
@@ -786,6 +950,80 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
     }:
         return "voltage_power"
     return "unknown"
+
+
+def _primary_decibel_unit(text: str) -> str:
+    """Return the physical dB unit token used by a value/range, if present.
+
+    A bare dB is a ratio, while dBm/dBW/dBc carry distinct physical meanings.
+    They cannot be exchanged merely because an LLM found a similar parameter
+    name.  This guard is intentionally narrow: non-dB quantities continue to
+    use the regular dimensional checks below.
+    """
+    match = re.search(r"(?<![a-z])db(?:m|w|c)?(?![a-z])", _coerce_text(text).lower())
+    return match.group(0) if match else ""
+
+
+def _llm_nominated_units_are_compatible(
+    cert_point: NormalizedCertPoint,
+    candidate: NormalizedKbCandidate,
+) -> Tuple[bool, str]:
+    cert_unit = _primary_decibel_unit(" ".join([cert_point.measure_value, cert_point.reference_value]))
+    candidate_unit = _primary_decibel_unit(
+        _coerce_text(candidate.source.get("measure_range_text") or candidate.source.get("measure_range"))
+    )
+    if cert_unit and candidate_unit and cert_unit != candidate_unit:
+        return False, f"LLM nomination rejected: primary unit mismatch cert={cert_unit}, kb={candidate_unit}"
+    return True, ""
+
+
+def _capability_scope_unit_type(candidate: NormalizedKbCandidate) -> str:
+    """Return the parser-domain unit type for CMC range matching."""
+    if candidate.capability_target == "noise_factor":
+        return "ratio_db"
+    if _candidate_unit_family(candidate) == "time":
+        return "time"
+    if _candidate_unit_family(candidate) != "voltage_power":
+        return ""
+    source_text = " ".join(
+        _coerce_text(candidate.source.get(key))
+        for key in ("measure_range_text", "measure_range", "measured")
+    ).lower()
+    if "dbm" in source_text:
+        return "dbm"
+    if re.search(r"(?:dbw|mw|uw|µw|μw|\bw\b)", source_text):
+        return "power"
+    return "voltage"
+
+
+def _measurement_is_in_capability_scope(
+    cert_point: NormalizedCertPoint,
+    candidate: NormalizedKbCandidate,
+) -> Tuple[Optional[bool], str]:
+    """Check CMC coverage without treating the CMC band as an acceptance limit.
+
+    ``measure_range_text`` in the CNAS KB states the laboratory capability
+    scope.  It is an eligibility condition for selecting a KB entry, whereas a
+    certificate's ``limit_value`` is the actual acceptance criterion.
+    """
+    if candidate.capability_target not in _CAPABILITY_SCOPE_TARGETS:
+        return None, "not a capability-scope target"
+    measure_range = _coerce_text(candidate.source.get("measure_range_text") or candidate.source.get("measure_range"))
+    unit_type = _capability_scope_unit_type(candidate)
+    if not measure_range or not unit_type or not cert_point.measure_value:
+        return None, "capability scope cannot be normalized"
+    bounds = _parse_range_to_base_units(measure_range, unit_type)
+    measurement = _parse_value_to_base_unit(cert_point.measure_value, unit_type)
+    if bounds is None or measurement is None:
+        return None, "capability scope cannot be normalized"
+    lower, upper = bounds
+    if lower is None or upper is None:
+        return None, "capability scope lacks finite bounds"
+    lower, upper = min(lower, upper), max(lower, upper)
+    tolerance = max(abs(upper - lower) * 1e-12, 1e-15)
+    in_scope = lower - tolerance <= measurement <= upper + tolerance
+    coverage = f"[{lower:.12g}, {upper:.12g}]"
+    return in_scope, (f"capability scope contains {coverage}" if in_scope else f"capability scope excludes {coverage}")
 
 
 def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSemantic) -> List[str]:
@@ -798,6 +1036,8 @@ def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSe
         return ["count_accuracy"]
     if cert_point.semantic_target == "phase_noise":
         return ["phase_noise"]
+    if cert_point.semantic_target == "noise_factor":
+        return ["noise_factor"]
     if cert_point.semantic_target == "modulation_quality":
         return ["modulation_quality"]
     if cert_point.semantic_target == "vswr_accuracy":
@@ -812,6 +1052,19 @@ def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSe
         return ["spectral_purity"]
     if cert_point.semantic_target == "power_accuracy":
         return ["power_accuracy"]
+    if cert_point.semantic_target == "frequency_range":
+        title_text = " ".join(
+            _coerce_text(value)
+            for value in (cert_point.section_label, cert_point.param_name)
+        ).lower()
+        # A certificate headed explicitly as frequency *measurement* range
+        # may be supported by a same-basis CNAS item written only as
+        # "频率 + frequency band + Urel".  That item is classified as
+        # frequency_accuracy so its Urel can be compared, but it is not a
+        # generic bandwidth fallback.
+        if _contains_any(title_text, ("frequency measurement", "频率测量")):
+            return ["frequency_range", "frequency_accuracy"]
+        return ["frequency_range"]
     if cert_point.semantic_target == "period_accuracy" and not base_targets:
         return ["period_accuracy", "period_range"]
     if cert_point.semantic_target == "count_accuracy" and not base_targets:
@@ -863,6 +1116,34 @@ def _period_accuracy_candidate_priority(
     else:
         measured_rank = 2
     return target_rank, measured_rank
+
+
+def _candidate_label_match_priority(
+    cert_point: NormalizedCertPoint,
+    candidate: NormalizedKbCandidate,
+) -> int:
+    """Prefer an explicit same-name capability over a broad family fallback.
+
+    Time-interval KBs often expose several items with the same time range but
+    materially different functions (continuous pulse cycle, pulse width,
+    delay, etc.).  Target-family equality alone cannot distinguish them.  A
+    sufficiently specific KB measured label contained in the certificate
+    section/name is deterministic evidence of the intended capability.
+    """
+
+    candidate_label = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", _coerce_text(candidate.measured).lower())
+    if len(candidate_label) < 4:
+        return 1
+    certificate_label = re.sub(
+        r"[^a-z0-9\u4e00-\u9fff]+",
+        "",
+        " ".join(
+            _coerce_text(value)
+            for value in (cert_point.section_label, cert_point.param_name)
+            if _coerce_text(value)
+        ).lower(),
+    )
+    return 0 if candidate_label and candidate_label in certificate_label else 1
 
 
 def _axis_match_score(
@@ -1168,6 +1449,7 @@ def _reference_metric_matches(cert_point: NormalizedCertPoint, candidate: Normal
 def _same_basis_gap_rationale(
     cert_point: NormalizedCertPoint,
     basis_candidates: List[NormalizedKbCandidate],
+    candidate_reasons: Optional[Dict[str, str]] = None,
 ) -> str:
     semantic_target = _coerce_text(cert_point.semantic_target)
     semantic_subtype = _coerce_text(cert_point.semantic_subtype)
@@ -1183,6 +1465,11 @@ def _same_basis_gap_rationale(
         ]
         if same_target_candidates and not any(candidate.semantic_subtype == semantic_subtype for candidate in same_target_candidates):
             return "same basis missing kb subtype: power_dynamic_range"
+    if any(
+        "capability scope excludes" in reason
+        for reason in (candidate_reasons or {}).values()
+    ):
+        return "KB能力范围未覆盖（同规程候选能力范围不包含证书测量值）"
     return "same basis but no compatible candidate"
 
 
@@ -1192,6 +1479,7 @@ def select_kb_candidates(
     kb_entries: List[Dict[str, Any]],
     *,
     candidate_target_preference: str = "",
+    llm_nominated_candidate_ids: Sequence[str] = (),
 ) -> SelectorOutcome:
     target_set = _merge_candidate_target_preference(
         semantic_target=cert_point.semantic_target,
@@ -1257,10 +1545,37 @@ def select_kb_candidates(
     filtered_candidates: List[NormalizedKbCandidate] = []
     cert_subtype = _coerce_text(cert_point.semantic_subtype or param_semantic.semantic_subtype)
     target_preference = _coerce_text(candidate_target_preference)
+    # Planner 的候选 ID 已经过同依据约束、结构化 LLM 输出校验；这里只允许它
+    # 修复 KB 条目尚未建模 capability_target 时的“unknown”元数据缺口。不能借此
+    # 放过任何已知的跨目标候选，也不能绕过后续的单位、指标和能力范围校验。
+    llm_nominated_ids = {
+        _coerce_text(candidate_id)
+        for candidate_id in llm_nominated_candidate_ids
+        if _coerce_text(candidate_id)
+    }
+    llm_nominated_untyped_ids: set[str] = set()
     for candidate in basis_candidates:
         if target_set and candidate.capability_target not in target_set:
-            candidate_reasons[candidate.candidate_id] = f"target mismatch: {candidate.capability_target} not in {target_set}"
-            continue
+            if (
+                candidate.candidate_id in llm_nominated_ids
+                and candidate.capability_target == "unknown"
+            ):
+                units_compatible, unit_reason = _llm_nominated_units_are_compatible(cert_point, candidate)
+                if not units_compatible:
+                    candidate_reasons[candidate.candidate_id] = unit_reason
+                    continue
+                candidate = replace(
+                    candidate,
+                    capability_target=cert_point.semantic_target,
+                    primary_quantity=param_semantic.primary_quantity or candidate.primary_quantity,
+                )
+                llm_nominated_untyped_ids.add(candidate.candidate_id)
+                candidate_reasons[candidate.candidate_id] = (
+                    "LLM-nominated same-basis candidate repaired untyped KB capability"
+                )
+            else:
+                candidate_reasons[candidate.candidate_id] = f"target mismatch: {candidate.capability_target} not in {target_set}"
+                continue
         cert_unit_family = param_semantic.unit_family or "unknown"
         candidate_unit_family = _candidate_unit_family(candidate)
         if cert_subtype and candidate.semantic_subtype and candidate.semantic_subtype != cert_subtype:
@@ -1286,6 +1601,12 @@ def select_kb_candidates(
         if metric_match is False:
             candidate_reasons[candidate.candidate_id] = "reference metric mismatch"
             continue
+        in_scope, scope_reason = _measurement_is_in_capability_scope(cert_point, candidate)
+        if in_scope is False:
+            candidate_reasons[candidate.candidate_id] = scope_reason
+            continue
+        if in_scope is True:
+            candidate_reasons[candidate.candidate_id] = scope_reason
         filtered_candidates.append(candidate)
 
     point_interval = None
@@ -1300,12 +1621,16 @@ def select_kb_candidates(
         if axis_score is None:
             candidate_reasons[candidate.candidate_id] = axis_reason
             continue
-        candidate_reasons[candidate.candidate_id] = axis_reason
+        candidate_reasons[candidate.candidate_id] = (
+            f"{candidate_reasons.get(candidate.candidate_id, '')}; {axis_reason}".strip("; ")
+        )
+        label_match_rank = _candidate_label_match_priority(cert_point, candidate)
         period_target_rank, period_measured_rank = _period_accuracy_candidate_priority(cert_point, candidate)
         discrete_rank = 0 if candidate.band_kind == "discrete" else 1
         subtype_rank = 0 if cert_subtype and candidate.semantic_subtype == cert_subtype else 1
         target_preference_rank = 0 if target_preference and candidate.capability_target == target_preference else 1
         tie_break = (
+            label_match_rank,
             period_target_rank,
             period_measured_rank,
             subtype_rank,
@@ -1337,15 +1662,21 @@ def select_kb_candidates(
         else ("exact" if selected_candidate is not None else "")
     )
 
+    if selected_candidate is not None and selected_candidate.candidate_id in llm_nominated_untyped_ids:
+        candidate_reasons[selected_candidate.candidate_id] = (
+            f"{candidate_reasons.get(selected_candidate.candidate_id, '')}; "
+            "LLM nomination accepted after deterministic unit/metric/scope checks"
+        ).strip("; ")
+
     if selected_candidate is not None:
         rationale = f"selected {selected_candidate.candidate_id}: {candidate_reasons.get(selected_candidate.candidate_id, '')}"
     elif basis_candidates and filtered_candidates:
         if any("axis extraction ambiguous" in note for note in notes):
             rationale = "axis extraction ambiguous"
         else:
-            rationale = _same_basis_gap_rationale(cert_point, basis_candidates)
+            rationale = _same_basis_gap_rationale(cert_point, basis_candidates, candidate_reasons)
     elif basis_candidates:
-        rationale = _same_basis_gap_rationale(cert_point, basis_candidates)
+        rationale = _same_basis_gap_rationale(cert_point, basis_candidates, candidate_reasons)
     else:
         rationale = "no candidates for basis code"
 

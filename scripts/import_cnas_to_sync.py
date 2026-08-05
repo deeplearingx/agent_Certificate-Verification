@@ -80,14 +80,23 @@ def _split_measure_range_segments(rng: str) -> List[str]:
 
 
 def extract_basis_code(criterion: str) -> Optional[str]:
-    """从校准依据字符串中提取规程代号 (如 JJF 1656 → JJF1656)。"""
+    """从校准依据字符串中提取规程代号。
+
+    电子、无线电等专业规程可写成 ``JJF(电子)0029``。限定词是
+    规程标识的一部分，不能因解析失败降级为“未知规程”。
+    """
     if not criterion:
         return None
     s = str(criterion)
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)(?:\s*-\s*\d{4})?\b", s, re.IGNORECASE)
+    m = re.search(
+        r"\b(JJ[GF]|GJB)\s*(?:[（(]\s*([^（）)]+?)\s*[）)])?\s*(\d+)(?:\s*-\s*\d{4})?\b",
+        s,
+        re.IGNORECASE,
+    )
     if not m:
         return None
-    return f"{m.group(1).upper()}{m.group(2)}"
+    qualifier = re.sub(r"\s+", "", m.group(2) or "")
+    return f"{m.group(1).upper()}{qualifier}{m.group(3)}"
 
 
 def parse_calibration_txt(txt_path: str) -> List[Dict[str, Any]]:

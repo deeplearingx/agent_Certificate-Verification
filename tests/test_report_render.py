@@ -72,6 +72,26 @@ def test_summaries_and_reason_helpers_run_without_nameerror():
     assert isinstance(_format_scalar_or_interval("10 MHz"), str)
     assert isinstance(_normalize_review_reason_text("  some reason  "), str)
     assert isinstance(_classify_review_reason("KB无对应参数，需人工核验"), str)
+    assert _classify_review_reason("KB能力范围未覆盖（证书测量点超出已选同规程 KB 能力范围）") == "kb_coverage_gap"
+
+
+def test_simplify_kb_capability_coverage_gap_keeps_coverage_explanation():
+    assert _simplify_review_reason_text(
+        "KB能力范围未覆盖（同规程候选能力范围不包含证书测量值）"
+    ) == "KB能力范围未覆盖（同规程候选能力范围不包含证书测量值）"
+
+
+def test_sampling_time_kb_gap_is_rendered_and_classified_as_coverage_gap():
+    summary = _summarize_uncertainty_check(
+        {
+            "status": "REVIEW",
+            "comparison_mode": "sampling_time_kb_gap",
+            "reason": "KB不确定度仅给出总区间，未给出与证书取样时间对应的能力值",
+        }
+    )
+
+    assert summary == "KB未给出与当前取样时间对应的CMC，需人工确认"
+    assert _classify_review_reason(summary) == "kb_coverage_gap"
 
 
 def test_build_table_row_dict_returns_mapping():

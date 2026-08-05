@@ -43,6 +43,51 @@ def test_input_sensitivity_strategy_branch():
     assert rr["status"] == "REVIEW"
 
 
+def test_modulation_quality_range_is_capability_coverage_not_certificate_limit():
+    _, in_scope = evaluate_range(_ctx(
+        selected_kb=_kb("modulation_quality"),
+        range_probe_value="10.18 %",
+        kb_range="2 %～20 %",
+    ))
+    _, below_scope = evaluate_range(_ctx(
+        selected_kb=_kb("modulation_quality"),
+        range_probe_value="1.35 %",
+        kb_range="2 %～20 %",
+    ))
+
+    assert in_scope["status"] == "PASS"
+    assert in_scope["calc_type"] == "capability_coverage"
+    assert below_scope["status"] == "REVIEW"
+    assert below_scope["calc_type"] == "capability_coverage_gap"
+
+
+def test_capability_scope_treats_na_limit_as_missing_certificate_limit():
+    # “允许误差=N/A”是缺失占位符，不得跳过 KB 能力覆盖判定。
+    _, result = evaluate_range(_ctx(
+        param={
+            "__parameter_contract": {"limit_value": "N/A"},
+            "__normalized_fields": {"limit_value": "N/A"},
+        },
+        selected_kb=_kb("modulation_quality"),
+        range_probe_value="1.35 %",
+        kb_range="2 %～20 %",
+    ))
+
+    assert result["status"] == "REVIEW"
+    assert result["calc_type"] == "capability_coverage_gap"
+
+
+def test_dynamic_range_outside_kb_scope_is_coverage_gap_not_fail():
+    _, result = evaluate_range(_ctx(
+        selected_kb=_kb("dynamic_range"),
+        range_probe_value="120000 m/s",
+        kb_range="0～36000 m/s",
+    ))
+
+    assert result["status"] == "REVIEW"
+    assert result["calc_type"] == "capability_coverage_gap"
+
+
 def test_reference_oscillator_override_to_review():
     rng = "10 Hz ~ 1 MHz"
     kb = _kb("reference_oscillator", {"measure_range_text": rng})

@@ -6,6 +6,9 @@ from langchain_app.checks.parameter.parameter import (
     _build_table_row_dict,
     _extract_param_measure_value,
     _evaluate_reference_measure_error_consistency,
+    _evaluate_nominal_reference_error_consistency,
+    _evaluate_warmup_heading_nominal_frequency_consistency,
+    _relative_frequency_cert_u_for_comparison,
     _evaluate_selected_kb_results,
     _merge_param_rows,
     _record_to_param_check_row,
@@ -22,6 +25,9 @@ from langchain_app.checks.parameter.parameter import (
     _simplify_review_reason_text,
 )
 from langchain_app.checks.parameter.judgment.validator import verify_error_logic
+from langchain_app.checks.parameter.rule_sets.reference_oscillator_rules import (
+    _evaluate_reference_oscillator_probe_ambiguity,
+)
 
 
 def test_extract_param_condition_text_from_power_table_detail():
@@ -231,6 +237,27 @@ def test_reference_oscillator_without_plausible_cert_frequency_stays_review():
     ) == "REVIEW"
 
 
+def test_reference_oscillator_uses_the_unique_same_basis_frequency_point():
+    """唯一 KB 频点可作为已批准的条件补全，不应保守降级 REVIEW。"""
+    candidate = SimpleNamespace(
+        capability_target="reference_oscillator",
+        source={"measure_range_text": "10 MHz"},
+        discrete_points=(10_000_000.0,),
+    )
+    kb = SimpleNamespace(capability_target="reference_oscillator", source=candidate.source)
+
+    result = _evaluate_reference_oscillator_probe_ambiguity(
+        param={"数据明细": {"项目": "相对频率偏差"}},
+        selected_kb=kb,
+        selected_candidate=candidate,
+        range_probe_value="10 MHz",
+        reference_val="5.7×10^-8",
+        measure_val="",
+    )
+
+    assert result == {"detected": False, "reason": ""}
+
+
 def test_period_accuracy_output_time_interval_range_probe_uses_reference_value():
     selected_kb = SimpleNamespace(capability_target="period_accuracy", semantic_subtype="output_time_interval", source={})
     param = {
@@ -333,6 +360,199 @@ def test_reference_measure_error_consistency_flags_source_anomaly():
 
     assert result["detected"] is True
     assert "parser/source anomaly" in result["reason"]
+
+
+def test_reference_measure_error_consistency_accepts_reverse_sign_convention():
+    result = _evaluate_reference_measure_error_consistency(
+        "5 ns",
+        "3.1 ns",
+        "1.9 ns",
+    )
+
+    assert result["detected"] is False
+    assert result["error_sign_convention"] == "reference_minus_measure"
+
+
+def test_explicit_nominal_reference_error_layout_requires_reference_minus_error():
+    consistent = _evaluate_nominal_reference_error_consistency(
+        {
+            "__parameter_contract": {
+                "row_shape": "nominal_reference_error_u",
+                "nominal_value": "100.000 ms",
+                "reference_value": "100.002 ms",
+                "error_value": "0.002 ms",
+                "source_headers": {
+                    "nominal_value": "标称值",
+                    "reference_value": "标准值",
+                    "error_value": "误差",
+                },
+            }
+        }
+    )
+    inconsistent = _evaluate_nominal_reference_error_consistency(
+        {
+            "__parameter_contract": {
+                "row_shape": "nominal_reference_error_u",
+                "nominal_value": "100.001 ms",
+                "reference_value": "100.002 ms",
+                "error_value": "0.002 ms",
+                "source_headers": {
+                    "nominal_value": "标称值",
+                    "reference_value": "标准值",
+                    "error_value": "误差",
+                },
+            }
+        }
+    )
+
+    assert consistent["detected"] is False
+    assert inconsistent["detected"] is True
+    assert inconsistent["severity"] == "FAIL"
+    assert "标准值−误差应等于标称值" in inconsistent["reason"]
+
+
+def test_explicit_nominal_reference_error_layout_accepts_table_level_plus_error_convention():
+    consistent = _evaluate_nominal_reference_error_consistency(
+        {
+            "__parser_meta": {
+                "nominal_reference_error_convention": "reference_plus_error_equals_nominal"
+            },
+            "__parameter_contract": {
+                "row_shape": "nominal_reference_error_u",
+                "nominal_value": "10.000 s",
+                "reference_value": "10.020 s",
+                "error_value": "-0.020 s",
+                "source_headers": {
+                    "nominal_value": "标称值",
+                    "reference_value": "标准值",
+                    "error_value": "误差",
+                },
+            },
+        }
+    )
+    inconsistent = _evaluate_nominal_reference_error_consistency(
+        {
+            "__parser_meta": {
+                "nominal_reference_error_convention": "reference_plus_error_equals_nominal"
+            },
+            "__parameter_contract": {
+                "row_shape": "nominal_reference_error_u",
+                "nominal_value": "10.001 s",
+                "reference_value": "10.020 s",
+                "error_value": "-0.020 s",
+                "source_headers": {
+                    "nominal_value": "标称值",
+                    "reference_value": "标准值",
+                    "error_value": "误差",
+                },
+            },
+        }
+    )
+
+    assert consistent["detected"] is False
+    assert consistent["formula"] == "reference_plus_error_equals_nominal"
+    assert inconsistent["severity"] == "FAIL"
+    assert "标准值＋误差应等于标称值" in inconsistent["reason"]
+
+
+def test_ambiguous_nominal_reference_error_table_requires_review():
+    result = _evaluate_nominal_reference_error_consistency(
+        {
+            "__parser_meta": {
+                "nominal_reference_error_convention": "ambiguous_mixed_sign_conventions"
+            },
+            "__parameter_contract": {
+                "row_shape": "nominal_reference_error_u",
+                "nominal_value": "10.000 s",
+                "reference_value": "10.020 s",
+                "error_value": "-0.020 s",
+                "source_headers": {
+                    "nominal_value": "标称值",
+                    "reference_value": "标准值",
+                    "error_value": "误差",
+                },
+            },
+        }
+    )
+
+    assert result["detected"] is True
+    assert result["severity"] == "REVIEW"
+
+
+def test_nominal_reference_error_contradiction_is_a_final_fail_not_review():
+    selected_kb = SimpleNamespace(
+        capability_target="period_range",
+        semantic_subtype="",
+        source={
+            "file_code": "JJG 238",
+            "measured": "时间间隔",
+            "measure_range_text": "1 ms～1 s",
+            "uncertainty": {"type": "U", "value_display": "U=0.005 ms"},
+        },
+    )
+    param = {
+        "param_name": "时间间隔测量(Time Interval Measurement)",
+        "__parameter_contract": {
+            "row_shape": "nominal_reference_error_u",
+            "semantic_target": "period_accuracy",
+            "nominal_value": "100.001 ms",
+            "reference_value": "100.002 ms",
+            "error_value": "0.002 ms",
+            "limit_value": "±0.01 ms",
+            "cert_u": "0.01 ms",
+            "source_headers": {
+                "nominal_value": "标称值",
+                "reference_value": "标准值",
+                "error_value": "误差",
+            },
+        },
+    }
+
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=None,
+        selected_candidate=None,
+        selected_kb=selected_kb,
+        param=param,
+        measure_val="100.002 ms",
+        reference_val="100.001 ms",
+        error_val="0.002 ms",
+        cert_u="0.01 ms",
+    )
+
+    assert evaluation["error_result"]["status"] == "FAIL"
+    assert _resolve_selected_kb_status(
+        evaluation["range_result"],
+        evaluation["error_result"],
+        evaluation["u_result"],
+        evaluation["source_anomaly"],
+        evaluation["semantic_ambiguity"],
+    ) == "FAIL"
+
+
+def test_warmup_heading_frequency_conflicting_with_nominal_is_source_anomaly():
+    result = _evaluate_warmup_heading_nominal_frequency_consistency(
+        {
+            "项目名称": "2.2开机特性(5 MHz)",
+            "__parameter_contract": {"semantic_subtype": "warmup_characteristics"},
+        },
+        "10 MHz",
+    )
+
+    assert result["detected"] is True
+    assert "parser/source anomaly" in result["reason"]
+
+
+def test_frequency_standard_bare_scientific_u_matches_kb_urel_as_coefficient():
+    cert_u = _relative_frequency_cert_u_for_comparison(
+        {
+            "__parameter_contract": {"semantic_subtype": "warmup_characteristics"},
+        },
+        SimpleNamespace(capability_target="reference_oscillator"),
+        "3.0×10^-12",
+        "Urel=1.4×10⁻¹²",
+    )
+
+    assert cert_u == "Urel=3.0×10^-12"
 
 
 def test_extract_param_measure_value_does_not_reuse_range_point_for_accuracy_row():

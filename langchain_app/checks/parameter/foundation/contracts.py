@@ -388,9 +388,43 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "comparison_mode": "limit_error",
             "agent_eligible": False,
         },
+        # 功率线性度描述的是随设定步进变化的误差，不是输出功率电平范围。
+        # 不得将其与“回放信号功率电平”之类的范围能力项互相替代。
+        "power_linearity": {
+            "text_aliases": ("功率线性度", "power linearity"),
+            "kb_aliases": ("功率线性度", "power linearity"),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "error_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "error_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "power_range": {
-            "text_aliases": ("功率范围", "power range", "功率电平", "power level", "电平"),
-            "kb_aliases": ("功率范围", "power range", "功率电平", "power level"),
+            "text_aliases": (
+                "功率范围",
+                "power range",
+                "功率电平",
+                "power level",
+                "rf level",
+                "signal level control",
+                "levecon",
+                "power stability",
+                "playback signal power level",
+                "信号电平控制",
+                "功率稳定度",
+                "回放信号功率电平",
+                "电平",
+            ),
+            "kb_aliases": (
+                "功率范围",
+                "power range",
+                "功率电平",
+                "power level",
+                "playback signal power level",
+                "回放信号功率电平",
+            ),
             "allowed_unit_families": {"voltage_power"},
             "range_probe_role": "measure_value",
             "error_probe_role": "error_value",
@@ -832,6 +866,12 @@ def _looks_like_period_accuracy_context(
         allowed_families.update({"voltage_power", "unknown"})
     if _coerce_text(unit_family).lower() not in allowed_families:
         return False
+    # ``Period Measurement`` is a calibration result table title, rather than
+    # a mere range declaration, when the row supplies reference/error/U.
+    # Keep this narrow so a period-range table is not promoted solely because
+    # it uses a time unit.
+    if _contains_any_text(title_context, ("period measurement", "周期测量")):
+        return bool(error_value and cert_u and (reference_value or measure_value or nominal_value))
     if not _contains_any_text(
         title_context,
         (
@@ -929,6 +969,12 @@ def _looks_like_frequency_accuracy_context(
     if _coerce_text(unit_family).lower() != "frequency":
         return False
     title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
+    # ``Frequency Measurement`` uses the same parser section alias as a
+    # frequency-range table in historic documents.  Its structured
+    # reference/error/U rows are accuracy points; a range-only row remains a
+    # range capability.
+    if _contains_any_text(title_context, ("frequency measurement", "频率测量")):
+        return bool(error_value and cert_u and (reference_value or measure_value or nominal_value))
     if not _contains_any_text(
         title_context,
         (
@@ -1201,6 +1247,17 @@ def _infer_semantic_target_from_evidence(
 ) -> str:
     hinted_target = _target_from_section_rule(section_rule) or "unknown"
     title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
+
+    # These are concrete timing measurements. Do not let the broad legacy
+    # period-accuracy heuristic overwrite a parser section match merely because
+    # the row also contains U.
+    if hinted_target in {
+        "rise_time",
+        "transmission_delay",
+        "transmission_delay_consistency",
+        "jitter",
+    }:
+        return hinted_target
 
     scope_range_target = _scope_function_range_target(
         project_title=project_title,
@@ -1498,6 +1555,32 @@ def infer_semantic_subtype(
     if not registry:
         return "", 0.0, False
 
+    # JJF 1922 playback-power rows provide a level value and U, but no error
+    # or tolerance column.  Their title contains both “power accuracy” and
+    # “playback signal power level”; without this structural guard the broad
+    # word “accuracy” incorrectly routes them to the power-error subtype and
+    # blocks the same-name KB capability.
+    if (
+        _coerce_text(semantic_target) == "power_accuracy"
+        and not _coerce_text(error_value)
+        and _coerce_text(measure_value)
+        and _coerce_text(reference_value)
+        and _contains_any_text(
+            " | ".join(part for part in (section_label, item_label) if _coerce_text(part)),
+            (
+                "playback signal power level",
+                "signal playback",
+                "回放信号功率电平",
+                "信号回放",
+            ),
+        )
+        and not _contains_any_text(
+            " | ".join(part for part in (section_label, item_label) if _coerce_text(part)),
+            ("power linearity", "功率线性度"),
+        )
+    ):
+        return "power_range", 0.95, False
+
     text_parts = [
         section_label,
         item_label,
@@ -1570,7 +1653,10 @@ def build_parameter_contract(
         details,
         (("measure", "测量值"), ("indicated", "指示值", "显示值", "示值")),
     )
-    error_value, error_header = _extract_detail_value(details, (("error", "误差", "偏差", "开机特性", "稳定度", "老化率", "复现性"),))
+    error_value, error_header = _extract_detail_value(
+        details,
+        (("error", "误差", "偏差", "线性度", "linearity", "开机特性", "稳定度", "老化率", "复现性"),),
+    )
     limit_value, limit_header = _extract_detail_value(details, (("limit", "允许误差", "允许范围"),))
     cert_u, cert_u_header = _extract_detail_value(details, (("u(k=2)", "u", "不确定度"),))
     condition_axis, condition_value, condition_header = _detect_condition(details)
@@ -1578,6 +1664,9 @@ def build_parameter_contract(
     if not measure_value:
         measure_value = _coerce_text(normalized.get("measure_value"))
         measure_header = measure_header or headers.get("measure_value", "")
+    if not nominal_value:
+        nominal_value = _coerce_text(normalized.get("nominal_value"))
+        nominal_header = nominal_header or headers.get("nominal_value", "")
     if not reference_value:
         reference_value = _coerce_text(normalized.get("reference_value"))
         reference_header = reference_header or headers.get("reference_value", "")

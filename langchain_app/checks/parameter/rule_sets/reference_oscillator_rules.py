@@ -235,6 +235,15 @@ def _evaluate_reference_oscillator_probe_ambiguity(
     if not candidate_range or _coerce_text(range_probe_value) != candidate_range:
         return {"detected": False, "reason": ""}
 
+    # Business rule: when the same-basis KB capability exposes exactly one
+    # discrete oscillator frequency, it is the only applicable point for this
+    # semantic task.  Use it as a traceable KB-side condition completion;
+    # do not keep the row in REVIEW merely because the certificate table does
+    # not repeat that unique point.
+    discrete_points = tuple(getattr(selected_candidate, "discrete_points", ()) or ())
+    if len(discrete_points) == 1:
+        return {"detected": False, "reason": ""}
+
     explicit_probes = _reference_oscillator_explicit_frequency_probes(
         param=param,
         reference_val=reference_val,

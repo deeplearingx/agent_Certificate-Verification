@@ -111,6 +111,25 @@ def test_get_parameter_contract_repairs_legacy_flat_reference_stability_unit_fam
     assert contract["unit_family"] == "frequency"
 
 
+def test_get_parameter_contract_repairs_cached_frequency_measurement_range_target():
+    param = {
+        "项目名称": "4 频率测量(Frequency Measurement)",
+        "__parameter_contract": {
+            "semantic_target": "frequency_range",
+            "reference_value": "100.00000000 kHz",
+            "measure_value": "100.00000000 kHz",
+            "error_value": "0.0000 Hz",
+            "limit_value": "±0.003 Hz",
+            "cert_u": "0.0006 Hz",
+            "unit_family": "frequency",
+        },
+    }
+
+    contract = parameter_module._get_parameter_contract(param)
+
+    assert contract["semantic_target"] == "frequency_accuracy"
+
+
 def test_extract_param_cert_u_strips_result_flag_prefix_from_legacy_json():
     param = {
         "__normalized_fields": {

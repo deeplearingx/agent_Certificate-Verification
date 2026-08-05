@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import hashlib
 import html
 import json
+import math
 import re
 import sys
 from html.parser import HTMLParser
@@ -18,9 +19,19 @@ from typing import Any, Optional, List, Dict, Tuple, Type, Literal, Callable
 
 from pydantic import BaseModel, Field, create_model
 
+try:
+    from ftfy import fix_text as _fix_text_encoding
+except ImportError:  # pragma: no cover - requirements.txt includes ftfy
+    _fix_text_encoding = None
+
 from langchain_app.checks.parameter.foundation.contracts import (
     build_parameter_contract,
     parameter_contract_schema_version,
+)
+from langchain_app.checks.parameter.parsing.parser_core import (
+    extract_unit_token,
+    parse_value_with_unit,
+    unit_dimension,
 )
 from langchain_app.checks.parameter.knowledge.rules import SECTION_TITLE_ALIASES
 from langchain_app.checks.parameter.knowledge.rules import (
@@ -62,6 +73,47 @@ def md_parser_pipeline_signature() -> str:
         except Exception:
             digest.update(str(path).encode("utf-8"))
     return digest.hexdigest()[:12]
+
+
+_MOJIBAKE_MARKERS = ("Ã", "Â", "Ð", "Ò", "Ê", "æ", "å", "ä", "è", "é", "ï", "â")
+
+
+def _mojibake_score(text: str) -> int:
+    """Return a conservative score for common UTF-8-as-GBK artefacts."""
+    return sum(text.count(marker) for marker in _MOJIBAKE_MARKERS)
+
+
+def _repair_markdown_mojibake(text: str) -> str:
+    """Repair mixed encoding damage only when the repair demonstrably helps.
+
+    MinerU cache files are normally UTF-8, but a subset were saved after an
+    intermediate GBK decode.  ``ftfy`` repairs the affected spans while
+    leaving already valid Chinese/English text intact.  The score gate avoids
+    changing ordinary Markdown merely because it contains a single symbol.
+    """
+    if _mojibake_score(text) < 3:
+        return text
+
+    # A common MinerU cache failure is GBK bytes rendered directly as Latin-1
+    # characters (for example ``ÒÇÆ÷Ãû³Æ``).  Repair line by line because a
+    # document may contain valid UTF-8 lines mixed with damaged ones.
+    repaired_lines: list[str] = []
+    for line in text.splitlines(keepends=True):
+        candidate = line
+        try:
+            gbk_repaired = line.encode("latin-1").decode("gbk")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            gbk_repaired = line
+        if _mojibake_score(gbk_repaired) < _mojibake_score(candidate):
+            candidate = gbk_repaired
+        repaired_lines.append(candidate)
+    repaired = "".join(repaired_lines)
+
+    if _fix_text_encoding is not None:
+        ftfy_repaired = _fix_text_encoding(repaired)
+        if _mojibake_score(ftfy_repaired) < _mojibake_score(repaired):
+            repaired = ftfy_repaired
+    return repaired
 
 # ──────────────────────────────────────────────
 # 泛用性配置
@@ -257,6 +309,13 @@ PARSER_FALLBACK_SECTION_RULES = frozenset(
         "spectral_purity",
         "dynamic_range",
         "power_accuracy",
+        # Time-frequency pulse distribution tables can be a one-row scalar
+        # value plus U.  Let the constrained LLM bind that existing value
+        # header when deterministic aliases do not cover the layout.
+        "rise_time",
+        "transmission_delay",
+        "transmission_delay_consistency",
+        "jitter",
     }
 )
 PARSER_FALLBACK_BINDABLE_FIELDS = frozenset(
@@ -631,6 +690,208 @@ def _build_normalized_fields(details: dict[str, str]) -> tuple[dict[str, str], d
     return normalized_fields, header_rules
 
 
+def _derive_missing_nominal_value(
+    normalized_fields: dict[str, str],
+    header_rules: dict[str, str],
+    declared_headers: Optional[list[str]],
+) -> dict[str, str]:
+    """Derive a missing nominal point only from an explicit Nominal/Reference/Error layout.
+
+    The source row stays untouched.  The derived value is carried in the
+    normalized contract with its formula and source fields for auditability.
+    Addition/subtraction is deliberately restricted to compatible linear units;
+    log units, relative values and unknown units remain missing and follow the
+    normal REVIEW path.
+    """
+    if normalized_fields.get("nominal_value"):
+        return {}
+
+    nominal_header = next(
+        (
+            str(header)
+            for header in (declared_headers or [])
+            if _match_column_alias(str(header))[0] == "nominal_value"
+        ),
+        "",
+    )
+    reference_value = str(normalized_fields.get("reference_value") or "").strip()
+    error_value = str(normalized_fields.get("error_value") or "").strip()
+    if not nominal_header or not reference_value or not error_value:
+        return {}
+
+    reference_unit = extract_unit_token(reference_value)
+    error_unit = extract_unit_token(error_value)
+    supported_dimensions = {
+        "frequency", "time", "voltage", "current", "power", "resistance",
+        "capacitance", "length", "area", "volume", "speed", "acceleration", "jerk",
+    }
+    if (
+        not reference_unit
+        or not error_unit
+        or reference_unit.lower().startswith("db")
+        or error_unit.lower().startswith("db")
+        or unit_dimension(reference_unit) != unit_dimension(error_unit)
+        or unit_dimension(reference_unit) not in supported_dimensions
+    ):
+        return {}
+
+    reference_base, _ = parse_value_with_unit(reference_value, keep_sign=True)
+    error_base, _ = parse_value_with_unit(error_value, keep_sign=True)
+    reference_unit_base, _ = parse_value_with_unit(f"1 {reference_unit}", keep_sign=True)
+    if reference_base is None or error_base is None or not reference_unit_base:
+        return {}
+
+    nominal_display_value = (reference_base - error_base) / reference_unit_base
+    nominal_value = f"{nominal_display_value:.12g} {reference_unit}"
+    normalized_fields["nominal_value"] = nominal_value
+    header_rules["nominal_value"] = f"{nominal_header}（由标准值−误差反推）"
+    return {
+        "nominal_value": nominal_value,
+        "formula": "reference_value - error_value",
+        "reference_value": reference_value,
+        "error_value": error_value,
+        "source_header": nominal_header,
+    }
+
+
+def _rebind_frequency_point_measurement_columns(
+    *,
+    details: dict[str, str],
+    normalized_fields: dict[str, str],
+    header_rules: dict[str, str],
+) -> None:
+    """Keep ``Frequency Point`` as a condition instead of a measurement.
+
+    ``frequency`` is intentionally a broad ``measure_value`` alias for the
+    many certificates whose measured item really is frequency.  A GNSS table
+    headed ``频点 (Frequency Point) | 测量值 (Measurement Value) | U(k=2)`` is
+    different: the first column identifies the signal condition (for example
+    ``GALILEO-L5``), while the second is the numeric result.  Without this
+    repair, first-match alias binding overwrites the actual value with the
+    label and downstream range comparison can parse the trailing ``5`` as a
+    measurement.
+    """
+    condition_header = ""
+    condition_value = ""
+    measure_header = ""
+    measure_value = ""
+
+    for key, value in details.items():
+        key_text = _clean_header_text(key)
+        key_lower = key_text.lower()
+        value_text = _normalize_value_text(value)
+        if not value_text:
+            continue
+        if not condition_header and ("频点" in key_text or "frequency point" in key_lower):
+            condition_header = key
+            condition_value = value_text
+        if not measure_header and (
+            "测量值" in key_text or "measurement value" in key_lower or "measured value" in key_lower
+        ):
+            measure_header = key
+            measure_value = value_text
+
+    if not condition_header or not measure_header:
+        return
+
+    normalized_fields["condition_value"] = condition_value
+    header_rules["condition_value"] = condition_header
+    normalized_fields["measure_value"] = measure_value
+    header_rules["measure_value"] = measure_header
+
+
+def _rebind_maximum_input_frequency_offset_columns(
+    *,
+    project_title: str,
+    details: dict[str, str],
+    normalized_fields: dict[str, str],
+    header_rules: dict[str, str],
+) -> None:
+    """Bind the condition/result columns of a maximum-input-offset table.
+
+    The table layout is ``设定值 | 最大输入频差 | U``.  Both numerical
+    columns are dimensionless relative-frequency values, so generic aliases
+    cannot safely infer their roles.  The set value is the KB range condition;
+    the maximum offset is the certificate measurement result.
+    """
+    title = _clean_header_text(project_title).lower()
+    if "最大输入频差" not in title and "maximum input frequency offset" not in title:
+        return
+
+    set_header = ""
+    set_value = ""
+    offset_header = ""
+    offset_value = ""
+    for key, value in details.items():
+        key_text = _clean_header_text(key).lower()
+        value_text = _normalize_value_text(value)
+        if not value_text:
+            continue
+        if not set_header and ("设定值" in key_text or "set value" in key_text):
+            set_header, set_value = key, value_text
+        if not offset_header and ("最大输入频差" in key_text or "maximum input frequency offset" in key_text):
+            offset_header, offset_value = key, value_text
+
+    if not set_header or not offset_header:
+        return
+    normalized_fields["condition_value"] = set_value
+    normalized_fields["point_value"] = set_value
+    normalized_fields["measure_value"] = offset_value
+    header_rules["condition_value"] = set_header
+    header_rules["point_value"] = set_header
+    header_rules["measure_value"] = offset_header
+
+
+def _rebind_comparison_uncertainty_columns(
+    *,
+    project_title: str,
+    details: dict[str, str],
+    normalized_fields: dict[str, str],
+    header_rules: dict[str, str],
+) -> None:
+    """Repair JJF 2197 comparison-uncertainty tables with a merged header.
+
+    MinerU can flatten ``频率 | 取样时间 | 比对不确定度 | U`` into two
+    similarly named ``取样时间`` keys.  The key carrying a time unit is the
+    sampling-time condition; the later unitless scientific value is the
+    comparison-uncertainty result, not an error column.
+    """
+    title = _clean_header_text(project_title).lower()
+    if "比对不确定度" not in title and "comparison uncertainty" not in title:
+        return
+
+    frequency_header = frequency_value = ""
+    sampling_header = sampling_value = ""
+    result_header = result_value = ""
+    for key, value in details.items():
+        key_text = _clean_header_text(key)
+        key_lower = key_text.lower()
+        value_text = _normalize_value_text(value)
+        if not value_text:
+            continue
+        if not frequency_header and ("频率" in key_text or "frequency" in key_lower):
+            frequency_header, frequency_value = key, value_text
+            continue
+        is_sampling = "取样时间" in key_text or "sampling time" in key_lower
+        has_time_unit = bool(re.search(r"\((?:s|ms|us|μs|ns)\)", key_lower))
+        if is_sampling and not sampling_header and (has_time_unit or _looks_like_time_point_value(value_text)):
+            sampling_header, sampling_value = key, value_text
+            continue
+        if is_sampling and not result_header and _looks_like_unitless_metric_scalar(value_text):
+            result_header, result_value = key, value_text
+
+    if not frequency_header or not sampling_header or not result_header:
+        return
+    normalized_fields["condition_value"] = frequency_value
+    normalized_fields["point_value"] = sampling_value
+    normalized_fields["measure_value"] = result_value
+    normalized_fields.pop("error_value", None)
+    header_rules["condition_value"] = frequency_header
+    header_rules["point_value"] = sampling_header
+    header_rules["measure_value"] = result_header
+    header_rules.pop("error_value", None)
+
+
 def _score_point_candidate_header(header_text: str, value_text: str) -> int:
     header = _clean_header_text(header_text).lower()
     value = _normalize_value_text(value_text).lower()
@@ -793,6 +1054,45 @@ def _rebind_reference_oscillator_grouped_metric(
     if section_rule != "reference_oscillator":
         return
 
+    # MinerU can flatten a two-column stability group into duplicate headers:
+    # ``短期频率稳定度: σ(1s)`` and ``短期频率稳定度 [2]: 1.8×10^-11``.
+    # The first cell is the Allan-deviation sampling-time condition, while the
+    # second is the actual frequency-stability result.  Do this before the
+    # generic point-alias recovery below, because neither duplicate header is
+    # necessarily a normal point-value alias.
+    stability_candidates: list[tuple[str, str]] = []
+    for key, value in details.items():
+        key_text = _clean_header_text(key).lower()
+        value_text = _normalize_value_text(value)
+        if value_text and (
+            "短期频率稳定度" in key_text
+            or "short-term" in key_text
+            or "short term" in key_text
+            or "frequency stability" in key_text
+        ):
+            stability_candidates.append((key, value_text))
+
+    stability_time: tuple[str, str] | None = None
+    stability_metric: tuple[str, str] | None = None
+    for key, value in stability_candidates:
+        sigma_match = re.fullmatch(r"[σΣ]\s*\(\s*(\d+(?:\.\d+)?)\s*s\s*\)", value)
+        if sigma_match:
+            stability_time = (key, f"{sigma_match.group(1)} s")
+        elif _looks_like_unitless_metric_scalar(value):
+            stability_metric = (key, value)
+
+    if stability_time and stability_metric:
+        normalized_fields["point_value"] = stability_time[1]
+        header_rules["point_value"] = stability_time[0]
+        normalized_fields["error_value"] = stability_metric[1]
+        header_rules["error_value"] = stability_metric[0]
+        # An output-frequency column identifies the KB applicability condition;
+        # it is not the Allan-deviation result.  Leaving it as measure_value
+        # lets contract synchronization overwrite the recovered metric later.
+        normalized_fields.pop("measure_value", None)
+        header_rules.pop("measure_value", None)
+        return
+
     point_candidates: list[tuple[str, str]] = []
     for key, value in details.items():
         canonical_name, _ = _match_column_alias(key)
@@ -827,6 +1127,44 @@ def _rebind_reference_oscillator_grouped_metric(
     if metric_candidate and not _normalize_value_text(normalized_fields.get("error_value", "")):
         normalized_fields["error_value"] = metric_candidate[1]
         header_rules["error_value"] = metric_candidate[0]
+
+
+def _rebind_reference_oscillator_simple_columns(
+    *,
+    details: dict[str, str],
+    normalized_fields: dict[str, str],
+    header_rules: dict[str, str],
+) -> None:
+    """Bind explicit frequency/measurement columns in oscillator tables.
+
+    ``频率`` is a condition axis for relative-frequency-deviation and 1 s
+    stability tables.  It is also a generic measurement alias, so first-match
+    normalization can incorrectly use the frequency (for example ``10``) as
+    the certificate result and discard the adjacent ``测量值`` column.
+    """
+    frequency_header = frequency_value = ""
+    measurement_header = measurement_value = ""
+    for key, value in details.items():
+        key_text = _clean_header_text(key)
+        key_lower = key_text.lower()
+        value_text = _normalize_value_text(value)
+        if not value_text:
+            continue
+        if not frequency_header and ("频率" in key_text or "frequency" in key_lower):
+            frequency_header, frequency_value = key, value_text
+        if not measurement_header and (
+            "测量值" in key_text
+            or "measurement value" in key_lower
+            or "measured value" in key_lower
+        ):
+            measurement_header, measurement_value = key, value_text
+
+    if not frequency_header or not measurement_header:
+        return
+    normalized_fields["condition_value"] = frequency_value
+    header_rules["condition_value"] = frequency_header
+    normalized_fields["measure_value"] = measurement_value
+    header_rules["measure_value"] = measurement_header
 
 
 def _extract_item_or_parameter_value(details: dict[str, str]) -> str:
@@ -1361,6 +1699,40 @@ def _meta_value_is_valid_for_field(field: str, value: str) -> bool:
     return True
 
 
+def _repair_shifted_bilingual_header_values(meta: Dict[str, Any]) -> None:
+    """修复中文标签、英文标签均独占一行时的页眉值整体右移一格。
+
+    MinerU 对部分双语证书会先输出全部标签，再输出全部值。旧页眉队列
+    在委托单位缺值时会丢失首槽，导致“地址→仪器名称、仪器名称→型号”
+    的连锁错位。仅在地址和仪器/型号组合同时满足特征时回拨，避免影响
+    常规表格型页眉。
+    """
+    instrument = str(meta.get("仪器名称") or "").strip()
+    model = str(meta.get("型号规格") or "").strip()
+    manufacturer = str(meta.get("制造商") or "").strip()
+    serial = str(meta.get("机身号") or "").strip()
+    asset = str(meta.get("管理号") or "").strip()
+    client = str(meta.get("委托单位") or "").strip()
+    address = str(meta.get("委托方地址") or "").strip()
+
+    looks_like_address = bool(re.search(r"(?:省|市|区|县|镇|街|路|号|楼|室)", instrument))
+    looks_like_instrument = any(token in model.lower() for token in (
+        "仪", "设备", "信号", "frequency", "counter", "gnss", "receiver", "oscillator",
+    ))
+    looks_like_model = bool(re.fullmatch(r"[A-Za-z0-9#/_\-.]{2,40}", manufacturer))
+    if not (looks_like_address and looks_like_instrument and looks_like_model):
+        return
+
+    if not client and address:
+        meta["委托单位"] = address
+    meta["委托方地址"] = instrument
+    meta["仪器名称"] = model
+    meta["型号规格"] = manufacturer
+    meta["制造商"] = serial
+    meta["机身号"] = asset
+    meta["管理号"] = ""
+
+
 def _meta_needs_llm_fallback(text: str, meta: Dict[str, Any]) -> bool:
     if not isinstance(meta, dict):
         return False
@@ -1759,12 +2131,31 @@ def extract_calibration_location(text: str, meta: Dict[str, Any]):
 def extract_certificate_specs(text: str, meta: Dict[str, Any]):
     """提取校准依据标准（泛用性）"""
     spec_patterns = [
-        r"JJF\s*\d+-\d+", r"JJG\s*\d+-\d+", r"GB/T\s*\d+[.\d]*",
+        # 电子、无线电等专业规程会使用 JJF(电子)0029-2019 这一格式；
+        # 必须保留括号中的限定词，才能与 KB 的 JJF电子 0029 basis 对齐。
+        r"JJF\s*[（(]\s*[^（）()\s]+\s*[）)]\s*\d+(?:\s*-\s*\d{4})?",
+        r"JJF\s*\d+(?:\s*-\s*\d{4})?", r"JJG\s*\d+(?:\s*-\s*\d{4})?", r"GB/T\s*\d+[.\d]*",
         r"GJB\s*\d+[.\d]*"
     ]
+    # 优先只在“本次校准的技术依据”段落内取规程，避免把证书说明中的
+    # JJF1059.1（不确定度评定依据）误当作本次校准依据。
+    source_text = text
+    reference_section = re.search(
+        r"(?:本次校准的技术依据|校准依据|reference\s+documents?)[^\n]*\n+(.*?)"
+        # MinerU markdown may use either ``# 3`` or a plain ``3.`` section
+        # heading.  Stop at both forms; otherwise a later uncertainty-method
+        # reference (for example JJF 1059.1) is incorrectly treated as a
+        # calibration basis.
+        r"(?=\n\s*(?:#|\d+(?:\.\d+)*[.、]?\s+(?!(?:JJ[FG]|GB/T|GJB)\b))|\Z)",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if reference_section:
+        source_text = reference_section.group(1)
+
     specs = []
     for pat in spec_patterns:
-        matches = re.findall(pat, text)
+        matches = re.findall(pat, source_text)
         specs.extend(matches)
     # 去重并排序
     if specs:
@@ -1949,6 +2340,7 @@ def extract_meta_generic(text: str) -> Dict[str, Any]:
 
     # 4. 页眉布局兜底：处理标签和值错位、英文别名插行、多行值拼接
     extract_meta_from_header_layout(text, meta)
+    _repair_shifted_bilingual_header_values(meta)
     _sanitize_meta_inline_collisions(meta)
     if str(meta.get("管理号") or "").strip() == "/":
         meta["管理号"] = ""
@@ -2266,7 +2658,12 @@ def _extract_row_units(row: list[str]) -> list[str]:
 def _is_empty_unit_placeholder(cell: object) -> bool:
     """Treat empty wrappers in unit rows as neutral placeholders."""
     text = html.unescape(str(cell or "")).replace("\xa0", " ").strip()
-    return text in {"()", "（ ）", "（）", "[]", "[ ]", "【】", "【 】"}
+    return text in {
+        "()", "（ ）", "（）", "[]", "[ ]", "【】", "【 】",
+        # ``(/)`` is the dimensionless unit marker used by several CNAS
+        # tables.  It is a placeholder, not a literal slash-valued result.
+        "(/)", "（/）", "( / )", "（ / ）",
+    }
 
 
 def _split_inline_labeled_cell(cell_text: str) -> tuple[str, str] | None:
@@ -2343,6 +2740,30 @@ def _is_contextual_unit_row(row: list[str], headers: list[str]) -> bool:
     return saw_unit
 
 
+def _is_header_bound_unit_row(row: list[str], headers: list[str]) -> bool:
+    """Recognise a unit row when one header already carries its unit.
+
+    Some exported tables put ``U (k=2) (ns)`` in the header but place the
+    literal default uncertainty (for example ``2.4``) in the following units
+    row.  That numeric cell must not turn the whole row into a measurement row;
+    doing so drops the sibling ns units needed by subsequent rows.
+    """
+
+    saw_unit = False
+    for index, cell in enumerate(row):
+        text = str(cell or "").strip()
+        if not text or _is_empty_unit_placeholder(text):
+            continue
+        if _extract_unit_from_cell(text):
+            saw_unit = True
+            continue
+        header_unit = _extract_units_from_header(headers[index] if index < len(headers) else "")
+        if header_unit and re.fullmatch(r"[-+]?\d+(?:\.\d+)?", text):
+            continue
+        return False
+    return saw_unit
+
+
 def _has_effective_measurement_fields(normalized_fields: dict[str, str]) -> bool:
     return any(
         normalized_fields.get(field_name)
@@ -2365,10 +2786,17 @@ def _looks_like_structural_header_measurement_row(
 
     structural_tokens = {"t1", "t2", "u", "u(k=2)", "reference", "error", "nominal", "limit", "pass/fail"}
     for field_name, value in values.items():
-        normalized_value = _normalize_alias_key(_clean_header_text(value))
+        clean_value = _clean_header_text(value)
+        normalized_value = _normalize_alias_key(clean_value)
         normalized_header = _normalize_alias_key(_clean_header_text(str(header_rules.get(field_name) or "")))
         if re.fullmatch(r"[-+]?\d+(?:\.\d+)?(?:\s*[a-zA-Z%°μΩ/]+.*)?", value):
             return False
+        # Formula labels in multi-level frequency-reproducibility tables
+        # (for example y1(τ), y2(τ)) are column headings, not values.  Treating
+        # y1 as a measurement later extracts the digit 1 and produces a false
+        # range FAIL against a tiny relative-frequency capability interval.
+        if re.fullmatch(r"(?:[xy]\d*|[σΣ])\s*\(\s*(?:τ|tau)\s*\)", clean_value, flags=re.IGNORECASE):
+            continue
         if normalized_value in structural_tokens:
             continue
         if normalized_header and normalized_value == normalized_header:
@@ -2551,6 +2979,7 @@ def _build_measurement_row(
     *,
     parse_source: str,
     section_rule: Optional[str] = None,
+    declared_headers: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
     section_meta = _match_section_rule_meta(project_title)
     if section_rule:
@@ -2563,6 +2992,23 @@ def _build_measurement_row(
         }
     section_rule = str(section_meta["section_rule"])
     normalized_fields, header_rules = _build_normalized_fields(details)
+    _rebind_frequency_point_measurement_columns(
+        details=details,
+        normalized_fields=normalized_fields,
+        header_rules=header_rules,
+    )
+    _rebind_maximum_input_frequency_offset_columns(
+        project_title=project_title,
+        details=details,
+        normalized_fields=normalized_fields,
+        header_rules=header_rules,
+    )
+    if section_rule == "reference_oscillator":
+        _rebind_reference_oscillator_simple_columns(
+            details=details,
+            normalized_fields=normalized_fields,
+            header_rules=header_rules,
+        )
     _rebind_reference_oscillator_grouped_metric(
         section_rule=section_rule,
         details=details,
@@ -2579,6 +3025,19 @@ def _build_measurement_row(
         section_rule=section_rule,
         normalized_fields=normalized_fields,
         header_rules=header_rules,
+    )
+    # Run after generic reference-oscillator repairs: the latter has a
+    # legacy fallback that otherwise rebinds the merged metric as error.
+    _rebind_comparison_uncertainty_columns(
+        project_title=project_title,
+        details=details,
+        normalized_fields=normalized_fields,
+        header_rules=header_rules,
+    )
+    derived_fields = _derive_missing_nominal_value(
+        normalized_fields,
+        header_rules,
+        declared_headers,
     )
     if not _has_effective_measurement_fields(normalized_fields):
         return None
@@ -2605,7 +3064,7 @@ def _build_measurement_row(
         header_rules,
         section_rule=section_rule,
     )
-    return {
+    row = {
         "测量值": project_title,
         "项目名称": project_title,
         "schema_version": parameter_contract_schema_version(),
@@ -2625,6 +3084,132 @@ def _build_measurement_row(
             parameter_contract,
         ),
     }
+    if derived_fields:
+        row["__parser_meta"]["derived_fields"] = derived_fields
+    if "▽" in project_title or any("▽" in str(value) for value in details.values()):
+        row["__cnas_scope"] = "out_of_scope"
+        row["__parser_meta"]["cnas_scope_mark"] = "▽"
+    return row
+
+
+def _annotate_nominal_reference_error_convention(rows: list[dict[str, Any]]) -> None:
+    """Record one auditable error-sign convention for a parsed source table.
+
+    Certificate tables are not uniform: some define Error as ``Reference -
+    Nominal`` while others define it as ``Nominal - Reference``.  Infer the
+    convention from mutually consistent rows in *this table only*; never pick
+    a different formula per row merely to make an individual row pass.
+    """
+    explicit_rows: list[dict[str, Any]] = []
+    candidates: list[tuple[dict[str, Any], bool, bool]] = []
+    plus_votes = 0
+    minus_votes = 0
+
+    for row in rows:
+        contract = row.get("__parameter_contract", {}) if isinstance(row, dict) else {}
+        if not isinstance(contract, dict) or contract.get("row_shape") not in {
+            "nominal_reference_error_u",
+            "item_nominal_reference_error_u",
+        }:
+            continue
+        explicit_rows.append(row)
+        nominal = str(contract.get("nominal_value") or "").strip()
+        reference = str(contract.get("reference_value") or "").strip()
+        error = str(contract.get("error_value") or "").strip()
+        unit_family = str(contract.get("unit_family") or "").strip().lower()
+        units = (extract_unit_token(nominal), extract_unit_token(reference), extract_unit_token(error))
+        if unit_family == "count":
+            # ``次``/count is a semantic unit whose token is not always
+            # exposed by the low-level numeric regex.  The contract already
+            # resolved the row as count-valued, so use that family directly.
+            units = ("count", "count", "count")
+        elif (
+            not all(units)
+            or any(str(unit).lower().startswith("db") for unit in units)
+            or unit_dimension(units[0]) == "unknown"
+            or len({unit_dimension(unit) for unit in units}) != 1
+        ):
+            continue
+        nominal_num, _ = parse_value_with_unit(nominal, keep_sign=True)
+        reference_num, _ = parse_value_with_unit(reference, keep_sign=True)
+        error_num, _ = parse_value_with_unit(error, keep_sign=True)
+        if nominal_num is None or reference_num is None or error_num is None:
+            continue
+        tolerance = max(1e-12, max(abs(nominal_num), abs(reference_num), abs(error_num), 1.0) * 1e-9)
+        plus_matches = math.isclose(reference_num + error_num, nominal_num, rel_tol=0.0, abs_tol=tolerance)
+        minus_matches = math.isclose(reference_num - error_num, nominal_num, rel_tol=0.0, abs_tol=tolerance)
+        candidates.append((row, plus_matches, minus_matches))
+        if plus_matches and not minus_matches:
+            plus_votes += 1
+        if minus_matches and not plus_matches:
+            minus_votes += 1
+
+    if not explicit_rows:
+        return
+    if not candidates:
+        convention = "insufficient_evidence"
+    elif plus_votes > 0 and minus_votes == 0:
+        convention = "reference_plus_error_equals_nominal"
+    elif minus_votes > 0 and plus_votes == 0:
+        convention = "reference_minus_error_equals_nominal"
+    elif plus_votes == 0 and minus_votes == 0:
+        # When every eligible row has ``nominal == reference`` and
+        # ``error == 0``, both arithmetic signs are mathematically true, but
+        # the project's explicit rule is ``reference - error = nominal``.
+        # Treat this as a valid minus convention instead of downgrading every
+        # otherwise consistent row to REVIEW.
+        zero_error_identity = bool(candidates) and all(
+            plus_matches and minus_matches
+            for _, plus_matches, minus_matches in candidates
+        )
+        convention = (
+            "reference_minus_error_equals_nominal"
+            if zero_error_identity
+            else "zero_error_or_insufficient_evidence"
+        )
+    else:
+        convention = "ambiguous_mixed_sign_conventions"
+
+    evidence = {
+        "reference_plus_error_votes": plus_votes,
+        "reference_minus_error_votes": minus_votes,
+        "eligible_rows": len(candidates),
+    }
+    for row in explicit_rows:
+        parser_meta = row.setdefault("__parser_meta", {})
+        parser_meta["nominal_reference_error_convention"] = convention
+        parser_meta["nominal_reference_error_convention_evidence"] = evidence
+
+
+def _apply_table_nominal_derivations(rows: list[dict[str, Any]]) -> None:
+    """Reconcile provisional missing-nominal derivations with table evidence."""
+    for row in rows:
+        parser_meta = row.get("__parser_meta", {}) if isinstance(row, dict) else {}
+        derived = parser_meta.get("derived_fields", {}) if isinstance(parser_meta, dict) else {}
+        convention = str(parser_meta.get("nominal_reference_error_convention") or "") if isinstance(parser_meta, dict) else ""
+        if not isinstance(derived, dict) or not derived.get("nominal_value"):
+            continue
+        normalized = row.get("__normalized_fields", {})
+        contract = row.get("__parameter_contract", {})
+        if not isinstance(normalized, dict) or not isinstance(contract, dict):
+            continue
+        if convention == "reference_plus_error_equals_nominal":
+            reference = str(derived.get("reference_value") or "")
+            error = str(derived.get("error_value") or "")
+            unit = extract_unit_token(reference)
+            reference_num, _ = parse_value_with_unit(reference, keep_sign=True)
+            error_num, _ = parse_value_with_unit(error, keep_sign=True)
+            unit_base, _ = parse_value_with_unit(f"1 {unit}", keep_sign=True) if unit else (None, "")
+            if reference_num is not None and error_num is not None and unit_base:
+                nominal = f"{(reference_num + error_num) / unit_base:.12g} {unit}"
+                normalized["nominal_value"] = nominal
+                contract["nominal_value"] = nominal
+                derived["nominal_value"] = nominal
+                derived["formula"] = "reference_value + error_value"
+        elif convention in {"ambiguous_mixed_sign_conventions", "zero_error_or_insufficient_evidence", "insufficient_evidence"}:
+            normalized.pop("nominal_value", None)
+            contract["nominal_value"] = ""
+            derived["status"] = "not_applied"
 
 
 def _prepare_detail_value(key: str, raw_value: str) -> str:
@@ -3279,12 +3864,17 @@ def _parse_flat_parameter_block(project_title: str, content: str) -> list[dict[s
     title_text = str(project_title or "")
 
     if "短期频率稳定度" in title_text or "Short-Term" in title_text or "Stability" in title_text:
-        return _parse_reference_oscillator_stability_block(project_title, lines)
-    if "相对频率偏差" in title_text or "Relative Frequency Deviation" in title_text:
-        return _parse_reference_oscillator_relative_block(project_title, lines)
-    if "开机特性" in title_text or "Warm-up" in title_text:
-        return _parse_reference_oscillator_warmup_block(project_title, lines)
-    return []
+        rows = _parse_reference_oscillator_stability_block(project_title, lines)
+    elif "相对频率偏差" in title_text or "Relative Frequency Deviation" in title_text:
+        rows = _parse_reference_oscillator_relative_block(project_title, lines)
+    elif "开机特性" in title_text or "Warm-up" in title_text:
+        rows = _parse_reference_oscillator_warmup_block(project_title, lines)
+    else:
+        rows = []
+    if "▽" in project_title or "▽" in content:
+        for row in rows:
+            row["__cnas_scope"] = "out_of_scope"
+    return rows
 
 
 def _merge_header_rows(header_rows: list[list[str]]) -> list[str]:
@@ -3377,7 +3967,12 @@ def _is_structural_header_row(row: list[str]) -> bool:
 def _classify_table_row(row: list[str], headers: list[str]) -> str:
     if not row or all(not str(cell or "").strip() for cell in row):
         return "empty"
-    if _is_pure_unit_row(row) or _is_effective_unit_row(row) or _is_contextual_unit_row(row, headers):
+    if (
+        _is_pure_unit_row(row)
+        or _is_effective_unit_row(row)
+        or _is_contextual_unit_row(row, headers)
+        or _is_header_bound_unit_row(row, headers)
+    ):
         return "unit"
     if _is_structural_header_row(row):
         return "structural_header"
@@ -3397,11 +3992,31 @@ def _phase1_build_document_context(md_text: str, llm_client: Any = None) -> Docu
     )
 
 
+def _is_heading_only_block(title: str, content: str) -> bool:
+    return _clean_header_text(title) == _clean_header_text(content)
+
+
+def _table_has_phase_noise_signature(table_data: list[list[str]]) -> bool:
+    table_text = " ".join(str(cell or "") for row in table_data for cell in row).lower()
+    return "dbc/hz" in table_text and ("offset" in table_text or "偏置" in table_text)
+
+
 def _phase2_collect_artifacts(blocks: list[tuple[str, str]]) -> tuple[list[TableArtifact], list[FlatBlockArtifact]]:
     table_artifacts: list[TableArtifact] = []
     flat_artifacts: list[FlatBlockArtifact] = []
     table_pattern = re.compile(r'(?is)<table.*?</table>')
+    pending_phase_noise_title = ""
     for title, content in blocks:
+        title_lower = _clean_header_text(title).lower()
+        if (
+            _is_heading_only_block(title, content)
+            and ("phase noise" in title_lower or "相位噪声" in title)
+        ):
+            # Some PDFs emit the next numeric heading before the previous
+            # table. Keep this title only for a table whose headers prove it
+            # is the phase-noise table; do not guess from visual adjacency.
+            pending_phase_noise_title = title
+            continue
         if is_skip_block(title, content):
             continue
         if "<table" in content:
@@ -3410,7 +4025,11 @@ def _phase2_collect_artifacts(blocks: list[tuple[str, str]]) -> tuple[list[Table
                     continue
                 table_data = parse_table_cells(table_html)
                 if table_data:
-                    table_artifacts.append(TableArtifact(project_title=title, table_html=table_html, table_data=table_data))
+                    project_title = title
+                    if pending_phase_noise_title and _table_has_phase_noise_signature(table_data):
+                        project_title = pending_phase_noise_title
+                        pending_phase_noise_title = ""
+                    table_artifacts.append(TableArtifact(project_title=project_title, table_html=table_html, table_data=table_data))
         else:
             flat_artifacts.append(FlatBlockArtifact(project_title=title, content=content))
     return table_artifacts, flat_artifacts
@@ -3423,6 +4042,54 @@ def _phase4_parse_artifact_rows(table_artifacts: list[TableArtifact], flat_artif
     for artifact in flat_artifacts:
         rows.extend(_parse_flat_parameter_block(artifact.project_title, artifact.content))
     return rows
+
+
+def _split_embedded_section_tables(
+    table_data: list[list[str]],
+    project_title: str,
+) -> list[tuple[str, list[list[str]]]]:
+    """Split adjacent parameter tables accidentally merged by PDF->HTML.
+
+    MinerU occasionally emits a second parameter heading as a ``colspan`` row
+    inside the preceding ``<table>``.  ``parse_table_cells`` expands that row
+    to identical cells, so the normal header/data classifier would otherwise
+    treat the heading as a measurement row and apply the previous table's
+    headers to it.  Only split rows whose cells are identical and whose text
+    resolves to a known parameter section; ordinary repeated measurement
+    values are left untouched.
+    """
+    if len(table_data) < 2:
+        return [(project_title, table_data)]
+
+    boundaries: list[tuple[int, str]] = []
+    for index, row in enumerate(table_data[1:], start=1):
+        values = [str(cell or "").strip() for cell in row]
+        if not values or not values[0] or any(value != values[0] for value in values[1:]):
+            continue
+        marker = values[0]
+        # A merged heading is normally numbered (e.g. ``10 1s...``) and
+        # contains descriptive text.  Require a resolvable section rule so a
+        # uniform data row cannot be mistaken for a boundary.
+        if not re.match(r"^\s*\d+(?:\.\d+)?\s+\S", marker):
+            continue
+        if _match_section_rule(marker) == "unknown":
+            continue
+        boundaries.append((index, marker))
+
+    if not boundaries:
+        return [(project_title, table_data)]
+
+    segments: list[tuple[str, list[list[str]]]] = []
+    start = 0
+    current_title = project_title
+    for boundary_index, marker in boundaries:
+        if boundary_index > start:
+            segments.append((current_title, table_data[start:boundary_index]))
+        current_title = marker
+        start = boundary_index + 1
+    if start < len(table_data):
+        segments.append((current_title, table_data[start:]))
+    return [(title, data) for title, data in segments if data]
 
 
 def _phase5_assemble_result(meta: dict[str, Any], rows: list[dict[str, Any]], meta_debug: dict[str, Any]) -> dict[str, Any]:
@@ -3446,6 +4113,14 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     """Override table parsing to carry forward unit rows into numeric cells."""
     if not table_data:
         return []
+
+    embedded_segments = _split_embedded_section_tables(table_data, project_title)
+    if len(embedded_segments) > 1:
+        split_rows: list[dict] = []
+        for segment_title, segment_data in embedded_segments:
+            split_rows.extend(parse_table_to_rows(segment_data, segment_title))
+        return split_rows
+
     section_rule = _match_section_rule(project_title)
 
     if len(table_data) == 1:
@@ -3468,6 +4143,14 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             if unit and normalized_value != value and not _value_has_embedded_unit(value):
                 unit_inherited = True
             details[key] = normalized_value
+
+            # Preserve the historical short-key view for one-row inline
+            # tables.  Some downstream reports/tests address fields as
+            # ``设定值``/``标准值`` while the parser also keeps the richer
+            # bilingual header (including its unit) as the primary key.
+            short_key = re.sub(r"\s*[（(][^（）()]*[）)]", "", key).strip()
+            if short_key and short_key != key:
+                details.setdefault(short_key, normalized_value)
 
             matched_measured_alias, preferred_measured_alias = _should_alias_to_measured(key)
             if matched_measured_alias:
@@ -3508,6 +4191,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                     row["__parser_meta"]["header_rules"],
                     section_rule=row["__parser_meta"]["section_rule"],
                 )
+                _annotate_nominal_reference_error_convention([row])
+                _apply_table_nominal_derivations([row])
                 return [row]
         return []
 
@@ -3525,7 +4210,63 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         unit = _extract_units_from_header(header)
         current_units.append(unit)
 
-    for source_row in table_data[data_start_idx:]:
+    # MinerU occasionally emits the first numeric row before its unit row:
+    #   10.0 | 9.999999780 | ...
+    #   (μs) | (μs)         | ...
+    # The normal forward-only unit carry would leave that first row unitless.
+    # Pre-scan only the initial unit-less group and attach a following unit row
+    # to the immediately preceding data row.  Once a unit group is established,
+    # subsequent unit rows continue to apply forward (the usual table layout).
+    source_rows = [list(source_row) for source_row in table_data[data_start_idx:]]
+    retroactive_unit_rows: set[int] = set()
+    lookahead_units = list(current_units)
+    for relative_index, source_row in enumerate(source_rows):
+        if _classify_table_row(source_row, headers) != "unit":
+            continue
+
+        row_units = _extract_row_units(source_row)
+        previous_relative_index = relative_index - 1
+        if (
+            previous_relative_index >= 0
+            and not any(lookahead_units)
+            and _classify_table_row(source_rows[previous_relative_index], headers) == "data"
+        ):
+            previous_row = source_rows[previous_relative_index]
+            attached_any = False
+            for column_index, unit in enumerate(row_units):
+                if not unit or column_index >= len(previous_row):
+                    continue
+                previous_value = str(previous_row[column_index] or "").strip()
+                if not previous_value or _value_has_embedded_unit(previous_value):
+                    continue
+                key = headers[column_index] if column_index < len(headers) else ""
+                normalized = _attach_unit(previous_value, unit, key)
+                if normalized != previous_value:
+                    previous_row[column_index] = normalized
+                    attached_any = True
+            if attached_any:
+                retroactive_unit_rows.add(previous_relative_index)
+
+        for column_index, unit in enumerate(row_units):
+            if column_index < len(lookahead_units) and unit:
+                lookahead_units[column_index] = unit
+
+    # 功率线性度表经常以合并单元格或空单元格表示“与上一行频率相同”。
+    # 这里只对明确的功率线性度分组补全频率条件，避免把通用表格中的空白
+    # 误当作可继承数据。
+    project_title_lower = str(project_title or "").lower()
+    power_linearity_frequency_columns = (
+        [
+            index
+            for index, header in enumerate(headers)
+            if "frequency" in str(header or "").lower() or "频率" in str(header or "")
+        ]
+        if "power linearity" in project_title_lower or "功率线性度" in project_title_lower
+        else []
+    )
+    previous_power_linearity_conditions: dict[int, str] = {}
+
+    for relative_index, source_row in enumerate(source_rows):
         row = list(source_row)
         row_kind = _classify_table_row(row, headers)
         if row_kind == "empty":
@@ -3550,6 +4291,15 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                     current_units[i] = new_unit
             continue
 
+        if power_linearity_frequency_columns:
+            row = list(row)
+            for index in power_linearity_frequency_columns:
+                value = _normalize_value_text(row[index]) if index < len(row) else ""
+                if value:
+                    previous_power_linearity_conditions[index] = value
+                elif index in previous_power_linearity_conditions:
+                    row[index] = previous_power_linearity_conditions[index]
+
         if headers and "卫星" in headers[0]:
             current_satellite = row[0].strip() if row else None
             if current_satellite and current_satellite not in ["", "0", "5", "10", "15", "20", "25", "30", "35", "40", "AGC"]:
@@ -3565,7 +4315,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         )
 
         details = {}
-        unit_inherited = False
+        unit_inherited = relative_index in retroactive_unit_rows
         source_header_units: dict[str, str] = {}
         for i, cell in enumerate(row):
             key = headers[i] if i < len(headers) else f"列{i+1}"
@@ -3600,6 +4350,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 details,
                 parse_source="html_table",
                 section_rule=_match_section_rule(row_project_title),
+                declared_headers=headers,
             )
             if not row_data:
                 continue
@@ -3627,6 +4378,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             )
             rows.append(row_data)
 
+    _annotate_nominal_reference_error_convention(rows)
+    _apply_table_nominal_derivations(rows)
     return rows
 
 
@@ -3649,6 +4402,7 @@ def parse_md_to_json(
     """解析MD文件为JSON"""
     md_file = Path(md_path)
     md_text = md_file.read_text(encoding='utf-8', errors='ignore')
+    md_text = _repair_markdown_mojibake(md_text)
     if progress_callback is not None:
         progress_callback("meta_extract_start", 0, 1, "头部信息解析")
     context = _phase1_build_document_context(md_text, llm_client=llm_client)

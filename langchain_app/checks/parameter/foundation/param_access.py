@@ -101,13 +101,54 @@ def _repair_legacy_reference_oscillator_contract(contract: Dict[str, Any]) -> Di
     return normalized
 
 
+def _repair_legacy_measurement_accuracy_contract(
+    param: Dict[str, Any],
+    contract: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Repair cached frequency/period measurement contracts made by old rules.
+
+    Old JSON used range targets for every ``Frequency/Period Measurement``
+    section.  This migration only reclassifies rows that contain the complete
+    reference, indicated value, error and uncertainty evidence required for an
+    accuracy comparison, so it cannot turn a genuine range row into a match.
+    """
+    normalized = normalize_parameter_contract(contract)
+    target = _coerce_text(normalized.get("semantic_target")).lower()
+    family = _coerce_text(normalized.get("unit_family")).lower()
+    title = " ".join(
+        _coerce_text(param.get(key))
+        for key in ("项目名称", "param_name", "参数名称", "项目")
+        if _coerce_text(param.get(key))
+    ).lower()
+    has_accuracy_evidence = all(
+        _coerce_text(normalized.get(key))
+        for key in ("reference_value", "measure_value", "error_value", "cert_u")
+    )
+    if not has_accuracy_evidence:
+        return normalized
+    if (
+        target == "frequency_range"
+        and family == "frequency"
+        and ("frequency measurement" in title or "频率测量" in title)
+    ):
+        normalized["semantic_target"] = "frequency_accuracy"
+    elif (
+        target == "period_range"
+        and family == "time"
+        and ("period measurement" in title or "周期测量" in title)
+    ):
+        normalized["semantic_target"] = "period_accuracy"
+    return normalized
+
+
 def _get_parameter_contract(param: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(param, dict):
         return {}
     for key in ("__parameter_contract", "parameter_contract"):
         value = param.get(key)
         if isinstance(value, dict):
-            return _repair_legacy_reference_oscillator_contract(value)
+            normalized = _repair_legacy_reference_oscillator_contract(value)
+            return _repair_legacy_measurement_accuracy_contract(param, normalized)
     return {}
 
 

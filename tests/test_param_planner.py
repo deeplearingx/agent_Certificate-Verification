@@ -709,6 +709,46 @@ def test_request_planner_decision_captures_structured_llm_error():
     assert result.error_code == "AuthenticationError"
 
 
+def test_request_planner_decision_retries_once_after_structured_parse_error():
+    class ParseThenRecoverLLM:
+        def __init__(self):
+            self.calls = 0
+
+        def invoke_structured(self, user_prompt, output_model, system_prompt=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise ValueError("JSON schema parse failed")
+            return output_model(
+                action="abstain",
+                semantic_target="",
+                field_bindings={},
+                candidate_slots=[],
+                confidence=0.0,
+                abstain_reason="insufficient evidence",
+            )
+
+    llm = ParseThenRecoverLLM()
+    result = request_planner_decision(
+        llm_client=llm,
+        criterion="JJF 1471-2014",
+        param_name="RF CW Frequency",
+        section_label="RF CW Frequency",
+        parser_meta={},
+        normalized_fields={},
+        raw_field_summary=[],
+        deterministic_rationale="same basis but no compatible candidate",
+        candidate_summaries=[],
+        semantic_whitelist=("frequency_accuracy",),
+    )
+
+    assert result.request_ok
+    assert result.decision is not None
+    assert result.decision.action == "abstain"
+    assert result.attempt_count == 2
+    assert result.retried_structured_parse
+    assert llm.calls == 2
+
+
 def test_planner_output_model_rejects_invalid_schema_values():
     output_model = _build_planner_output_model(
         semantic_whitelist=("frequency_accuracy", "period_accuracy"),
@@ -1359,6 +1399,19 @@ def test_write_planner_trace_sidecar(tmp_path):
     payload = json.loads(output_path.read_text(encoding="utf-8"))
     assert payload["trace_count"] == 1
     assert payload["traces"][0]["trace_id"] == "abc123"
+
+
+def test_write_planner_trace_sidecar_serializes_runtime_paths(tmp_path):
+    source_path = tmp_path / "source.json"
+    output_path = parameter_module._write_planner_trace_sidecar(
+        json_file=str(source_path),
+        cfg=build_config(tmp_path),
+        traces=[{"trace_id": "path-trace", "source_path": source_path}],
+    )
+
+    assert output_path is not None
+    payload = json.loads(output_path.read_text(encoding="utf-8"))
+    assert payload["traces"][0]["source_path"] == str(source_path)
 
 
 def test_semantic_auditor_shadow_records_trace_without_mutating_selection(tmp_path):

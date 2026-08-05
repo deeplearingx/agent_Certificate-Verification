@@ -435,6 +435,30 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         self.assertEqual(outcome.selected_candidate.source["measured"], "频率")
         self.assertEqual(outcome.audit.selected_target_relation, "exact")
 
+    def test_frequency_measurement_range_can_select_generic_frequency_accuracy_band(self):
+        kb_entries = [
+            {
+                "file_code": "JJG 841",
+                "measured": "频率",
+                "measure_range_text": "10 Hz～50 GHz",
+                "uncertainty": {"type": "Urel", "value_display": "Urel=2×10⁻¹¹"},
+            },
+        ]
+        outcome = select_basis_with_audit(
+            basis_code="JJG 841-2012",
+            section_label="4 频率测量范围(Frequency Measurement Range)",
+            param_name="4 频率测量范围(Frequency Measurement Range)",
+            point_text="Band 1 频率 238 MHz 允许范围 ≤250 MHz U=1 MHz",
+            cert_u="1 MHz",
+            measure_value="238 MHz",
+            point_value="Band 1",
+            kb_entries=kb_entries,
+        )
+
+        self.assertIsNotNone(outcome.selected_candidate)
+        self.assertEqual(outcome.selected_candidate.source["measured"], "频率")
+        self.assertEqual(outcome.selected_candidate.capability_target, "frequency_accuracy")
+
     def test_period_accuracy_prefers_period_candidate_over_time_interval_fallback(self):
         kb_entries = [
             {
@@ -468,6 +492,75 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         self.assertEqual(outcome.selected_candidate.capability_target, "period_accuracy")
         self.assertEqual(outcome.selected[0].capability_target, "period_accuracy")
         self.assertEqual(outcome.audit.selected_target_relation, "exact")
+
+    def test_time_interval_prefers_explicit_pulse_function_label_over_broader_target(self):
+        kb_entries = [
+            {
+                "file_code": "JJF 1902",
+                "measured": "连续脉冲周期",
+                "measure_range_text": "1 ns～10 s",
+                "uncertainty": {"type": "U", "value_display": "U=2.4ns"},
+            },
+            {
+                "file_code": "JJF 1902",
+                "measured": "两个单脉冲间的时间间隔",
+                "measure_range_text": "1 ns～10 s",
+                "uncertainty": {"type": "U", "value_display": "U=1.2ns"},
+            },
+        ]
+        outcome = select_basis_with_audit(
+            basis_code="JJF 1902-2021",
+            section_label="2 连续脉冲周期(Continuous Pulse Cycle)",
+            param_name="2 连续脉冲周期(Continuous Pulse Cycle)",
+            point_text="标称值 5 ns 测量值 3.1 ns 误差 1.9 ns",
+            cert_u="2.4 ns",
+            measure_value="3.1 ns",
+            reference_value="5 ns",
+            error_value="1.9 ns",
+            point_value="5 ns",
+            kb_entries=kb_entries,
+        )
+
+        self.assertIsNotNone(outcome.selected_candidate)
+        self.assertEqual(outcome.selected_candidate.source["measured"], "连续脉冲周期")
+
+    def test_time_interval_kb_labels_map_to_direct_semantic_targets(self):
+        expected_targets = {
+            "脉冲上升、下降时间": "rise_time",
+            "延迟时间": "transmission_delay",
+            "脉冲幅度": "power_accuracy",
+            "直流偏置电压": "power_accuracy",
+        }
+        for measured, expected_target in expected_targets.items():
+            capability = infer_kb_capability(
+                {
+                    "file_code": "JJF 1902",
+                    "measured": measured,
+                    "measure_range_text": "1 ns～10 s" if "时间" in measured else "0.5 V～10 V",
+                    "uncertainty": {"type": "U", "value_display": "U=1ns"},
+                }
+            )
+            self.assertEqual(capability.capability_target, expected_target)
+
+    def test_pulse_fall_time_routes_to_shared_rise_fall_time_target(self):
+        cert_point, _ = normalize_cert_point(
+            basis_code="JJF 1902-2021",
+            section_label="8 脉冲下降时间(Pulse Fall Time)",
+            param_name="8 脉冲下降时间(Pulse Fall Time)",
+            point_text="脉冲宽度 2 ms；下降时间 1.7 ns；U(k=2) 0.4 ns",
+            cert_u="0.4 ns",
+            measure_value="1.7 ns",
+            parameter_contract={
+                "semantic_target": "period_range",
+                "measure_value": "1.7 ns",
+                "cert_u": "0.4 ns",
+                "unit_family": "time",
+                "confidence": 0.75,
+            },
+            parser_meta={"section_rule": "period_range", "section_rule_confidence": 0.9},
+        )
+
+        self.assertEqual(cert_point.semantic_target, "rise_time")
 
     def test_period_accuracy_kb_u_entry_is_exact_not_cross_target_fallback(self):
         kb_entries = [
@@ -1140,6 +1233,34 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         self.assertIsNotNone(outcome.selected_candidate)
         self.assertEqual(outcome.selected_candidate.source["measure_range_text"], "1～1000")
 
+    def test_count_accuracy_accepts_reference_nominal_error_table_without_indicated_value(self):
+        contract = build_parameter_contract(
+            project_title="2 计数准确度(Counter Accuracy)",
+            details={
+                "标准值 (Reference)": "5000 次",
+                "标称值 (Nominal)": "5000 次",
+                "误差 (Error)": "0 次",
+                "允许范围 (Limit)": "±1 次",
+                "U (k=2)": "1 次",
+            },
+            section_rule="count_accuracy",
+        )
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF 1686-2018",
+            section_label="2 计数准确度(Counter Accuracy)",
+            param_name="2 计数准确度(Counter Accuracy)",
+            point_text="",
+            cert_u=contract["cert_u"],
+            parameter_contract=contract,
+            semantic_whitelist=("count_accuracy",),
+        )
+
+        outcome = select_kb_candidates(cert_point, semantic, KB_ENTRIES)
+
+        self.assertTrue(cert_point.required_fields_ok)
+        self.assertIsNotNone(outcome.selected_candidate)
+        self.assertEqual(outcome.selected_candidate.source["measure_range_text"], "1001～10000")
+
     def test_count_accuracy_selects_middle_count_band_for_boundary_value(self):
         outcome = _select(
             "2 计数准确度(Count Accuracy)",
@@ -1182,6 +1303,29 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         self.assertEqual(payload["status"], "PASS")
         self.assertIn("原始范围=≥1.5μs～24h", payload["reason"])
 
+    def test_frequency_candidate_band_uses_cnas_range_not_uncertainty(self):
+        candidate = normalize_kb_candidate(
+            {
+                "file_code": "JJF1471",
+                "measured": "载波频率偏差",
+                "measure_range_text": "（0～100）Hz",
+                "uncertainty": {"type": "U", "value_display": "U=4.8Hz"},
+            }
+        )
+        self.assertEqual(candidate.band_kind, "range")
+        self.assertEqual(candidate.band_lower, 0.0)
+        self.assertEqual(candidate.band_upper, 100.0)
+
+        payload = json.loads(
+            verify_range_logic(
+                "54.23 Hz",
+                candidate.source["measure_range_text"],
+                selected_candidate=candidate,
+            )
+        )
+        self.assertEqual(payload["status"], "PASS")
+        self.assertIn("[0 Hz, 100 Hz]", payload["reason"])
+
     def test_verify_range_logic_marks_evm_below_capability_lower_bound_as_review(self):
         cert_point, semantic = normalize_cert_point(
             basis_code="JJF 1471-2014",
@@ -1223,6 +1367,20 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         self.assertEqual(payload["status"], "PASS")
         self.assertEqual(payload["cert_kind"], "relative")
         self.assertEqual(payload["comparison_mode"], "interval_bounds")
+
+    def test_verify_uncertainty_logic_converts_jjf2197_urel_by_set_value(self):
+        payload = json.loads(
+            verify_uncertainty_logic(
+                "1.0×10^-8",
+                "3.0×10^-8",
+                "Urel=3×10^-8",
+                relative_reference_label="设定值",
+            )
+        )
+        self.assertEqual(payload["status"], "PASS")
+        self.assertEqual(payload["cert_kind"], "unknown")
+        self.assertEqual(payload["kb_kind"], "relative")
+        self.assertIn("3e-16", payload["conversion_summary"])
 
     def test_verify_uncertainty_logic_parses_absolute_kb_u_with_prefix_for_seconds_per_day(self):
         payload = json.loads(verify_uncertainty_logic("8.64 s/d", "0.02 s/d", "U=0.011s/d"))
@@ -1454,6 +1612,31 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         self.assertIsNotNone(outcome.selected_candidate)
         self.assertEqual(outcome.selected_candidate.source["measured"], "非谐波抑制")
 
+    def test_spectral_purity_exactly_routes_out_of_band_rejection(self):
+        kb_entry = {
+            "file_code": "JJF(电子)0029-2019",
+            "measured": "带外抑制",
+            "measure_range_text": "-90 dBc～-20 dBc",
+            "uncertainty": {"type": "U", "value_display": "U=0.82dB"},
+        }
+        capability = infer_kb_capability(kb_entry)
+        self.assertEqual(capability.capability_target, "spectral_purity")
+
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF(电子)0029-2019",
+            section_label="10 带外抑制(Out of Band Rejection)",
+            param_name="10 带外抑制(Out of Band Rejection)",
+            point_text="GLONASS-L1 | 8.3345 MHz | -44.8 dBc",
+            cert_u="U=0.9 dB",
+            measure_value="-44.8 dBc",
+            reference_value="-44.8 dBc",
+            point_value="8.3345 MHz",
+        )
+        outcome = select_kb_candidates(cert_point, semantic, [kb_entry])
+        self.assertIsNotNone(outcome.selected_candidate)
+        self.assertEqual(outcome.selected_candidate.capability_target, "spectral_purity")
+        self.assertEqual(outcome.selected_candidate.source["measured"], "带外抑制")
+
     def test_infer_kb_capability_supports_new_vswr_and_impedance_targets(self):
         vswr_cap = infer_kb_capability(EXTRA_KB_ENTRIES[0])
         self.assertEqual(vswr_cap.capability_target, "vswr_accuracy")
@@ -1505,6 +1688,162 @@ class ParameterSelectorStabilityTest(unittest.TestCase):
         outcome = select_kb_candidates(cert_point, semantic, [EXTRA_KB_ENTRIES[1]])
         self.assertIsNotNone(outcome.selected_candidate)
         self.assertEqual(outcome.selected_candidate.capability_target, "impedance_accuracy")
+
+    def test_same_basis_channel_count_candidate_is_selected_deterministically(self):
+        kb_entry = {
+            "file_code": "JJF(电子)0029-2019",
+            "measured": "接收通道数",
+            "measure_range_text": "10个～100个",
+            "uncertainty": {"type": "U", "value_display": "U=1"},
+        }
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF(电子)0029-2019",
+            section_label="接收通道数(Number of Receiving Channels)",
+            param_name="接收通道数(Number of Receiving Channels)",
+            point_text="标称值:12个 测量值:12个",
+            cert_u="U=1个",
+            measure_value="12个",
+            reference_value="12个",
+        )
+        candidate_id = normalize_kb_candidate(kb_entry).candidate_id
+
+        deterministic = select_kb_candidates(cert_point, semantic, [kb_entry])
+        self.assertIsNotNone(deterministic.selected_candidate)
+        self.assertEqual(deterministic.selected_candidate.candidate_id, candidate_id)
+        self.assertEqual(deterministic.selected_candidate.capability_target, "count_accuracy")
+
+        replay = select_kb_candidates(
+            cert_point,
+            semantic,
+            [kb_entry],
+            llm_nominated_candidate_ids=[candidate_id],
+        )
+        self.assertIsNotNone(replay.selected_candidate)
+        self.assertEqual(replay.selected_candidate.candidate_id, candidate_id)
+        self.assertEqual(replay.selected_candidate.capability_target, "count_accuracy")
+
+    def test_llm_nomination_does_not_equate_dbm_power_with_db_gain(self):
+        kb_entry = {
+            "file_code": "JJF(电子)0029-2019",
+            "measured": "增益",
+            "measure_range_text": "0 dB～60 dB",
+            "uncertainty": {"type": "U", "value_display": "U=0.84dB"},
+        }
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF(电子)0029-2019",
+            section_label="增益(Gain)",
+            param_name="增益(Gain)",
+            point_text="测量值:29.9 dBm 误差:0.1 dB",
+            cert_u="U=0.9dB",
+            measure_value="29.9 dBm",
+            error_value="0.1 dB",
+        )
+        candidate_id = normalize_kb_candidate(kb_entry).candidate_id
+
+        replay = select_kb_candidates(
+            cert_point,
+            semantic,
+            [kb_entry],
+            llm_nominated_candidate_ids=[candidate_id],
+        )
+
+        self.assertIsNone(replay.selected_candidate)
+        self.assertIn("primary unit mismatch cert=dbm, kb=db", replay.candidate_reasons[candidate_id])
+
+    def test_gnss_carrier_relative_frequency_deviation_uses_frequency_capability(self):
+        kb_entry = {
+            "file_code": "JJF(电子)0029-2019",
+            "measured": "频率",
+            "measure_range_text": "300 MHz～3 GHz",
+            "u_text": "Urel=4×10⁻⁸",
+        }
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF(电子)0029-2019",
+            section_label="9 相对频率偏差(Relative Frequency Deviation)",
+            param_name="9 相对频率偏差(Relative Frequency Deviation)",
+            point_text="BDS-B1 标称值 1561.098 MHz 相对频率偏差 -1.2×10^-8",
+            cert_u="U=5.0×10^-8",
+            reference_value="1561.098 MHz",
+            measure_value="1561.098018 MHz",
+            error_value="-1.2×10^-8",
+            parameter_contract={"semantic_target": "reference_oscillator", "semantic_subtype": "relative_frequency_deviation"},
+        )
+
+        outcome = select_kb_candidates(cert_point, semantic, [kb_entry])
+
+        self.assertEqual(cert_point.semantic_target, "frequency_accuracy")
+        self.assertIsNotNone(outcome.selected_candidate)
+        self.assertEqual(outcome.selected_candidate.capability_target, "frequency_accuracy")
+
+    def test_jjf_electronic_0029_frequency_range_kb_label_is_selectable(self):
+        kb_entry = {
+            "file_code": "JJF(电子)0029-2019",
+            "measured": "频率范围",
+            "measure_range_text": "300 MHz～3 GHz",
+            "uncertainty": {"type": "U", "value_display": "U=55Hz"},
+        }
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF(电子)0029-2019",
+            section_label="3 频率范围(Frequency Range)",
+            param_name="3 频率范围(Frequency Range)",
+            point_text="BDS-B1 测量值 1561.098000 MHz",
+            cert_u="U=0.055 kHz",
+            measure_value="1561.098000 MHz",
+        )
+
+        outcome = select_kb_candidates(cert_point, semantic, [kb_entry])
+
+        self.assertIsNotNone(outcome.selected_candidate)
+        self.assertEqual(outcome.selected_candidate.capability_target, "frequency_range")
+
+    def test_noise_factor_outside_same_basis_kb_scope_remains_review(self):
+        kb_entry = {
+            "file_code": "JJF(电子)0029-2019",
+            "measured": "噪声系数",
+            "measure_range_text": "3 dB～10 dB",
+            "u_text": "U=0.3dB",
+        }
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF(电子)0029-2019",
+            section_label="5 噪声系数(Noise Factor)",
+            param_name="5 噪声系数(Noise Factor)",
+            point_text="BDS-B1 噪声系数 1.2 dB",
+            cert_u="U=0.3 dB",
+            measure_value="1.2 dB",
+            error_value="1.2 dB",
+            parameter_contract={"semantic_target": "power_accuracy"},
+            semantic_whitelist=("noise_factor",),
+        )
+
+        outcome = select_kb_candidates(cert_point, semantic, [kb_entry])
+
+        self.assertEqual(cert_point.semantic_target, "noise_factor")
+        self.assertIsNone(outcome.selected_candidate)
+        self.assertIn("capability scope excludes", next(iter(outcome.candidate_reasons.values())))
+        self.assertIn("KB能力范围未覆盖", outcome.rationale)
+
+    def test_noise_factor_in_same_basis_kb_scope_is_selectable(self):
+        kb_entry = {
+            "file_code": "JJF(电子)0029-2019",
+            "measured": "噪声系数",
+            "measure_range_text": "3 dB～10 dB",
+            "u_text": "U=0.3dB",
+        }
+        cert_point, semantic = normalize_cert_point(
+            basis_code="JJF(电子)0029-2019",
+            section_label="5 噪声系数(Noise Factor)",
+            param_name="5 噪声系数(Noise Factor)",
+            point_text="BDS-B1 噪声系数 5.0 dB",
+            cert_u="U=0.3 dB",
+            measure_value="5.0 dB",
+            error_value="5.0 dB",
+        )
+
+        outcome = select_kb_candidates(cert_point, semantic, [kb_entry])
+
+        self.assertEqual(cert_point.semantic_target, "noise_factor")
+        self.assertIsNotNone(outcome.selected_candidate)
+        self.assertEqual(outcome.selected_candidate.capability_target, "noise_factor")
 
 
 if __name__ == "__main__":

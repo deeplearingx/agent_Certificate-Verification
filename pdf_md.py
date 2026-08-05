@@ -226,6 +226,20 @@ def _apply_default_lmdeploy_kwargs(backend: str, kwargs: dict) -> dict:
     return normalized_kwargs
 
 
+def _resolve_windows_hybrid_backend(backend: str) -> str:
+    """Avoid the unusable lmdeploy auto-import path on Windows by default.
+
+    The installed PyTorch/Transformers backend still uses CUDA.  Users who
+    maintain a working lmdeploy installation can opt back into auto selection
+    with ``MINERU_WINDOWS_HYBRID_BACKEND=hybrid-auto-engine``.
+    """
+    normalized = str(backend or "").strip().lower()
+    if os.name != "nt" or normalized != "hybrid-auto-engine":
+        return backend
+    override = str(os.getenv("MINERU_WINDOWS_HYBRID_BACKEND", "") or "").strip()
+    return override or "hybrid-transformers"
+
+
 def _apply_default_mineru_runtime_env(backend: str) -> None:
     """Stabilize MinerU model loading and hybrid parsing unless caller overrides it.
 
@@ -315,6 +329,7 @@ def do_parse_md_only(
     当 MINERU_KEEP_DEBUG_ARTIFACTS=1 时额外输出 middle.json 和
     model.json；content list、原始 PDF 和 bbox 可视化文件仍不输出。
     """
+    backend = _resolve_windows_hybrid_backend(backend)
     kwargs = _apply_default_lmdeploy_kwargs(backend, kwargs)
     _apply_default_mineru_runtime_env(backend)
 
@@ -497,6 +512,7 @@ def parse_doc_md_only(
     **kwargs
 ):
     try:
+        backend = _resolve_windows_hybrid_backend(backend)
         kwargs = _apply_default_lmdeploy_kwargs(backend, kwargs)
         _apply_default_mineru_runtime_env(backend)
         file_name_list = []

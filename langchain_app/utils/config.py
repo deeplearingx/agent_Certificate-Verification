@@ -15,6 +15,30 @@ from typing import Any, Optional
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 
 
+def load_project_dotenv(dotenv_path: Optional[Path] = None) -> bool:
+    """Load the project's optional ``.env`` without overwriting real environment variables.
+
+    All application entry points construct :class:`AppConfig`, so configuration needs
+    to be loaded here rather than relying on one particular Streamlit or CLI launcher.
+    A process-level environment variable still wins, which keeps deployment secrets out
+    of the repository and makes CI overrides predictable.
+    """
+    path = Path(dotenv_path or (ROOT_DIR / ".env"))
+    if not path.is_file():
+        return False
+    try:
+        from dotenv import load_dotenv
+    except ModuleNotFoundError:
+        # ``python-dotenv`` is a declared runtime dependency.  Keep config loading
+        # usable for minimal installations instead of failing at module import time.
+        return False
+    return bool(load_dotenv(dotenv_path=path, override=False))
+
+
+# Load before AppConfig.from_env() reads DEEPSEEK_* and the LLM fallback switches.
+load_project_dotenv()
+
+
 def _env_str(name: str, default: str) -> str:
     value = os.getenv(name)
     return value if value not in (None, "") else default
@@ -104,6 +128,13 @@ class AppConfig:
     def from_env(cls) -> "AppConfig":
         """从环境变量加载配置"""
         root_dir = Path(os.getenv("PROJECT_ROOT", ROOT_DIR)).resolve()
+
+        def _env_path(name: str, default: Path) -> Path:
+            """将相对路径按项目根目录解释，保持与运行时命名空间一致。"""
+            value = _env_str(name, str(default))
+            path = Path(value)
+            return path if path.is_absolute() else (root_dir / path)
+
         return cls(
             root_dir=root_dir,
             api_key=_env_str("DEEPSEEK_API_KEY", ""),
@@ -114,12 +145,12 @@ class AppConfig:
             topk=_env_int("TOPK", 50),
             batch_size=_env_int("BATCH_SIZE", 5),
             max_workers=_env_int("MAX_WORKERS", 5),
-            embed_model_path=_env_str("EMBED_MODEL_PATH", str(root_dir / "models")),
-            cnas_db_dir=_env_str("CNAS_DB_DIR", str(root_dir / "vector_db" / "cnas_calibration")),
-            temperature_db_dir=_env_str("TEMPERATURE_DB_DIR", str(root_dir / "vector_db" / "temperature")),
-            general_cycle_db_dir=_env_str("GENERAL_CYCLE_DB_DIR", str(root_dir / "vector_db" / "general_cycle")),
-            huawei_cycle_db_dir=_env_str("HUAWEI_CYCLE_DB_DIR", str(root_dir / "vector_db" / "huawei_cycle")),
-            address_db_dir=_env_str("ADDRESS_DB_DIR", str(root_dir / "vector_db" / "address")),
+            embed_model_path=str(_env_path("EMBED_MODEL_PATH", root_dir / "models")),
+            cnas_db_dir=str(_env_path("CNAS_DB_DIR", root_dir / "vector_db" / "cnas_calibration")),
+            temperature_db_dir=str(_env_path("TEMPERATURE_DB_DIR", root_dir / "vector_db" / "temperature")),
+            general_cycle_db_dir=str(_env_path("GENERAL_CYCLE_DB_DIR", root_dir / "vector_db" / "general_cycle")),
+            huawei_cycle_db_dir=str(_env_path("HUAWEI_CYCLE_DB_DIR", root_dir / "vector_db" / "huawei_cycle")),
+            address_db_dir=str(_env_path("ADDRESS_DB_DIR", root_dir / "vector_db" / "address")),
             cnas_collection=_env_str("CNAS_COLLECTION", "calibration_data"),
             address_collection=_env_str("ADDRESS_COLLECTION", "calibration_address"),
             default_cycle=_env_str("DEFAULT_CYCLE", "12个月"),
@@ -129,11 +160,11 @@ class AppConfig:
             optional_match_threshold=_env_float("OPTIONAL_MATCH_THRESHOLD", 0.45),
             llm_temperature=_env_float("LOCATION_LLM_TEMPERATURE", 0.0),
             llm_max_tokens=_env_int("LOCATION_LLM_MAX_TOKENS", 256),
-            local_pdf_dir=Path(_env_str("LOCAL_PDF_DIR", str(root_dir / "local_pdf"))),
-            local_md_dir=Path(_env_str("LOCAL_MD_DIR", str(root_dir / "local_md"))),
-            local_json_dir=Path(_env_str("LOCAL_JSON_DIR", str(root_dir / "local_json"))),
-            final_reports_dir=Path(_env_str("FINAL_REPORTS_DIR", str(root_dir / "final_reports"))),
-            reports_dir=Path(_env_str("REPORTS_DIR", str(root_dir / "reports"))),
+            local_pdf_dir=_env_path("LOCAL_PDF_DIR", root_dir / "local_pdf"),
+            local_md_dir=_env_path("LOCAL_MD_DIR", root_dir / "local_md"),
+            local_json_dir=_env_path("LOCAL_JSON_DIR", root_dir / "local_json"),
+            final_reports_dir=_env_path("FINAL_REPORTS_DIR", root_dir / "final_reports"),
+            reports_dir=_env_path("REPORTS_DIR", root_dir / "reports"),
             parameter_planner_mode=_env_str("PARAMETER_PLANNER_MODE", "live"),
             parameter_planner_confidence_threshold=_env_float("PARAMETER_PLANNER_CONFIDENCE_THRESHOLD", 0.85),
             parameter_planner_candidate_limit=_env_int("PARAMETER_PLANNER_CANDIDATE_LIMIT", 20),

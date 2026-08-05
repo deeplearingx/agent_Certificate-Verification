@@ -125,6 +125,8 @@ def _resolve_input_sensitivity_business_override(
     error_val: str,
     limit_val: str,
 ) -> Optional[Tuple[str, str]]:
+    """Apply the project-specific text-integrity rule for input sensitivity."""
+
     cert_point = getattr(selection_result, "cert_point", None) if selection_result is not None else None
     semantic_target = _coerce_text(getattr(cert_point, "semantic_target", ""))
     if semantic_target != "input_sensitivity" and not _is_input_sensitivity_check_param_name(param_name):
@@ -153,6 +155,7 @@ def _resolve_input_sensitivity_business_override(
             "PASS",
             "按业务规则：输入灵敏度类参数仅检查文本是否存在乱码；当前文本正常，跳过依据核验并判定PASS",
         )
+
     return None
 
 

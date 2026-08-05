@@ -8,6 +8,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from langchain_app.retrieval.sync import version_manager as version_manager_module
+
 from langchain_app.retrieval.sync.version_manager import (
     ACTIVE_POINTER_FILENAME,
     SyncRecord,
@@ -237,3 +239,45 @@ class TestActivePointer:
         pointer_file.write_text("{invalid json", encoding="utf-8")
         result = read_active_pointer(str(tmp_path), "fallback_coll")
         assert result == "fallback_coll"
+
+    def test_resolve_without_pointer_uses_nonempty_legacy_collection(self, tmp_path, monkeypatch):
+        """没有 active pointer 时，不能落到空的 *_a 占位集合。"""
+        counts = {
+            "temperature_data_a": 0,
+            "temperature_data_b": 0,
+            "temperature_data": 8,
+        }
+        monkeypatch.setattr(
+            version_manager_module,
+            "_collection_count",
+            lambda _db_dir, collection: counts.get(collection, 0),
+        )
+
+        result = version_manager_module.resolve_active_collection(
+            str(tmp_path), "temperature_data_a"
+        )
+
+        assert result == "temperature_data"
+
+    def test_resolve_empty_pointer_falls_back_to_nonempty_legacy_collection(self, tmp_path, monkeypatch):
+        """指针存在但指向空集合时，仍应使用同一逻辑 KB 的非空集合。"""
+        write_active_pointer(
+            db_dir=str(tmp_path),
+            active_collection="calibration_address_a",
+        )
+        counts = {
+            "calibration_address_a": 0,
+            "calibration_address_b": 0,
+            "calibration_address": 52,
+        }
+        monkeypatch.setattr(
+            version_manager_module,
+            "_collection_count",
+            lambda _db_dir, collection: counts.get(collection, 0),
+        )
+
+        result = version_manager_module.resolve_active_collection(
+            str(tmp_path), "calibration_address_a"
+        )
+
+        assert result == "calibration_address"

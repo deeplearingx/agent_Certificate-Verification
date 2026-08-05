@@ -73,6 +73,40 @@ def test_build_parameter_contract_prefers_frequency_accuracy_for_frequency_error
     assert contract["unit_family"] == "frequency"
 
 
+def test_build_parameter_contract_promotes_structured_frequency_measurement_to_accuracy():
+    contract = build_parameter_contract(
+        project_title="4 频率测量(Frequency Measurement)",
+        details={
+            "通道 (Channel)": "A",
+            "标准值 (Reference)": "100.00000000 kHz",
+            "指示值 (Indicated)": "100.00000000 kHz",
+            "误差 (Error)": "0.0000 Hz",
+            "允许误差 (Limit)": "±0.003 Hz",
+            "U (k=2)": "0.0006 Hz",
+        },
+        section_rule="frequency_range",
+    )
+
+    assert contract["semantic_target"] == "frequency_accuracy"
+
+
+def test_build_parameter_contract_promotes_structured_period_measurement_to_accuracy():
+    contract = build_parameter_contract(
+        project_title="5 周期测量(Period Measurement)",
+        details={
+            "通道 (Channel)": "A",
+            "标准值 (Reference)": "10.0 ms",
+            "指示值 (Indicated)": "9.999780 ms",
+            "误差 (Error)": "-0.000220 ms",
+            "允许误差 (Limit)": "±0.0003 ms",
+            "U (k=2)": "0.000006 ms",
+        },
+        section_rule="period_range",
+    )
+
+    assert contract["semantic_target"] == "period_accuracy"
+
+
 def test_build_parameter_contract_routes_fixed_point_frequency_accuracy_to_reference_oscillator():
     contract = build_parameter_contract(
         project_title="5 频率准确度(Frequency Accuracy)",

@@ -57,6 +57,7 @@ d*/
 *.tmp
 *.pdf
 *.zip
+*.rar
 *.bin
 *.pt
 *.onnx

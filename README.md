@@ -91,26 +91,36 @@ document-verification-master/
 
 ## 环境准备
 
-推荐使用项目已有的 conda `langchain` 环境，或自行创建 Python 环境。
+推荐使用 GPU 运行环境 `docverify-gpu`（`D:\\conda_envs\\docverify-gpu`）。它已针对 Windows + RTX 40 系列完成 MinerU/lmdeploy 解析验收；旧的 `langchain` 环境保留用于兼容旧任务。
 
-### 方式一：使用已有 conda 环境
+### 方式一：使用 GPU 环境（推荐）
+
+```powershell
+conda activate D:\conda_envs\docverify-gpu
+D:\conda_envs\docverify-gpu\python.exe -m pytest -q --tb=short
+```
+
+Windows 首次安装环境：
+
+```powershell
+conda create -p D:\conda_envs\docverify-gpu python=3.11 -y
+D:\conda_envs\docverify-gpu\python.exe -m pip install -r requirements.txt
+```
+
+如果某份 PDF 缺少 `local_md/<证书号>.md`，请通过项目的正式 MinerU 入口回填缓存：
+
+```powershell
+D:\conda_envs\docverify-gpu\python.exe scripts\backfill_pdf_md.py <PDF路径>
+```
+
+参数核验的目录级测试会把仍无法产出 Markdown 或参数表仅为图片的证书返回为 `REVIEW`；
+不会将解析缺失错误判为 `FAIL`。
+
+### 方式二：使用旧的兼容环境
 
 ```powershell
 conda activate langchain
-```
-
-如果当前终端的 `conda run` 遇到中文编码问题，可以直接使用该环境的 Python：
-
-```powershell
 D:\conda_envs\langchain\python.exe -m pytest -q --tb=short
-```
-
-### 方式二：新建环境
-
-```bash
-conda create -n langchain python=3.11
-conda activate langchain
-pip install -r requirements.txt
 ```
 
 ## 配置说明
