@@ -87,10 +87,12 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "allowed_unit_families": {"frequency"},
             "range_probe_role": "condition_value",
             "error_probe_role": "error_value",
-            "uncertainty_probe_role": "condition_value",
+            # Universal uncertainty policy: Urel is based on the normalized
+            # certificate measurement (the calibration standard value), not
+            # on the nominal frequency setting in condition_value.
+            "uncertainty_probe_role": "measure_value",
             "axis_probe_role": "condition_value",
             "comparison_mode": "limit_error",
-            "certificate_limit_optional": True,
             "agent_eligible": False,
         },
         "output_frequency": {
@@ -149,14 +151,14 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "agent_eligible": False,
         },
         "oscilloscope_timebase_scale": {
-            # GJB 7691 publishes its timebase CMC against s/div, not against
-            # the total displayed interval.
+            # The CNAS range axis is s/div, but Urel is converted with the
+            # normalized certificate measurement value by the common policy.
             "text_aliases": (),
             "kb_aliases": (),
             "allowed_unit_families": {"time", "unknown"},
             "range_probe_role": "condition_value",
             "error_probe_role": "error_value",
-            "uncertainty_probe_role": "condition_value",
+            "uncertainty_probe_role": "measure_value",
             "axis_probe_role": "condition_value",
             "comparison_mode": "limit_error",
             "agent_eligible": False,
@@ -464,14 +466,14 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
     },
     "power_accuracy": {
         "oscilloscope_vertical_scale": {
-            # Candidate range uses V/div; uncertainty Ux still uses the
-            # calibrated voltage reference, not the vertical scale.
+            # Candidate range uses V/div; uncertainty Ux uses the normalized
+            # certificate measurement/standard value, not the vertical scale.
             "text_aliases": (),
             "kb_aliases": (),
             "allowed_unit_families": {"voltage_power"},
             "range_probe_role": "condition_value",
             "error_probe_role": "error_value",
-            "uncertainty_probe_role": "reference_value",
+            "uncertainty_probe_role": "measure_value",
             "axis_probe_role": "condition_value",
             "comparison_mode": "limit_error",
             "agent_eligible": False,
@@ -482,10 +484,11 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "allowed_unit_families": {"voltage_power"},
             "range_probe_role": "condition_value",
             "error_probe_role": "error_value",
-            "uncertainty_probe_role": "condition_value",
+            # Ux is the calibration standard value stored as measure_value;
+            # condition_value contains only the nominal level setting.
+            "uncertainty_probe_role": "measure_value",
             "axis_probe_role": "condition_value",
             "comparison_mode": "limit_error",
-            "certificate_limit_optional": True,
             "agent_eligible": False,
         },
         "voltage_amplitude": {
@@ -557,7 +560,7 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "allowed_unit_families": {"unknown", "voltage_power"},
             "range_probe_role": "condition_value",
             "error_probe_role": "error_value",
-            "uncertainty_probe_role": "condition_value",
+            "uncertainty_probe_role": "reference_value",
             "axis_probe_role": "condition_value",
             "comparison_mode": "limit_error",
             "agent_eligible": False,

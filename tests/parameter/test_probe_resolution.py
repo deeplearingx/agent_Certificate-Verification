@@ -158,6 +158,39 @@ def test_output_frequency_uses_reference_for_range_and_uncertainty_probes():
     )
 
 
+def test_uncertainty_probe_measurement_overrides_instrument_condition_role():
+    """All families convert KB Urel with the normalized standard value."""
+    kb = _kb(
+        target="frequency_accuracy",
+        subtype="oscilloscope_calibration_frequency",
+        measured="校准信号频率",
+    )
+    param = {
+        "__parameter_contract": {
+            "semantic_target": "frequency_accuracy",
+            "semantic_subtype": "oscilloscope_calibration_frequency",
+            "condition_axis": "frequency_band",
+            "condition_value": "1 kHz",
+            "nominal_value": "1 kHz",
+            "reference_value": "1.009 kHz",
+            "measure_value": "1.009 kHz",
+            "cert_u": "0.0001 kHz",
+            "unit_family": "frequency",
+        }
+    }
+
+    assert (
+        _resolve_uncertainty_probe_value(
+            param,
+            "1.009 kHz",
+            "-0.009 kHz",
+            selected_kb=kb,
+            reference_val="1.009 kHz",
+        )
+        == "1.009 kHz"
+    )
+
+
 def test_resolvers_run_without_nameerror():
     kb = _kb()
     param = {"项目名称": "频率准确度 frequency accuracy",

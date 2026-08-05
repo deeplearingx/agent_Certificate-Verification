@@ -283,6 +283,10 @@ def repair_counter_parameter_sequence(params: Iterable[Dict[str, Any]]) -> List[
         previous_result_unit = result_unit or previous_result_unit
 
     accuracy_rows: List[Dict[str, Any]] = []
+    indicated_repair_proposals: Dict[
+        tuple[Any, ...],
+        List[tuple[Dict[str, Any], str, str, Decimal]],
+    ] = {}
     for param in repaired:
         title_key = _key(_project_name(param))
         if not any(
@@ -295,10 +299,34 @@ def repair_counter_parameter_sequence(params: Iterable[Dict[str, Any]]) -> List[
         indicated = _detail_value(param, ("指示值", "示值", "indicated"))
         error = _detail_value(param, ("误差", "error"), excludes=("允许", "limit"))
         repaired_indicated = _repair_missing_zero_in_indicated(reference, indicated, error)
-        if repaired_indicated != indicated and _set_detail_value(
-            param, ("指示值", "示值", "indicated"), repaired_indicated
-        ):
-            _mark_deterministic_repair(param, "counter_indicated_missing_zero")
+        repaired_value, _ = _engineering_value(repaired_indicated)
+        if repaired_indicated != indicated and repaired_value is not None:
+            cert_u = _detail_value(param, ("u(k=2)", "urel(k=2)", "不确定度", "urel", "u"))
+            reference_value, _ = _engineering_value(reference)
+            error_value, _ = _engineering_value(error)
+            cert_u_value, _ = _engineering_value(cert_u)
+            proposal_key = (
+                _key(_project_name(param)),
+                reference_value,
+                error_value,
+                cert_u_value,
+            )
+            indicated_repair_proposals.setdefault(proposal_key, []).append(
+                (param, indicated, repaired_indicated, repaired_value)
+            )
+
+    # A single row is not enough evidence to rewrite certificate data.  Apply
+    # the missing-zero repair only when at least two peer rows independently
+    # produce the same unique arithmetic reconstruction.
+    for proposals in indicated_repair_proposals.values():
+        repaired_values = {proposal[3] for proposal in proposals}
+        if len(proposals) < 2 or len(repaired_values) != 1:
+            continue
+        for param, _original, repaired_indicated, _value in proposals:
+            if _set_detail_value(
+                param, ("指示值", "示值", "indicated"), repaired_indicated
+            ):
+                _mark_deterministic_repair(param, "counter_indicated_missing_zero")
 
     # The same reference/error/U repeated across counter channels should carry
     # the same published limit.  Correct a lone factor-of-ten OCR omission by
@@ -318,6 +346,14 @@ def repair_counter_parameter_sequence(params: Iterable[Dict[str, Any]]) -> List[
     for peers in peer_groups.values():
         if len(peers) < 2:
             continue
+        # Peer-limit repair is allowed only across distinct, explicit channels;
+        # repeated/blank rows are not independent evidence.
+        channels = [
+            _key(_detail_value(param, ("通道", "channel")))
+            for param in peers
+        ]
+        if any(not channel for channel in channels) or len(set(channels)) != len(channels):
+            continue
         limits: List[tuple[Dict[str, Any], str, Decimal]] = []
         for param in peers:
             raw_limit = _detail_value(param, ("允许误差", "允许范围", "limit"))
@@ -326,6 +362,20 @@ def repair_counter_parameter_sequence(params: Iterable[Dict[str, Any]]) -> List[
                 limits.append((param, raw_limit, abs(limit_value)))
         distinct = sorted({item[2] for item in limits})
         if len(distinct) != 2 or distinct[0] == 0 or distinct[1] != distinct[0] * Decimal(10):
+            continue
+        # The stricter peer must still contain the certificate error and the
+        # published absolute U.  Otherwise the two limits may be genuinely
+        # different and must remain untouched for REVIEW/normal evaluation.
+        sample = peers[0]
+        error_value, _ = _engineering_value(
+            _detail_value(sample, ("误差", "error"), excludes=("允许", "limit"))
+        )
+        cert_u_value, _ = _engineering_value(
+            _detail_value(sample, ("u(k=2)", "不确定度", "u"))
+        )
+        if error_value is None or abs(error_value) > distinct[0]:
+            continue
+        if cert_u_value is not None and abs(cert_u_value) > distinct[0]:
             continue
         strict_text = next(raw for _, raw, value in limits if value == distinct[0])
         for param, raw_limit, value in limits:

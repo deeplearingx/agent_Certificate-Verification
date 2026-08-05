@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Profile-gated parameter adapters.
+
+This registry keeps instrument dispatch out of the shared reporting pipeline.
+Adapters may repair parser evidence, assign field roles, constrain KB candidates,
+and format audit fields.  They never perform the shared range/error/uncertainty
+comparisons or combine their final statuses.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
+
+from .common import ParameterRuleContext
+from .counter_matching import (
+    adapt_counter_parameter,
+    counter_candidate_is_compatible,
+    repair_counter_parameter_sequence,
+    resolve_counter_report_match_value,
+    resolve_counter_uncovered_review_reason,
+)
+from .oscilloscope_matching import (
+    adapt_oscilloscope_kb_entries,
+    adapt_oscilloscope_parameter,
+    resolve_oscilloscope_error_probe,
+    resolve_oscilloscope_formula_uncertainty,
+    resolve_oscilloscope_report_cert_error,
+    resolve_oscilloscope_report_match_value,
+    resolve_oscilloscope_uncovered_review_reason,
+)
+from ..foundation.param_access import _get_parameter_contract
+
+
+def _identity_parameters(params: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return list(params)
+
+
+def _identity_parameter(
+    param: Dict[str, Any],
+    _rule_context: Optional[ParameterRuleContext],
+) -> Dict[str, Any]:
+    return param
+
+
+def _identity_kb_entries(entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    return entries
+
+
+def _identity_text(_param: Mapping[str, Any], fallback: str = "") -> str:
+    return fallback
+
+
+def _identity_report_error(
+    _param: Mapping[str, Any],
+    _error_result: Mapping[str, Any],
+    fallback: str = "",
+) -> str:
+    return fallback
+
+
+def _empty_reason(_param: Mapping[str, Any]) -> str:
+    return ""
+
+
+def _candidate_allowed(_param: Mapping[str, Any], _selected_kb: Any) -> bool:
+    return True
+
+
+def _identity_uncertainty(
+    _kb_source: Mapping[str, Any],
+    _probe_value: str,
+    fallback_text: str,
+) -> str:
+    return fallback_text
+
+
+def _counter_parameter_with_declared_probes(
+    param: Dict[str, Any],
+    rule_context: Optional[ParameterRuleContext],
+) -> Dict[str, Any]:
+    """Apply counter field roles and consume declared rule-set probe policies."""
+
+    adapted = adapt_counter_parameter(param)
+    contract = _get_parameter_contract(adapted)
+    target = str(contract.get("semantic_target") or "")
+    subtype = str(contract.get("semantic_subtype") or "")
+    if subtype.startswith("counter_") or subtype == "relative_frequency_deviation":
+        # Counter-specific field roles and comparison plans are executable
+        # configuration, not trace-only metadata.  Existing declarations map
+        # to the same shared validators and therefore preserve all outcomes.
+        if (
+            rule_context is None
+            or not rule_context.probe_for(subtype)
+            or not rule_context.comparison_mode_for(subtype)
+        ):
+            return param
+    return adapted
+
+
+@dataclass(frozen=True)
+class InstrumentParameterAdapter:
+    """All optional hooks owned by one exact instrument profile."""
+
+    profile_id: str
+    criterion_aliases: Tuple[str, ...] = ()
+    prepare_parameters_fn: Callable[[Iterable[Dict[str, Any]]], List[Dict[str, Any]]] = _identity_parameters
+    adapt_parameter_fn: Callable[
+        [Dict[str, Any], Optional[ParameterRuleContext]], Dict[str, Any]
+    ] = _identity_parameter
+    adapt_kb_entries_fn: Callable[[List[Dict[str, Any]]], List[Dict[str, Any]]] = _identity_kb_entries
+    candidate_compatible_fn: Callable[[Mapping[str, Any], Any], bool] = _candidate_allowed
+    error_probe_fn: Callable[[Mapping[str, Any], str], str] = _identity_text
+    report_match_value_fn: Callable[[Mapping[str, Any], str], str] = _identity_text
+    report_cert_error_fn: Callable[
+        [Mapping[str, Any], Mapping[str, Any], str], str
+    ] = _identity_report_error
+    uncovered_reason_fn: Callable[[Mapping[str, Any]], str] = _empty_reason
+    uncertainty_fn: Callable[[Mapping[str, Any], str, str], str] = _identity_uncertainty
+
+    def matches(
+        self,
+        rule_context: Optional[ParameterRuleContext],
+        criterion: str = "",
+    ) -> bool:
+        if rule_context is None or self.profile_id not in rule_context.profile_ids:
+            return False
+        if not self.criterion_aliases or not str(criterion or "").strip():
+            return True
+        normalized = re.sub(r"[^a-z0-9]", "", str(criterion or "").lower())
+        return any(
+            re.sub(r"[^a-z0-9]", "", alias.lower()) in normalized
+            for alias in self.criterion_aliases
+        )
+
+    def prepare_parameters(self, params: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return self.prepare_parameters_fn(params)
+
+    def adapt_parameter(
+        self,
+        param: Dict[str, Any],
+        rule_context: Optional[ParameterRuleContext],
+    ) -> Dict[str, Any]:
+        return self.adapt_parameter_fn(param, rule_context)
+
+    def adapt_kb_entries(self, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return self.adapt_kb_entries_fn(entries)
+
+    def candidate_is_compatible(self, param: Mapping[str, Any], selected_kb: Any) -> bool:
+        return self.candidate_compatible_fn(param, selected_kb)
+
+    def resolve_error_probe(self, param: Mapping[str, Any], fallback: str) -> str:
+        return self.error_probe_fn(param, fallback)
+
+    def resolve_report_match_value(self, param: Mapping[str, Any], fallback: str) -> str:
+        return self.report_match_value_fn(param, fallback)
+
+    def resolve_report_cert_error(
+        self,
+        param: Mapping[str, Any],
+        error_result: Mapping[str, Any],
+        fallback: str,
+    ) -> str:
+        return self.report_cert_error_fn(param, error_result, fallback)
+
+    def resolve_uncovered_reason(self, param: Mapping[str, Any]) -> str:
+        return self.uncovered_reason_fn(param)
+
+    def resolve_uncertainty(
+        self,
+        kb_source: Mapping[str, Any],
+        probe_value: str,
+        fallback_text: str,
+    ) -> str:
+        return self.uncertainty_fn(kb_source, probe_value, fallback_text)
+
+
+DEFAULT_PARAMETER_ADAPTER = InstrumentParameterAdapter(profile_id="")
+
+
+INSTRUMENT_PARAMETER_ADAPTERS: Tuple[InstrumentParameterAdapter, ...] = (
+    InstrumentParameterAdapter(
+        profile_id="scope_function.oscilloscope",
+        criterion_aliases=("GJB 7691",),
+        adapt_parameter_fn=lambda param, _ctx: adapt_oscilloscope_parameter(param),
+        adapt_kb_entries_fn=adapt_oscilloscope_kb_entries,
+        error_probe_fn=resolve_oscilloscope_error_probe,
+        report_match_value_fn=resolve_oscilloscope_report_match_value,
+        report_cert_error_fn=resolve_oscilloscope_report_cert_error,
+        uncovered_reason_fn=resolve_oscilloscope_uncovered_review_reason,
+        uncertainty_fn=resolve_oscilloscope_formula_uncertainty,
+    ),
+    InstrumentParameterAdapter(
+        profile_id="time_frequency.counter",
+        prepare_parameters_fn=repair_counter_parameter_sequence,
+        adapt_parameter_fn=_counter_parameter_with_declared_probes,
+        candidate_compatible_fn=counter_candidate_is_compatible,
+        report_match_value_fn=resolve_counter_report_match_value,
+        uncovered_reason_fn=resolve_counter_uncovered_review_reason,
+    ),
+)
+
+
+def resolve_instrument_parameter_adapter(
+    rule_context: Optional[ParameterRuleContext],
+    criterion: str = "",
+) -> InstrumentParameterAdapter:
+    """Return the single adapter registered for the resolved profile."""
+
+    for adapter in INSTRUMENT_PARAMETER_ADAPTERS:
+        if adapter.matches(rule_context, criterion):
+            return adapter
+    return DEFAULT_PARAMETER_ADAPTER
+
+
+__all__ = [
+    "DEFAULT_PARAMETER_ADAPTER",
+    "INSTRUMENT_PARAMETER_ADAPTERS",
+    "InstrumentParameterAdapter",
+    "resolve_instrument_parameter_adapter",
+]

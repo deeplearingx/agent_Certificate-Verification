@@ -367,7 +367,15 @@ def _version_dependency_paths() -> List[Path]:
         parameter_root / "judgment" / "probe_resolution.py",
         parameter_root / "reporting" / "batch.py",
         parameter_root / "reporting" / "report_render.py",
+        parameter_root / "profiles" / "oscilloscope_function.py",
+        parameter_root / "profiles" / "time_frequency.py",
+        parameter_root / "rule_sets" / "adapters.py",
+        parameter_root / "rule_sets" / "counter_matching.py",
+        parameter_root / "rule_sets" / "oscilloscope_function.py",
         parameter_root / "rule_sets" / "oscilloscope_matching.py",
+        parameter_root / "rule_sets" / "scope_function_rules.py",
+        parameter_root / "rule_sets" / "time_frequency.py",
+        parameter_root / "rule_sets" / "semantic_rules" / "scope_function.py",
         app_root / "services" / "md_parser_pipeline.py",
     ):
         path = path.resolve()

@@ -310,8 +310,11 @@ def test_batch_report_applies_all_oscilloscope_traceability_overrides():
     assert rise.raw_row["证书误差"] == "N/A"
     assert "证书单边验收比较PASS" in rise.raw_row["说明"]
     assert "误差比较PASS" not in rise.raw_row["说明"]
-    assert impedance.status == "PASS"
+    # Standard value is 1.0016 MΩ, so KB_U is 1.20192 kΩ.  The certificate
+    # publishes only 1.2 kΩ and must strictly FAIL (no rounding tolerance).
+    assert impedance.status == "FAIL"
     assert impedance.raw_row["证书匹配项"] == "1 MΩ"
+    assert "不确定度比较FAIL" in impedance.raw_row["说明"]
     assert trigger.status == "REVIEW"
     assert trigger.raw_row["说明"] == (
         "GJB 7691 CNAS能力数据中无“触发灵敏度”对应条目，需人工核验"
@@ -346,6 +349,26 @@ def test_time_rows_match_timebase_by_scale_and_convert_div_for_timebase_accuracy
     assert timebase_contract["error_value"] == "20 ns"
     assert timebase_contract["limit_value"] == "100 ns"
     assert timebase_contract["cert_u"] == "10 ns"
+
+    adapted_timebase = adapt_oscilloscope_parameter(timebase)
+    selection = _select(adapted_timebase)
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=selection,
+        selected_candidate=selection.selected_candidate,
+        selected_kb=selection.selected[0],
+        param=adapted_timebase,
+        measure_val=timebase_contract["measure_value"],
+        reference_val=timebase_contract["reference_value"],
+        error_val=timebase_contract["error_value"],
+        cert_u=timebase_contract["cert_u"],
+        rule_context=OSC_CONTEXT,
+    )
+    # Urel uses the indicated measurement: 0.2 div * 100 ns/div = 20 ns;
+    # 0.1% * 20 ns = 0.02 ns.  The scale itself remains the range probe.
+    assert evaluation["uncertainty_probe_value"] == "20 ns"
+    assert evaluation["u_result"]["status"] == "PASS"
+    assert evaluation["u_result"]["kb_u"] == pytest.approx(0.001)
+    assert evaluation["u_result"]["kb_u_display"] == "2e-11 (折算值)"
 
 
 def test_bandwidth_rise_time_and_calibration_signal_use_their_measurement_axes():
@@ -388,6 +411,91 @@ def test_bandwidth_rise_time_and_calibration_signal_use_their_measurement_axes()
         "U (k=2)": "0.006 V",
     }
     assert _selected_range(level) == "1V～10V"
+
+
+def test_calibration_frequency_urel_uses_standard_value_and_strictly_fails():
+    frequency = {
+        "param_name": "校准信号 (Calibration Signal)",
+        "参数": "Frequency",
+        "标称值": "1 kHz",
+        "标准值": "1.009 kHz",
+        "误差": "-0.009 kHz",
+        "U (k=2)": "0.0001 kHz",
+    }
+    adapted = adapt_oscilloscope_parameter(frequency)
+    contract = adapted["__parameter_contract"]
+    selection = _select(adapted)
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=selection,
+        selected_candidate=selection.selected_candidate,
+        selected_kb=selection.selected[0],
+        param=adapted,
+        measure_val=contract["measure_value"],
+        reference_val=contract["reference_value"],
+        error_val=contract["error_value"],
+        cert_u=contract["cert_u"],
+        rule_context=OSC_CONTEXT,
+    )
+
+    assert evaluation["uncertainty_probe_value"] == "1.009 kHz"
+    assert evaluation["error_result"]["status"] == "REVIEW"
+    assert evaluation["error_result"]["comparison_mode"] == "missing_error_comparison"
+    assert evaluation["u_result"]["status"] == "FAIL"
+    assert evaluation["u_result"]["kb_u"] == 0.0001
+    # The validator normalizes frequency to Hz for display: 1.009 kHz × 1e-4
+    # is exactly 0.1009 Hz, which is greater than the 0.1 Hz certificate U.
+    assert "0.1009" in evaluation["u_result"]["kb_u_display"]
+
+
+@pytest.mark.parametrize(
+    ("item", "reference", "error", "cert_u"),
+    [
+        ("Amplitude", "2.467 Vp-p", "0.033 Vp-p", "0.010 V"),
+        ("Amplitude", "2.495 Vp-p", "0.005 Vp-p", "0.006 V"),
+        ("Frequency", "1.0012 kHz", "-0.0012 kHz", "0.0004 kHz"),
+    ],
+)
+def test_calibration_signal_nonzero_error_without_limit_is_review(
+    item: str,
+    reference: str,
+    error: str,
+    cert_u: str,
+):
+    param = {
+        "param_name": "校准信号 (Calibration Signal)",
+        "参数": item,
+        "标称值": "2.5 Vp-p" if item == "Amplitude" else "1 kHz",
+        "标准值": reference,
+        "误差": error,
+        "U (k=2)": cert_u,
+    }
+    adapted = adapt_oscilloscope_parameter(param)
+    contract = adapted["__parameter_contract"]
+    selection = _select(adapted)
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=selection,
+        selected_candidate=selection.selected_candidate,
+        selected_kb=selection.selected[0],
+        param=adapted,
+        measure_val=contract["measure_value"],
+        reference_val=contract["reference_value"],
+        error_val=contract["error_value"],
+        cert_u=contract["cert_u"],
+        rule_context=OSC_CONTEXT,
+    )
+    status = _resolve_selected_kb_status(
+        evaluation["range_result"],
+        evaluation["error_result"],
+        evaluation["u_result"],
+        evaluation["source_anomaly"],
+        evaluation["semantic_ambiguity"],
+    )
+
+    assert evaluation["range_result"]["status"] == "PASS"
+    assert evaluation["error_result"]["status"] == "REVIEW"
+    assert evaluation["error_result"]["comparison_mode"] == "missing_error_comparison"
+    assert evaluation["u_result"]["status"] == "PASS"
+    assert status == "REVIEW"
 
 
 def test_bandwidth_without_certificate_limit_still_selects_cnas_row():

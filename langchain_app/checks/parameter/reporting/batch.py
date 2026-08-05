@@ -29,23 +29,7 @@ from ..rule_sets import (
     ParameterRuleContext,
     is_cnas_scope_excluded_parameter,
 )
-from ..rule_sets.oscilloscope_matching import (
-    adapt_oscilloscope_kb_entries,
-    adapt_oscilloscope_parameter,
-    is_oscilloscope_rule_context,
-    resolve_oscilloscope_error_probe,
-    resolve_oscilloscope_report_cert_error,
-    resolve_oscilloscope_report_match_value,
-    resolve_oscilloscope_uncovered_review_reason,
-)
-from ..rule_sets.counter_matching import (
-    adapt_counter_parameter,
-    counter_candidate_is_compatible,
-    is_counter_rule_context,
-    repair_counter_parameter_sequence,
-    resolve_counter_report_match_value,
-    resolve_counter_uncovered_review_reason,
-)
+from ..rule_sets.adapters import resolve_instrument_parameter_adapter
 from ..foundation.param_access import _get_parameter_contract, _get_parser_meta
 from ..parsing.param_fields import (
     _extract_param_condition_text,
@@ -839,18 +823,11 @@ def run_agentic_batch(
         if rule_context is not None
         else SEMANTIC_TARGET_WHITELIST
     )
-    oscilloscope_rules_enabled = is_oscilloscope_rule_context(rule_context, criterion)
-    counter_rules_enabled = is_counter_rule_context(rule_context)
-    if oscilloscope_rules_enabled:
-        # Work on copies annotated with private, ephemeral capability hints.
-        # The source KB list and every non-oscilloscope execution remain intact.
-        kb_items = adapt_oscilloscope_kb_entries(kb_items)
-
-    effective_batch_params = (
-        repair_counter_parameter_sequence(batch_params)
-        if counter_rules_enabled
-        else batch_params
-    )
+    instrument_adapter = resolve_instrument_parameter_adapter(rule_context, criterion)
+    # Adapter hooks only prepare matching evidence.  The shared range, error,
+    # uncertainty validators and final status aggregation remain unchanged.
+    kb_items = instrument_adapter.adapt_kb_entries(kb_items)
+    effective_batch_params = instrument_adapter.prepare_parameters(batch_params)
 
     for idx, source_param in enumerate(effective_batch_params, 1):
         # 证书项目名称末尾的 ▽ 明确表示该项目不在 CNAS 认可范围内。
@@ -868,12 +845,7 @@ def run_agentic_batch(
             report.add_section(_row_to_markdown_line(idx, row))
             continue
 
-        if oscilloscope_rules_enabled:
-            param = adapt_oscilloscope_parameter(source_param)
-        elif counter_rules_enabled:
-            param = adapt_counter_parameter(source_param)
-        else:
-            param = source_param
+        param = instrument_adapter.adapt_parameter(source_param, rule_context)
         param_name = param.get("param_name", "unknown")
         point_text = str(param)
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
@@ -881,8 +853,7 @@ def run_agentic_batch(
         measure_val = _extract_param_measure_value(param)
         reference_val = _extract_param_reference_value(param)
         error_val = _extract_param_error_value(param)
-        if oscilloscope_rules_enabled:
-            error_val = resolve_oscilloscope_error_probe(param, error_val)
+        error_val = instrument_adapter.resolve_error_probe(param, error_val)
         cert_u = _extract_param_cert_u(param)
         # 语义层不再依赖自由文本抢 token，结构化数值优先。
         selection_context = " ".join(
@@ -952,7 +923,7 @@ def run_agentic_batch(
         selection_result = planner_execution.selection_result
         selected_candidate = planner_execution.selected_candidate
         selected_kb = planner_execution.selected_kb
-        if counter_rules_enabled and not counter_candidate_is_compatible(param, selected_kb):
+        if not instrument_adapter.candidate_is_compatible(param, selected_kb):
             # A frequency in an input-sensitivity row is a condition, not the
             # measured quantity.  Likewise, ordinary frequency/period rows
             # must not drift to crystal-frequency/time-interval capabilities.
@@ -1109,24 +1080,18 @@ def run_agentic_batch(
 
             match_value = _resolve_match_display_value(selected_kb, measure_val, range_probe_value) or "N/A"
             cert_error_display = _coerce_text(error_val, "N/A") or "N/A"
-            if oscilloscope_rules_enabled:
-                match_value = (
-                    resolve_oscilloscope_report_match_value(param, match_value)
-                    or "N/A"
+            match_value = (
+                instrument_adapter.resolve_report_match_value(param, match_value)
+                or "N/A"
+            )
+            cert_error_display = (
+                instrument_adapter.resolve_report_cert_error(
+                    param,
+                    error_result,
+                    cert_error_display,
                 )
-                cert_error_display = (
-                    resolve_oscilloscope_report_cert_error(
-                        param,
-                        error_result,
-                        cert_error_display,
-                    )
-                    or "N/A"
-                )
-            elif counter_rules_enabled:
-                match_value = (
-                    resolve_counter_report_match_value(param, match_value)
-                    or "N/A"
-                )
+                or "N/A"
+            )
             explanation = _format_reason_summary(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
@@ -1188,18 +1153,12 @@ def run_agentic_batch(
                     review_reason = _format_reason_summary(reason_parts)
             except Exception:
                 pass
-            if oscilloscope_rules_enabled:
-                # Known GJB 7691 coverage gaps must not be presented as a
-                # parser/unit problem merely because no KB candidate exists.
-                review_reason = (
-                    resolve_oscilloscope_uncovered_review_reason(param)
-                    or review_reason
-                )
-            elif counter_rules_enabled:
-                review_reason = (
-                    resolve_counter_uncovered_review_reason(param)
-                    or review_reason
-                )
+            # Known profile coverage gaps should not be presented as a generic
+            # parser/unit problem merely because no KB candidate exists.
+            review_reason = (
+                instrument_adapter.resolve_uncovered_reason(param)
+                or review_reason
+            )
             anomaly_flags.append("kb_missing")
             row_dict = _build_table_row_dict(
                 point_value=point_value,

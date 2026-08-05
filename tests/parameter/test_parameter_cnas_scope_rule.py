@@ -210,7 +210,7 @@ class CnasScopeExclusionRuleTests(unittest.TestCase):
         # late and the row entered instrument matching or one of the comparisons.
         with (
             patch(
-                "langchain_app.checks.parameter.reporting.batch.adapt_oscilloscope_parameter",
+                "langchain_app.checks.parameter.rule_sets.adapters.InstrumentParameterAdapter.adapt_parameter",
                 side_effect=AssertionError("instrument adapter must be skipped"),
             ),
             patch(

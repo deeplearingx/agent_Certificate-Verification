@@ -104,9 +104,9 @@ def test_dispatch_scope_target_but_symmetric_spec_falls_back():
 
 
 def test_scope_function_fixtures_cover_and_execute_all_three_statuses():
-    fixture_path = Path(__file__).parent / "fixtures" / "parameter" / "scope_function" / "param_rows.json"
+    fixture_path = Path(__file__).parents[1] / "fixtures" / "parameter" / "scope_function" / "param_rows.json"
     rows = json.loads(fixture_path.read_text(encoding="utf-8"))
-    covered = {"frequency_bandwidth": set(), "rise_time": set()}
+    covered = {"frequency_bandwidth": set(), "rise_time": set(), "overshoot": set()}
 
     for row in rows:
         expected = row["__expected"]
@@ -125,4 +125,22 @@ def test_scope_function_fixtures_cover_and_execute_all_three_statuses():
     assert covered == {
         "frequency_bandwidth": {"PASS", "FAIL", "REVIEW"},
         "rise_time": {"PASS", "FAIL", "REVIEW"},
+        "overshoot": {"PASS", "FAIL", "REVIEW"},
+    }
+
+
+def test_scope_function_generic_targets_have_three_state_fixtures():
+    fixture_path = Path(__file__).parents[1] / "fixtures" / "parameter" / "scope_function" / "param_rows.json"
+    rows = json.loads(fixture_path.read_text(encoding="utf-8"))
+    covered = {"amplitude_flatness": set(), "duty_cycle": set()}
+
+    for row in rows:
+        expected = row["__expected"]
+        target = expected["semantic_target"]
+        if target in covered:
+            covered[target].add(expected["intent"].upper())
+
+    assert covered == {
+        "amplitude_flatness": {"PASS", "FAIL", "REVIEW"},
+        "duty_cycle": {"PASS", "FAIL", "REVIEW"},
     }

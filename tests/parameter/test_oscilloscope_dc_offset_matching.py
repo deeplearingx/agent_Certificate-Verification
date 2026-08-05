@@ -171,7 +171,9 @@ class OscilloscopeDcOffsetMatchingTests(unittest.TestCase):
         )
 
         self.assertEqual(evaluation["range_probe_value"], "2 mV/div")
-        self.assertEqual(evaluation["uncertainty_probe_value"], "2 mV/div")
+        # Range selection remains V/div-specific, while the universal Urel
+        # comparator uses the normalized certificate measurement value.
+        self.assertEqual(evaluation["uncertainty_probe_value"], "-0.07 mV")
         self.assertFalse(evaluation["source_anomaly"]["detected"])
         self.assertEqual(evaluation["range_result"]["status"], "PASS")
         self.assertEqual(evaluation["error_result"]["status"], "PASS")

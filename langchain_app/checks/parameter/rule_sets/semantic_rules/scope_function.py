@@ -27,10 +27,19 @@ class _OneSidedTargetHandler(SemanticRangeHandlerBase):
     """门控在单个语义目标上的单边限 handler 基类。"""
 
     name = ""  # 子类覆盖为具体语义目标名
+    comparison_mode = ""
 
     def range_strategy(self, ctx: RangeEvalContext) -> Optional[Dict[str, Any]]:
         if str(getattr(ctx.selected_kb, "capability_target", "") or "") != self.name:
             return None
+        if ctx.rule_context is not None:
+            # comparison_modes is executable policy: a profile that does not
+            # declare this target's one-sided mode must fall back to the shared
+            # range validator.  Existing scope/function profiles declare the
+            # same modes as before, so comparison outcomes do not change.
+            declared_mode = ctx.rule_context.comparison_mode_for(self.name)
+            if declared_mode != self.comparison_mode:
+                return None
         # 这里只判断 CNAS/KB 认可范围。证书 error/limit 属于独立验收层，
         # 不得作为 KB 范围的后备规格，否则会混淆两种比较。
         spec = ctx.kb_range
@@ -43,13 +52,16 @@ class _OneSidedTargetHandler(SemanticRangeHandlerBase):
 
 class FrequencyBandwidthRangeHandler(_OneSidedTargetHandler):
     name = "frequency_bandwidth"
+    comparison_mode = "one_sided_lower"
 
 
 class RiseTimeRangeHandler(_OneSidedTargetHandler):
     # 示波器 + 函数发生器共用：方波上升时间 ≤上限。
     name = "rise_time"
+    comparison_mode = "one_sided_upper"
 
 
 class OvershootRangeHandler(_OneSidedTargetHandler):
     # 函数发生器/示波器过冲 <上限（单位多为 %）。
     name = "overshoot"
+    comparison_mode = "one_sided_upper"

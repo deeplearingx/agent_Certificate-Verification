@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 from langchain_app.checks.parameter.reporting.batch import run_agentic_batch
@@ -15,6 +17,30 @@ from langchain_app.checks.parameter.rule_sets.router import (
 
 def _param(title, details):
     return {"测量值": title, "数据明细": details}
+
+
+def test_counter_fixtures_cover_three_states_for_adapted_targets():
+    fixture_path = (
+        Path(__file__).parents[1]
+        / "fixtures"
+        / "parameter"
+        / "time_frequency"
+        / "param_rows.json"
+    )
+    rows = json.loads(fixture_path.read_text(encoding="utf-8"))
+    covered = {
+        "reference_oscillator": set(),
+        "input_sensitivity": set(),
+        "frequency_accuracy": set(),
+        "period_accuracy": set(),
+    }
+    for row in rows:
+        expected = row["__expected"]
+        target = expected["semantic_target"]
+        if target in covered:
+            covered[target].add(expected["intent"].upper())
+
+    assert all(statuses == {"PASS", "FAIL", "REVIEW"} for statuses in covered.values())
 
 
 def test_counter_adapter_is_enabled_only_for_counter_profile():
@@ -274,6 +300,47 @@ def test_counter_sequence_repairs_only_evidence_backed_mineru_artifacts():
     assert repaired[9]["数据明细"]["指示值 (Indicated)"] == "10.000002 MHz"
     assert repaired[9]["数据明细"]["允许误差 (Limit)"] == "±0.020 kHz"
     assert params[1]["数据明细"]["通道 (Channel)"] == "2"
+
+
+def test_counter_sequence_does_not_rewrite_single_unconfirmed_ocr_candidate():
+    source = _param(
+        "4 频率测量误差(Frequency Measurement Error)",
+        {
+            "通道 (Channel)": "CH1",
+            "标准值 (Reference)": "10.00000000 MHz",
+            "指示值 (Indicated)": "10.00002 MHz",
+            "误差 (Error)": "0.002 kHz",
+            "允许误差 (Limit)": "±0.020 kHz",
+            "U (k=2)": "0.001 kHz",
+        },
+    )
+
+    repaired = repair_counter_parameter_sequence([source])
+
+    assert repaired[0]["数据明细"]["指示值 (Indicated)"] == "10.00002 MHz"
+    assert "__parser_meta" not in repaired[0]
+
+
+def test_counter_sequence_does_not_replace_limits_without_distinct_channels():
+    params = [
+        _param(
+            "4 频率测量误差(Frequency Measurement Error)",
+            {
+                "通道 (Channel)": "CH1",
+                "标准值 (Reference)": "10.00000000 MHz",
+                "指示值 (Indicated)": "10.000002 MHz",
+                "误差 (Error)": "0.002 kHz",
+                "允许误差 (Limit)": limit_value,
+                "U (k=2)": "0.001 kHz",
+            },
+        )
+        for limit_value in ("±0.020 kHz", "±0.20 kHz")
+    ]
+
+    repaired = repair_counter_parameter_sequence(params)
+
+    assert repaired[0]["数据明细"]["允许误差 (Limit)"] == "±0.020 kHz"
+    assert repaired[1]["数据明细"]["允许误差 (Limit)"] == "±0.20 kHz"
 
 
 def test_counter_batch_matches_jjf2196_frequency_and_period_but_reviews_missing_sensitivity():

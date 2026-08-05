@@ -114,13 +114,32 @@ def _resolve_uncertainty_probe_value(
     reference_val: str = "",
 ) -> str:
     """
-    证书列头是 plain U 且解析器标记 unit_inherited=true 时，
-    U 的量纲应继承结果列，而不是标称/参考值列。
+    Resolve the universal uncertainty conversion basis.
+
+    KB ``Urel`` is always converted with the certificate's normalized
+    measurement value (the certificate standard/reference value after the
+    parser or instrument adapter has assigned field roles).  Instrument
+    subtype probes are fallbacks only when the normalized measurement and
+    reference values are both unavailable; they must never replace an
+    existing measurement with a nominal setting or condition axis.
+
+    For legacy rows without a parameter contract, a plain ``U`` column with
+    ``unit_inherited=true`` still inherits the result/error column as before.
     """
     contract = _get_parameter_contract(param)
-    param_name = _coerce_text(
-        param.get("param_name") or param.get("项目名称") or param.get("测量值")
-    ).lower()
+
+    # Universal rule for every instrument family: use the normalized
+    # certificate measurement/standard value as the Urel multiplication base.
+    # ``measure_val`` is supplied by the same normalized contract extractor,
+    # while reference_value supports contracts (for example impedance rows)
+    # whose measurement role is intentionally left empty.
+    standard_measurement = (
+        contract_source_value(contract, "measure_value")
+        or contract_source_value(contract, "reference_value")
+    )
+    if standard_measurement:
+        return standard_measurement
+
     if (
         contract_source_value(contract, "semantic_subtype")
         == "relative_frequency_deviation"
@@ -132,18 +151,6 @@ def _resolve_uncertainty_probe_value(
         # same metric in error_value.  Preserve both layouts without changing
         # any other instrument subtype.
         return contract_source_value(contract, "measure_value")
-    if (
-        contract_source_value(contract, "semantic_subtype") == "oscilloscope_vertical_scale"
-        and contract_source_value(contract, "condition_axis") == "vertical_scale"
-        and ("直流偏置准确度" in param_name or "dc offset accuracy" in param_name)
-    ):
-        # GJB 7691's voltage CMC is selected/evaluated by the V/div scale.
-        # The certificate offset remains reference_value solely for the
-        # indicated-minus-offset source-consistency check.
-        vertical_scale = contract_source_value(contract, "condition_value")
-        if vertical_scale:
-            return vertical_scale
-
     if selected_kb is not None:
         effective_subtype = _resolve_effective_probe_subtype(
             selected_kb,
