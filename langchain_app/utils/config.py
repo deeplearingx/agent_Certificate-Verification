@@ -12,7 +12,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
 
+from dotenv import load_dotenv
+
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+# 读取项目根目录下的 .env，使环境变量对后续 os.getenv 生效
+load_dotenv(ROOT_DIR / ".env")
 
 
 def _env_str(name: str, default: str) -> str:
@@ -100,6 +104,10 @@ class AppConfig:
     sync_kb_version: str = "1.0"
     sync_max_deletion_ratio: float = 0.3
 
+    # CNAS PDF 解析中间文件目录；None 时回退到 <local_json_dir>/cnas。
+    # 保留默认值以便直接构造 AppConfig（如测试 fixture）时无需必填。
+    cnas_intermediate_dir: Optional[Path] = None
+
     @classmethod
     def from_env(cls) -> "AppConfig":
         """从环境变量加载配置"""
@@ -132,6 +140,7 @@ class AppConfig:
             local_pdf_dir=Path(_env_str("LOCAL_PDF_DIR", str(root_dir / "local_pdf"))),
             local_md_dir=Path(_env_str("LOCAL_MD_DIR", str(root_dir / "local_md"))),
             local_json_dir=Path(_env_str("LOCAL_JSON_DIR", str(root_dir / "local_json"))),
+            cnas_intermediate_dir=Path(_env_str("CNAS_INTERMEDIATE_DIR", str(root_dir / "local_json" / "cnas"))),
             final_reports_dir=Path(_env_str("FINAL_REPORTS_DIR", str(root_dir / "final_reports"))),
             reports_dir=Path(_env_str("REPORTS_DIR", str(root_dir / "reports"))),
             parameter_planner_mode=_env_str("PARAMETER_PLANNER_MODE", "live"),
@@ -199,6 +208,7 @@ class AppConfig:
             local_pdf_dir=_path(_get("LOCAL_PDF_DIR", _get("local_pdf_dir", root_dir / "local_pdf")), root_dir / "local_pdf"),
             local_md_dir=_path(_get("LOCAL_MD_DIR", _get("local_md_dir", root_dir / "local_md")), root_dir / "local_md"),
             local_json_dir=_path(_get("LOCAL_JSON_DIR", _get("local_json_dir", root_dir / "local_json")), root_dir / "local_json"),
+            cnas_intermediate_dir=_path(_get("CNAS_INTERMEDIATE_DIR", _get("cnas_intermediate_dir", root_dir / "local_json" / "cnas")), root_dir / "local_json" / "cnas"),
             final_reports_dir=_path(_get("FINAL_REPORTS_DIR", _get("final_reports_dir", root_dir / "final_reports")), root_dir / "final_reports"),
             reports_dir=_path(_get("REPORTS_DIR", _get("reports_dir", root_dir / "reports")), root_dir / "reports"),
             parameter_planner_mode=str(
@@ -280,6 +290,7 @@ class AppConfig:
             self.local_pdf_dir,
             self.local_md_dir,
             self.local_json_dir,
+            self.cnas_intermediate_dir or self.local_json_dir / "cnas",
             self.final_reports_dir,
             self.reports_dir,
         ]:
@@ -340,6 +351,7 @@ class AppConfig:
             LOCAL_PDF_DIR=str_path(self.local_pdf_dir),
             LOCAL_MD_DIR=str_path(self.local_md_dir),
             LOCAL_JSON_DIR=str_path(self.local_json_dir),
+            CNAS_INTERMEDIATE_DIR=str_path(self.cnas_intermediate_dir or self.local_json_dir / "cnas"),
             FINAL_REPORTS_DIR=str_path(self.final_reports_dir),
             PARAMETER_PLANNER_MODE=self.parameter_planner_mode,
             PARAMETER_PLANNER_CONFIDENCE_THRESHOLD=self.parameter_planner_confidence_threshold,

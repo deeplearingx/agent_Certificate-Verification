@@ -701,6 +701,9 @@ def parse_cnas_pdf(
             "测量范围": rng or "",
             "不确定度": u or "",
         }
+        # file_code 与校准规范同源，满足 sync SOURCE_SCHEMAS["cnas"] 必填要求
+        if spec:
+            metadata["file_code"] = spec
         note = (rec.get("说明") or "").strip()
         if note:
             metadata["说明"] = note
@@ -733,7 +736,11 @@ def preview_cnas_records(
         dict: {total, records_preview: [...], fields_detected: [...]}
     """
     records = parse_cnas_pdf(pdf_path, config, hooks=hooks, stop_event=stop_event, lang=lang)
+    return build_cnas_preview(records)
 
+
+def build_cnas_preview(records: List[Tuple[str, str, Dict[str, Any]]]) -> Dict[str, Any]:
+    """根据解析结果构建预览统计（不解析 PDF）。"""
     # 统计检测到的仪器列表
     instruments = set()
     for _, _, meta in records:

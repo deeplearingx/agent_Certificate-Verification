@@ -22,6 +22,30 @@ from langchain_app.utils.config import get_app_config
 from langchain_app.retrieval.sync.sync_api import build_from_excel, run_sync
 from langchain_app.retrieval.sync import VersionManager
 
+
+def _cnas_parse_hooks(status):
+    """为 CNAS 解析链路构造 hooks，把 MinerU 窗口进度透出到 st.status。"""
+    class _CnasParseHooks:
+        def emit_status(self, message: str):
+            status.update(label=f"⏳ {message}")
+
+        def emit_info(self, message: str):
+            st.write(message)
+
+        def emit_progress(self, _value: int):
+            pass
+
+        def emit_warning(self, message: str):
+            st.warning(message)
+
+        def emit_error(self, message: str):
+            st.error(message)
+
+        def emit_success(self, _message: str):
+            pass
+
+    return _CnasParseHooks()
+
 # ── 知识库类型配置 ──────────────────────────────────────
 
 KB_TYPES = {
@@ -109,7 +133,7 @@ with st.sidebar:
     with _row[0]:
         embed_model_path = st.text_input(
             "模型路径",
-            value=st.session_state.get("embed_model_path", ""),
+            value=st.session_state.get("embed_model_path", str(config.embed_model_path)),
             placeholder="BAAI/bge-m3 或点击右侧浏览",
             label_visibility="collapsed",
         )
@@ -383,21 +407,21 @@ if sync_mode == "excel":
             st.rerun()
 
 else:
-    # ── CNAS PDF 解析入库模式 ───────────────────────────
+    # ── CNAS PDF 模式：① 解析生成中间文件 ② 中间文件入库 ──
     uploaded_pdf = st.file_uploader(
         "上传 CNAS 校准能力范围 PDF",
         type=["pdf"],
         help="上传从 CNAS 官网下载的「认可的校准和测量能力范围」PDF 文件",
     )
 
+    st.divider()
+    st.subheader("① PDF 解析 → 生成中间文件")
     if uploaded_pdf is not None:
         st.write(f"📄 文件名: **{uploaded_pdf.name}**")
         st.write(f"📏 大小: {uploaded_pdf.size / 1024:.1f} KB")
 
-        st.divider()
-
-        # 解析按钮（可重复点击）
-        if st.button("🔍 开始解析 PDF", type="primary", key="parse_cnas_btn"):
+        # 解析按钮（可重复点击，重复解析会覆盖同名的中间文件）
+        if st.button("🔍 解析 PDF 并生成中间文件", type="primary", key="parse_cnas_btn"):
             # 保存 PDF 到临时位置
             upload_dir = config.local_pdf_dir / "_cnas_uploads"
             upload_dir.mkdir(parents=True, exist_ok=True)
@@ -407,10 +431,12 @@ else:
             with st.status("⏳ 正在解析 CNAS PDF...", expanded=True) as parse_status:
                 st.write("📄 PDF → Markdown（使用 MinerU 引擎）...")
                 try:
-                    from langchain_app.services.cnas_parser import parse_cnas_pdf, preview_cnas_records
+                    from langchain_app.services.cnas_parser import build_cnas_preview, parse_cnas_pdf
+                    from langchain_app.services.cnas_intermediate import save_cnas_records
 
-                    # 先预览（不执行同步）
-                    preview = preview_cnas_records(pdf_path, config, lang="ch")
+                    # 解析一次，预览与中间文件共用同一份结果
+                    records = parse_cnas_pdf(pdf_path, config, hooks=_cnas_parse_hooks(parse_status), lang="ch")
+                    preview = build_cnas_preview(records)
 
                     if preview["total"] == 0:
                         st.error("❌ 未解析到任何有效校准能力记录。")
@@ -431,107 +457,160 @@ else:
                             import pandas as pd
                             st.dataframe(pd.DataFrame(preview["records_preview"]), use_container_width=True)
 
-                    # 保存解析结果到 session_state 供同步使用
-                    st.session_state["cnas_records"] = None  # 标记已解析
-                    st.session_state["cnas_pdf_path"] = str(pdf_path)
+                    # 保存中间文件并记录路径
+                    out_path = save_cnas_records(records, pdf_path=pdf_path, config=config)
+                    st.session_state["cnas_intermediate_path"] = str(out_path)
+                    st.session_state["cnas_mid_input"] = str(out_path)
 
-                    parse_status.update(label="✅ 解析完成", state="complete", expanded=True)
+                    parse_status.update(label="✅ 解析完成，中间文件已生成", state="complete", expanded=True)
 
                 except Exception as e:
                     st.error(f"❌ 解析失败: {e}")
                     st.stop()
 
-        # 同步按钮（解析完成后出现）
-        if st.session_state.get("cnas_pdf_path"):
-            st.divider()
-            st.subheader("🚀 同步到知识库")
+        # 展示已保存的中间文件
+        if st.session_state.get("cnas_intermediate_path"):
+            p = Path(st.session_state["cnas_intermediate_path"])
+            if p.exists():
+                st.caption(f"💾 中间文件: `{p}`")
+                st.download_button(
+                    "⬇️ 下载中间文件",
+                    data=p.read_bytes(),
+                    file_name=p.name,
+                    mime="application/json",
+                    key="dl_cnas_mid",
+                )
+    else:
+        st.caption("（上传 PDF 后可解析并生成中间文件；也可跳过本块，直接在②中选择已有中间文件入库。）")
 
-            col_btn2, col_rebuild2 = st.columns([1, 3])
-            with col_btn2:
-                sync_cnas_btn = st.button("📦 执行同步", type="primary", key="sync_cnas_btn")
-            with col_rebuild2:
-                force_rebuild_cnas = st.checkbox(
-                    "🔁 全量重建",
-                    value=True,
-                    help="勾选后清空旧集合再写入全部记录（首次同步建议勾选）。",
-                    key="force_rebuild_cnas",
+    st.divider()
+    st.subheader("② 中间文件入库")
+    st.caption("选择上一步生成的 .cnas.json 中间文件，直接入库（不再重新解析 PDF）。")
+
+    _row = st.columns([5, 1])
+    with _row[0]:
+        mid_input = st.text_input(
+            "中间文件路径",
+            value=st.session_state.get("cnas_intermediate_path", ""),
+            key="cnas_mid_input",
+            placeholder="local_json/cnas/xxx.cnas.json",
+            label_visibility="collapsed",
+        )
+    with _row[1]:
+        if st.button("📂", key="browse_cnas_mid_btn", help="选择中间文件"):
+            root = _tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            file = _filedialog.askopenfilename(
+                filetypes=[("CNAS 中间文件", "*.cnas.json"), ("JSON 文件", "*.json")]
+            )
+            root.destroy()
+            if file:
+                st.session_state["cnas_mid_input"] = file
+                st.rerun()
+
+    col_btn2, col_rebuild2 = st.columns([1, 3])
+    with col_btn2:
+        sync_cnas_btn = st.button("📦 执行同步", type="primary", key="sync_cnas_btn")
+    with col_rebuild2:
+        force_rebuild_cnas = st.checkbox(
+            "🔁 全量重建",
+            value=True,
+            help="勾选后清空旧集合再写入全部记录（首次同步建议勾选）。",
+            key="force_rebuild_cnas",
+        )
+
+    if sync_cnas_btn:
+        if not mid_input.strip():
+            st.error("请先填写中间文件路径。")
+            st.stop()
+        mid_path = Path(mid_input.strip())
+        if not mid_path.exists():
+            st.error(f"中间文件不存在: {mid_path}")
+            st.stop()
+
+        with st.status("⏳ 正在同步到知识库...", expanded=True) as sync_status:
+            try:
+                from langchain_app.services.cnas_intermediate import (
+                    cnas_intermediate_is_stale,
+                    load_cnas_records,
                 )
 
-            if sync_cnas_btn:
-                pdf_path = Path(st.session_state["cnas_pdf_path"])
-                if not pdf_path.exists():
-                    st.error("PDF 文件已丢失，请重新上传。")
-                    st.stop()
+                cnas_file = load_cnas_records(mid_path)
+            except Exception as e:
+                st.error(f"中间文件读取失败: {e}")
+                st.stop()
 
-                with st.status("⏳ 正在同步到知识库...", expanded=True) as sync_status:
-                    st.write("📄 重新解析 PDF...")
-                    try:
-                        from langchain_app.services.cnas_parser import parse_cnas_pdf
+            records = cnas_file.records
+            prov = cnas_file.provenance
+            source_file = prov.get("source_pdf_name") or mid_path.stem
 
-                        records = parse_cnas_pdf(pdf_path, config, lang="ch")
-                    except Exception as e:
-                        st.error(f"重新解析失败: {e}")
-                        st.stop()
+            stale, stale_reason = cnas_intermediate_is_stale(prov)
+            if stale:
+                st.warning(f"⚠️ {stale_reason} — 建议在①中重新解析后再入库。")
 
-                    st.write(f"📊 共 **{len(records)}** 条记录准备同步")
+            st.write(
+                f"📊 共 **{len(records)}** 条记录 | 源 PDF: `{source_file}`"
+                f" | 解析时间: {prov.get('parsed_at')}"
+            )
 
-                    if len(records) == 0:
-                        st.warning("没有有效记录可同步。")
-                        st.stop()
+            if len(records) == 0:
+                st.warning("中间文件没有有效记录。")
+                st.stop()
 
-                    st.write("🔍 执行同步...")
-                    progress_bar2 = st.progress(0)
-                    for pct in [20, 40, 60, 80]:
-                        time.sleep(0.1)
-                        progress_bar2.progress(pct)
+            st.write("🔍 执行同步...")
+            progress_bar2 = st.progress(0)
+            for pct in [20, 40, 60, 80]:
+                time.sleep(0.1)
+                progress_bar2.progress(pct)
 
-                    from types import SimpleNamespace
+            from types import SimpleNamespace
 
-                    sync_config2 = SimpleNamespace(
-                        embed_model_path=final_model,
-                        sync_kb_version=config.sync_kb_version if hasattr(config, "sync_kb_version") else "1.0",
-                        sync_max_deletion_ratio=config.sync_max_deletion_ratio if hasattr(config, "sync_max_deletion_ratio") else 0.3,
-                    )
+            sync_config2 = SimpleNamespace(
+                embed_model_path=final_model,
+                sync_kb_version=config.sync_kb_version if hasattr(config, "sync_kb_version") else "1.0",
+                sync_max_deletion_ratio=config.sync_max_deletion_ratio if hasattr(config, "sync_max_deletion_ratio") else 0.3,
+            )
 
-                    result = run_sync(
-                        sync_config2,
-                        db_dir=db_dir,
-                        collection=kb_info["collection"],
-                        source_records=records,
-                        kb_version=kb_version if kb_version else None,
-                        batch_size=batch_size,
-                        force_rebuild=force_rebuild_cnas,
-                        source_type="cnas",
-                        source_file=uploaded_pdf.name,
-                    )
-                    progress_bar2.progress(100)
+            result = run_sync(
+                sync_config2,
+                db_dir=db_dir,
+                collection=kb_info["collection"],
+                source_records=records,
+                kb_version=kb_version if kb_version else None,
+                batch_size=batch_size,
+                force_rebuild=force_rebuild_cnas,
+                source_type="cnas",
+                source_file=source_file,
+            )
+            progress_bar2.progress(100)
 
-                    changes = result.changes
-                    warn_count = len(result.validation_warnings)
+            changes = result.changes
+            warn_count = len(result.validation_warnings)
 
-                    if result.success:
-                        c1, c2, c3, c4 = st.columns(4)
-                        c1.metric("新增", len(changes.adds))
-                        c2.metric("修改", len(changes.updates))
-                        c3.metric("删除", len(changes.deletes))
-                        c4.metric("总文档数", result.total_after_sync)
+            if result.success:
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("新增", len(changes.adds))
+                c2.metric("修改", len(changes.updates))
+                c3.metric("删除", len(changes.deletes))
+                c4.metric("总文档数", result.total_after_sync)
 
-                        if warn_count > 0:
-                            st.warning(f"校验警告 ({warn_count}):")
-                            for w in result.validation_warnings:
-                                st.caption(f"- {w}")
+                if warn_count > 0:
+                    st.warning(f"校验警告 ({warn_count}):")
+                    for w in result.validation_warnings:
+                        st.caption(f"- {w}")
 
-                        sync_status.update(
-                            label="✅ 同步完成",
-                            state="complete",
-                            expanded=True,
-                        )
-                        st.success(f"版本: {result.kb_version} | 耗时: {result.duration_seconds:.1f}s")
-                    else:
-                        sync_status.update(label="❌ 同步失败", state="error", expanded=True)
-                        st.error(f"错误: {result.error_message}")
+                sync_status.update(
+                    label="✅ 同步完成",
+                    state="complete",
+                    expanded=True,
+                )
+                st.success(f"版本: {result.kb_version} | 耗时: {result.duration_seconds:.1f}s")
+            else:
+                sync_status.update(label="❌ 同步失败", state="error", expanded=True)
+                st.error(f"错误: {result.error_message}")
 
-                    with st.expander("查看详细结果 (JSON)"):
-                        st.json(result.to_dict())
+            with st.expander("查看详细结果 (JSON)"):
+                st.json(result.to_dict())
 
-                st.rerun()
+        st.rerun()

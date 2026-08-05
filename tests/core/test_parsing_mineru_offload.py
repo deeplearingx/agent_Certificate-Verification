@@ -6,7 +6,11 @@ import sys
 import types
 from pathlib import Path
 
-from langchain_app.services.parsing import _mineru_pipeline_available, pdf_to_md_first_step
+from langchain_app.services.parsing import (
+    _MineruProgressFeed,
+    _mineru_pipeline_available,
+    pdf_to_md_first_step,
+)
 from langchain_app.utils import AppConfig
 
 
@@ -414,6 +418,55 @@ def test_pdf_to_md_first_step_reports_cuda_oom_when_pipeline_backend_missing(tmp
     assert md_path is None
     assert hooks.errors
     assert "out of memory" in hooks.errors[-1].lower()
+
+
+def test_mineru_progress_feed_emits_window_progress_within_pdf_md_step():
+    calls: list[tuple[str, object]] = []
+
+    class Hooks:
+        def emit_progress(self, value):
+            calls.append(("progress", value))
+
+        def emit_status(self, message):
+            calls.append(("status", message))
+
+        def emit_info(self, message):
+            calls.append(("info", message))
+
+    feed = _MineruProgressFeed(hooks=Hooks())
+    feed.feed("Hybrid processing window 1/11: pages 1-16/169 (16 pages)\n")
+    feed.feed("Hybrid processing window 10/11: pages 145-160/169 (16 pages)\n")
+    feed.flush()
+
+    progress_values = [value for name, value in calls if name == "progress"]
+    # 窗口 1/11 -> 6，窗口 10/11 -> 8，均落在 PDF->MD 步骤的 [6, 9] 区间内。
+    assert progress_values == [6, 8]
+
+    infos = [value for name, value in calls if name == "info"]
+    assert any("窗口 1/11" in str(value) for value in infos)
+    assert any("窗口 10/11" in str(value) for value in infos)
+
+
+def test_mineru_progress_feed_tolerates_no_hooks_and_tqdm_no_newline_lines():
+    feed = _MineruProgressFeed(hooks=None)
+    # tqdm 用 \r 更新进度、不带换行，不应抛错也不应阻塞解析。
+    feed.feed("Processing pages: 10%|#         | 2/16\r")
+    feed.feed("Hybrid processing window 1/11: pages 1-16/169 (16 pages)\n")
+    feed.flush()
+
+    assert feed._buffer == ""
+
+    # 单个捕获流独立工作
+    call_count = []
+
+    class Hooks:
+        def emit_progress(self, value):
+            call_count.append(value)
+
+    wrapped = _MineruProgressFeed(hooks=Hooks())
+    wrapped.feed("VLM processing window 3/5: pages 33-48/80 (16 pages)\n")
+    wrapped.flush()
+    assert call_count == [6 + int(3 * (3 / 5))]
 
 
 def test_mineru_pipeline_available_requires_successful_import(monkeypatch):

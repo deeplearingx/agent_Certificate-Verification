@@ -91,10 +91,11 @@ def main():
             temperature = st.slider("Temperature", 0.0, 1.0, APP_CONFIG.temperature, 0.1)
             max_tokens = st.number_input("Max Tokens", 512, 8192, APP_CONFIG.max_tokens, 256)
             top_k = st.number_input("Top K", 1, 100, APP_CONFIG.topk, 5)
-            model_name = st.selectbox(
+            model_name = st.text_input(
                 "Model",
-                ["deepseek-v4-flash", "deepseek-v4-pro"],
-                index=0 if APP_CONFIG.model == "deepseek-v4-flash" else 1
+                value=APP_CONFIG.model,
+                placeholder="deepseek-v4-flash",
+                help="手动填写 DeepSeek 模型名（DeepSeek 模型可能更新，直接输入即可）",
             )
 
         with st.expander("路径配置", expanded=False):
