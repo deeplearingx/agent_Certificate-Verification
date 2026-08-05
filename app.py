@@ -12,6 +12,10 @@ from langchain_app.utils import get_app_config
 APP_CONFIG = get_app_config()
 DEFAULT_API_BASE_URL = os.getenv("STREAMLIT_API_BASE_URL", "http://127.0.0.1:8000")
 POLL_INTERVAL_SECONDS = 2
+TASK_POLL_TIMEOUT_SECONDS = max(
+    0,
+    int(os.getenv("STREAMLIT_TASK_POLL_TIMEOUT_SECONDS", "900") or "900"),
+)
 
 
 st.set_page_config(page_title="AI 文档核验系统", page_icon="📄", layout="wide")
@@ -53,6 +57,7 @@ def init_state() -> None:
         "last_report_path": None,
         "last_status": None,
         "last_filename": None,
+        "task_started_at": None,
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -64,6 +69,7 @@ def reset_task_state(keep_report: bool = True) -> None:
     st.session_state.task_id = None
     st.session_state.last_status = None
     st.session_state.last_filename = None
+    st.session_state.task_started_at = None
     if not keep_report:
         st.session_state.last_report = None
         st.session_state.last_report_path = None
@@ -220,6 +226,7 @@ def main() -> None:
                 st.session_state.running = True
                 st.session_state.last_filename = submission["filename"]
                 st.session_state.last_status = submission["status"]
+                st.session_state.task_started_at = time.monotonic()
                 st.success(f"任务已提交: {submission['task_id']}")
                 st.rerun()
             except Exception as exc:
@@ -257,6 +264,22 @@ def main() -> None:
                 st.session_state.running = False
                 st.error("任务执行失败，请查看错误信息。")
             else:
+                started_at = st.session_state.task_started_at
+                if (
+                    TASK_POLL_TIMEOUT_SECONDS > 0
+                    and started_at is not None
+                    and time.monotonic() - started_at > TASK_POLL_TIMEOUT_SECONDS
+                ):
+                    st.session_state.running = False
+                    st.error(
+                        "任务轮询超时。后端已收到停止请求，请查看任务错误信息；"
+                        "不会继续等待未完成的解析。"
+                    )
+                    try:
+                        cancel_task(api_base_url, st.session_state.task_id)
+                    except Exception:
+                        pass
+                    return
                 st.session_state.running = True
                 time.sleep(POLL_INTERVAL_SECONDS)
                 st.rerun()

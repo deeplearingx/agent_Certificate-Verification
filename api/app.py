@@ -4,7 +4,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, Timer
 from typing import Any, Optional
 from uuid import uuid4
 
@@ -133,6 +133,14 @@ def _create_task_record(task_id: str, pdf_path: Path, original_name: str, config
 def _update_task(task_id: str, **changes: Any) -> None:
     with TASK_LOCK:
         task = TASKS[task_id]
+        # A timed-out worker may continue inside a native parser call for a
+        # while after the watchdog has exposed the terminal failure.  Ignore
+        # late lifecycle updates from that worker so the API cannot report a
+        # contradictory state such as ``failed`` + ``Verification completed``.
+        if task.get("status") == "failed" and any(
+            key in changes for key in ("status", "progress", "current_step", "report", "report_path")
+        ):
+            return
         task.update(changes)
         task["updated_at"] = _utc_now()
 
@@ -184,6 +192,29 @@ def _get_shared_embedder(model_path: str) -> Any:
         return EMBEDDER_CACHE[model_path]
 
 
+def _verification_timeout_seconds() -> int:
+    """Maximum wall-clock time for one API task (0 disables the guard)."""
+    raw_value = os.getenv("VERIFICATION_TASK_TIMEOUT_SECONDS", "900")
+    try:
+        return max(0, int(raw_value))
+    except (TypeError, ValueError):
+        return 900
+
+
+def _mark_task_timeout(task_id: str) -> None:
+    with TASK_LOCK:
+        task = TASKS.get(task_id)
+        if not task or task.get("status") not in {"pending", "running"}:
+            return
+        task["stop_event"].set()
+        task.setdefault("errors", []).append(
+            "Verification task timed out; the parser was stopped and no automatic result was accepted."
+        )
+        task["status"] = "failed"
+        task["current_step"] = "timeout"
+        task["updated_at"] = _utc_now()
+
+
 def _build_config_for_task(task_id: str) -> AppConfig:
     task = _get_task(task_id)
     base_config = get_app_config()
@@ -208,6 +239,15 @@ def _run_verification_task(task_id: str) -> None:
     config = _build_config_for_task(task_id)
 
     _update_task(task_id, status="running", current_step="starting", progress=0)
+    timeout_seconds = _verification_timeout_seconds()
+    timeout_timer = (
+        Timer(timeout_seconds, _mark_task_timeout, args=(task_id,))
+        if timeout_seconds > 0
+        else None
+    )
+    if timeout_timer is not None:
+        timeout_timer.daemon = True
+        timeout_timer.start()
 
     try:
         embedder = _get_shared_embedder(str(config.embed_model_path))
@@ -218,6 +258,15 @@ def _run_verification_task(task_id: str) -> None:
             stop_event=stop_event,
             embedder=embedder,
         )
+
+        with TASK_LOCK:
+            timed_out = TASKS.get(task_id, {}).get("status") == "failed"
+
+        if timed_out:
+            # The worker may finish after the watchdog has already exposed a
+            # terminal timeout to the client.  Do not overwrite that status or
+            # publish a late report as if the task had succeeded.
+            return
 
         if stop_event.is_set():
             if report:
@@ -231,8 +280,14 @@ def _run_verification_task(task_id: str) -> None:
         _save_report(task_id, config, pdf_path, report)
         _update_task(task_id, status="completed", current_step="completed", progress=100)
     except Exception as exc:
+        with TASK_LOCK:
+            if TASKS.get(task_id, {}).get("status") == "failed":
+                return
         _append_task_message(task_id, "errors", str(exc))
         _update_task(task_id, status="failed", current_step="failed")
+    finally:
+        if timeout_timer is not None:
+            timeout_timer.cancel()
 
 
 def _submit_verification_task(task_id: str) -> None:
@@ -323,7 +378,14 @@ async def submit_verification_task(
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
     record_id = str(uuid4())
-    pdf_path = config.local_pdf_dir / f"{record_id}_{filename}"
+    # Keep the certificate stem intact so the production parser can reuse
+    # ``local_md/<certificate>.md`` and ``local_json/<certificate>.json`` caches,
+    # and so reports keep the stable ``Report_<certificate>.md`` name.  The
+    # per-task directory still prevents concurrent uploads from overwriting
+    # each other's source PDF.
+    task_upload_dir = config.local_pdf_dir / record_id
+    task_upload_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = task_upload_dir / filename
     pdf_path.write_bytes(upload_bytes)
 
     record_id = _create_task_record(

@@ -1,7 +1,37 @@
 from md_parser_no_llm import parse_md_to_json, parse_table_cells, parse_table_to_rows
-from langchain_app.services.md_parser_pipeline import _is_recognized_unit, _repair_markdown_mojibake
+from langchain_app.services.md_parser_pipeline import (
+    _is_recognized_unit,
+    _repair_markdown_mojibake,
+    parse_md_to_json as parse_pipeline_md_to_json,
+)
 from langchain_app.checks.parameter.foundation.contracts import contract_source_value
 from langchain_app.services.md_parser_pipeline import extract_certificate_specs, extract_meta_generic
+
+
+def test_parse_whitespace_measurement_table_keeps_numeric_rows(tmp_path):
+    """PDF text extraction must not treat numeric data rows as headings."""
+    md_path = tmp_path / "sample.md"
+    md_path.write_text(
+        """2 输出幅度(Output Amplitude)
+
+端口 测量值 U
+
+(Port) (Value of measurement) (k=2)
+
+(/) (V) (V)
+
+1 3.01 0.12
+2 3.02 0.12
+""",
+        encoding="utf-8",
+    )
+
+    result = parse_pipeline_md_to_json(str(md_path))
+    rows = next(value for value in result.values() if isinstance(value, list))
+
+    assert len(rows) == 2
+    assert rows[0]["__normalized_fields"]["measure_value"] == "3.01 V"
+    assert rows[1]["__normalized_fields"]["cert_u"] == "0.12 V"
 
 
 def test_parse_table_to_rows_attaches_units_from_unit_rows():

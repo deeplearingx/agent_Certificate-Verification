@@ -294,7 +294,14 @@ COLUMN_ALIASES = {
     ],
 }
 
-STANDARD_PARAMETER_PARSE_SOURCES = {"html_table", "html_table_inline"}
+STANDARD_PARAMETER_PARSE_SOURCES = {
+    "html_table",
+    "html_table_inline",
+    # MinerU sometimes emits a visually tabular page as whitespace-only text
+    # instead of HTML.  The deterministic flat-table parser below preserves
+    # those rows (including missing cells) rather than dropping the section.
+    "flat_text_table",
+}
 ParserProgressCallback = Callable[[str, int, int, str], None]
 PARSER_FALLBACK_SECTION_RULES = frozenset(
     {
@@ -2207,6 +2214,16 @@ def split_md_to_blocks(md_text: str) -> list[tuple[str, str]]:
             cur_title = line.lstrip('#').strip()
             cur_buf = [line]
         elif num_title_match:
+            # Whitespace-only MinerU tables contain rows such as
+            # ``1 30.68 0.20``.  They match the historical numeric-heading
+            # regex, but must stay in the current measurement block.
+            numeric_tail = num_title_match.group(2).strip()
+            if re.fullmatch(
+                r"[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s+[+\-/\d.()×xXeE]+)*",
+                numeric_tail,
+            ):
+                cur_buf.append(line)
+                continue
             flush()
             cur_title = line_stripped
             cur_buf = [line]
@@ -3858,7 +3875,7 @@ def _parse_reference_oscillator_relative_block(project_title: str, lines: list[s
 def _parse_flat_parameter_block(project_title: str, content: str) -> list[dict[str, Any]]:
     section_rule = _match_section_rule(project_title)
     if section_rule != "reference_oscillator":
-        return []
+        return _parse_flat_measurement_table(project_title, content, section_rule=section_rule)
 
     lines = _clean_flat_block_lines(content, project_title)
     title_text = str(project_title or "")
@@ -3874,6 +3891,137 @@ def _parse_flat_parameter_block(project_title: str, content: str) -> list[dict[s
     if "▽" in project_title or "▽" in content:
         for row in rows:
             row["__cnas_scope"] = "out_of_scope"
+    return rows
+
+
+def _parse_flat_measurement_table(
+    project_title: str,
+    content: str,
+    *,
+    section_rule: str = "unknown",
+) -> list[dict[str, Any]]:
+    """Parse MinerU's whitespace-only measurement tables.
+
+    A common PDF extraction shape is::
+
+        端口 测量值 U
+        (Port) (Value of measurement) (k=2)
+        (/) (ns) (ns)
+        1 30.68 0.20
+
+    No HTML table survives in this form, so the old parser silently discarded
+    the whole block.  We recover column order from the header and units from
+    the unit row.  If a PDF omitted a cell, it remains blank and the normal
+    contract/KB logic decides REVIEW; values are never fabricated here.
+    """
+    lines = _clean_flat_block_lines(content, project_title)
+    if not lines:
+        return []
+
+    measurement_aliases = (
+        "测量值", "value of measurement", "measurement value", "参考值", "reference",
+        "误差", "error", "允许误差", "limit", "u",
+    )
+    header_idx = -1
+    header_line = ""
+    for idx, line in enumerate(lines):
+        lowered = line.lower()
+        hit_count = sum(1 for alias in measurement_aliases if alias in lowered)
+        if hit_count >= 2 and ("测量值" in line or "measurement" in lowered or "reference" in lowered):
+            header_idx = idx
+            header_line = line
+            break
+    if header_idx < 0:
+        return []
+
+    # Determine ordered semantic columns.  These certificates use one label
+    # per whitespace-separated column; matching by position avoids confusing
+    # the bilingual explanatory line with the actual header.
+    column_candidates: list[tuple[int, str]] = []
+    lowered_header = header_line.lower()
+    if "端口" in header_line or re.search(r"\bport\b", lowered_header):
+        column_candidates.append((header_line.find("端口") if "端口" in header_line else lowered_header.find("port"), "端口"))
+    if "测量值" in header_line or "measurement value" in lowered_header or "value of measurement" in lowered_header:
+        positions = [p for p in (header_line.find("测量值"), lowered_header.find("measurement value"), lowered_header.find("value of measurement")) if p >= 0]
+        column_candidates.append((min(positions), "测量值"))
+    if "参考值" in header_line or re.search(r"\breference\b", lowered_header):
+        positions = [p for p in (header_line.find("参考值"), lowered_header.find("reference")) if p >= 0]
+        column_candidates.append((min(positions), "参考值"))
+    if "误差" in header_line or re.search(r"\berror\b", lowered_header):
+        positions = [p for p in (header_line.find("误差"), lowered_header.find("error")) if p >= 0]
+        column_candidates.append((min(positions), "误差"))
+    if "允许误差" in header_line or re.search(r"\blimit\b", lowered_header):
+        positions = [p for p in (header_line.find("允许误差"), lowered_header.find("limit")) if p >= 0]
+        column_candidates.append((min(positions), "允许误差"))
+    if re.search(r"(?:^|\s)u(?:\s|$)", lowered_header):
+        column_candidates.append((lowered_header.find("u"), "U"))
+    column_candidates = sorted({position: name for position, name in column_candidates}.items())
+    columns = [name for _, name in column_candidates]
+    if not columns or not any(name in columns for name in ("测量值", "参考值", "误差")):
+        return []
+
+    unit_idx = -1
+    units: list[str] = []
+    for idx in range(header_idx + 1, min(header_idx + 4, len(lines))):
+        candidate_units = [token.strip() for token in re.findall(r"\(([^()]*)\)", lines[idx])]
+        normalized_units = {token.lower().replace(" ", "") for token in candidate_units}
+        if candidate_units and all(
+            token in {
+                "/", "v", "mv", "uv", "μv", "nv", "ns", "us", "μs", "ms", "s",
+                "hz", "khz", "mhz", "ghz", "thz", "%", "db", "dbm", "ω", "mω", "kω",
+            }
+            for token in normalized_units
+        ):
+            unit_idx = idx
+            units = candidate_units
+            break
+    if unit_idx < 0:
+        unit_idx = header_idx
+
+    value_pattern = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|/")
+    rows: list[dict[str, Any]] = []
+    for line in lines[unit_idx + 1:]:
+        if "以下空白" in line or "no data" in line.lower():
+            continue
+        tokens = value_pattern.findall(line)
+        if not tokens:
+            continue
+        # Reject narrative lines that happen to contain one date/number.
+        compact = value_pattern.sub("", line).replace(" ", "")
+        if compact and not all(ch in "()[]/" for ch in compact):
+            continue
+
+        expected = len(columns)
+        if len(tokens) < expected:
+            # For a leading point column, a non-integer first token is the
+            # measurement (point cell missing); an integer first token is the
+            # point (a later measurement/U cell missing).
+            if columns and columns[0] == "端口" and not re.fullmatch(r"\d{1,3}", tokens[0]):
+                tokens = [""] + tokens
+            tokens = tokens + [""] * (expected - len(tokens))
+        elif len(tokens) > expected:
+            tokens = tokens[:expected]
+
+        details: dict[str, str] = {}
+        for column_idx, column_name in enumerate(columns):
+            raw_value = tokens[column_idx].strip() if column_idx < len(tokens) else ""
+            if not raw_value:
+                continue
+            unit = units[column_idx] if column_idx < len(units) else ""
+            key = column_name
+            if unit and unit != "/":
+                key = f"{column_name} ({unit})" if column_name != "U" else f"U (k=2) ({unit})"
+            details[key] = _prepare_detail_value(key, raw_value)
+
+        row = _build_measurement_row(
+            project_title,
+            details,
+            parse_source="flat_text_table",
+            section_rule=section_rule or "unknown",
+            declared_headers=columns,
+        )
+        if row:
+            rows.append(row)
     return rows
 
 

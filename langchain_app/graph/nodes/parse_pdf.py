@@ -14,7 +14,11 @@ from langchain_app.checks.integrity import (
     normalize_cnas_flag,
 )
 from langchain_app.graph.state import VerificationState
-from langchain_app.services.parsing import pdf_to_md_first_step, probe_pdf_header_meta
+from langchain_app.services.parsing import (
+    is_pdf_text_fallback,
+    pdf_to_md_first_step,
+    probe_pdf_header_meta,
+)
 
 
 def parse_pdf_node(state: VerificationState) -> VerificationState:
@@ -61,7 +65,20 @@ def parse_pdf_node(state: VerificationState) -> VerificationState:
         state.md_path = str(md_path)
         state.set_progress(0.2, "PDF解析完成")
         state.add_log(f"PDF解析成功: {md_path}")
-        state.add_report_section(f"## PDF -> MD 成功\n> 生成 MD: `{md_path.name}`\n")
+        if is_pdf_text_fallback(md_path):
+            state.add_report_section(
+                "## PDF -> MD 降级\n"
+                "> MinerU 后端不可用，已使用 PyMuPDF 文本层提取；"
+                "表格/图片版式未重建，本次参数结论必须人工复核。\n"
+                f"> 生成 MD: `{md_path.name}`\n"
+            )
+            state.emit_warning(
+                "PDF 使用 PyMuPDF 文本降级结果；参数核验不应视为完整自动判定"
+            )
+        else:
+            state.add_report_section(
+                f"## PDF -> MD 成功\n> 生成 MD: `{md_path.name}`\n"
+            )
         return state
     except Exception as exc:
         state.emit_error(f"PDF -> MD failed: {exc}")

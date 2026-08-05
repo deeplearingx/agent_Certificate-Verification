@@ -1,4 +1,5 @@
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -35,6 +36,11 @@ def test_submit_task_returns_task_metadata(monkeypatch):
     assert body["filename"] == "sample.pdf"
     assert body["task_id"]
 
+    task = service_api.TASKS[body["task_id"]]
+    source_path = Path(task["pdf_path"])
+    assert source_path.stem == "sample"
+    assert source_path.parent.name == body["task_id"]
+
 
 def test_submit_task_dry_run_completes_immediately():
     response = client.post(
@@ -56,3 +62,4 @@ def test_submit_task_dry_run_completes_immediately():
     report = client.get(f"/api/v1/tasks/{task_id}/report")
     assert report.status_code == 200
     assert "Dry Run Verification Report" in report.json()["report"]
+    assert Path(report.json()["report_path"]).name == "Report_sample.md"
