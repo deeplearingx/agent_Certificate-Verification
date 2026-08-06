@@ -104,6 +104,11 @@ class AppConfig:
     sync_kb_version: str = "1.0"
     sync_max_deletion_ratio: float = 0.3
 
+    # === CNAS capability PDF parser ===
+    cnas_parser_backend: str = "auto"
+    cnas_allow_mineru_fallback: bool = True
+    cnas_parse_cache_enabled: bool = True
+
     # CNAS PDF 解析中间文件目录；None 时回退到 <local_json_dir>/cnas。
     # 保留默认值以便直接构造 AppConfig（如测试 fixture）时无需必填。
     cnas_intermediate_dir: Optional[Path] = None
@@ -159,6 +164,9 @@ class AppConfig:
             sync_collection_prefix=_env_str("SYNC_COLLECTION_PREFIX", "_staging_"),
             sync_kb_version=_env_str("SYNC_KB_VERSION", "1.0"),
             sync_max_deletion_ratio=_env_float("SYNC_MAX_DELETION_RATIO", 0.3),
+            cnas_parser_backend=_env_str("CNAS_PARSER_BACKEND", "auto"),
+            cnas_allow_mineru_fallback=_env_bool("CNAS_ALLOW_MINERU_FALLBACK", True),
+            cnas_parse_cache_enabled=_env_bool("CNAS_PARSE_CACHE_ENABLED", True),
         )
 
     @classmethod
@@ -282,6 +290,23 @@ class AppConfig:
             sync_max_deletion_ratio=float(
                 _get("SYNC_MAX_DELETION_RATIO", _get("sync_max_deletion_ratio", 0.3))
             ),
+            cnas_parser_backend=str(
+                _get("CNAS_PARSER_BACKEND", _get("cnas_parser_backend", "auto"))
+            ),
+            cnas_allow_mineru_fallback=_coerce_bool(
+                _get(
+                    "CNAS_ALLOW_MINERU_FALLBACK",
+                    _get("cnas_allow_mineru_fallback", True),
+                ),
+                True,
+            ),
+            cnas_parse_cache_enabled=_coerce_bool(
+                _get(
+                    "CNAS_PARSE_CACHE_ENABLED",
+                    _get("cnas_parse_cache_enabled", True),
+                ),
+                True,
+            ),
         )
 
     def ensure_directories(self) -> "AppConfig":
@@ -352,6 +377,9 @@ class AppConfig:
             LOCAL_MD_DIR=str_path(self.local_md_dir),
             LOCAL_JSON_DIR=str_path(self.local_json_dir),
             CNAS_INTERMEDIATE_DIR=str_path(self.cnas_intermediate_dir or self.local_json_dir / "cnas"),
+            CNAS_PARSER_BACKEND=self.cnas_parser_backend,
+            CNAS_ALLOW_MINERU_FALLBACK=self.cnas_allow_mineru_fallback,
+            CNAS_PARSE_CACHE_ENABLED=self.cnas_parse_cache_enabled,
             FINAL_REPORTS_DIR=str_path(self.final_reports_dir),
             PARAMETER_PLANNER_MODE=self.parameter_planner_mode,
             PARAMETER_PLANNER_CONFIDENCE_THRESHOLD=self.parameter_planner_confidence_threshold,

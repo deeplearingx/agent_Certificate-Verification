@@ -24,7 +24,7 @@ from langchain_app.retrieval.sync import VersionManager
 
 
 def _cnas_parse_hooks(status):
-    """为 CNAS 解析链路构造 hooks，把 MinerU 窗口进度透出到 st.status。"""
+    """为 CNAS 解析链路构造 hooks，把后端进度透出到 st.status。"""
     class _CnasParseHooks:
         def emit_status(self, message: str):
             status.update(label=f"⏳ {message}")
@@ -420,7 +420,14 @@ else:
         st.write(f"📄 文件名: **{uploaded_pdf.name}**")
         st.write(f"📏 大小: {uploaded_pdf.size / 1024:.1f} KB")
 
-        # 解析按钮（可重复点击，重复解析会覆盖同名的中间文件）
+        force_reparse_cnas = st.checkbox(
+            "忽略结构化缓存并重新解析",
+            value=False,
+            key="force_reparse_cnas",
+            help="默认按 PDF 内容、解析器版本和配置复用 .cnas.json v2 缓存。",
+        )
+
+        # 解析按钮（缓存身份变化时会生成新的内容寻址中间文件）
         if st.button("🔍 解析 PDF 并生成中间文件", type="primary", key="parse_cnas_btn"):
             # 保存 PDF 到临时位置
             upload_dir = config.local_pdf_dir / "_cnas_uploads"
@@ -429,14 +436,27 @@ else:
             pdf_path.write_bytes(uploaded_pdf.getbuffer())
 
             with st.status("⏳ 正在解析 CNAS PDF...", expanded=True) as parse_status:
-                st.write("📄 PDF → Markdown（使用 MinerU 引擎）...")
+                st.write(
+                    "📄 PDF → CNAS 结构化表格"
+                    f"（请求后端: `{getattr(config, 'cnas_parser_backend', 'auto')}`）..."
+                )
                 try:
-                    from langchain_app.services.cnas_parser import build_cnas_preview, parse_cnas_pdf
-                    from langchain_app.services.cnas_intermediate import save_cnas_records
+                    from langchain_app.services.cnas_parser import (
+                        build_cnas_preview,
+                        parse_cnas_pdf_detailed,
+                    )
 
-                    # 解析一次，预览与中间文件共用同一份结果
-                    records = parse_cnas_pdf(pdf_path, config, hooks=_cnas_parse_hooks(parse_status), lang="ch")
-                    preview = build_cnas_preview(records)
+                    # 解析、预览和中间文件共用同一份结构化结果。
+                    parsed = parse_cnas_pdf_detailed(
+                        pdf_path,
+                        config,
+                        hooks=_cnas_parse_hooks(parse_status),
+                        lang="ch",
+                        force_reparse=force_reparse_cnas,
+                        use_cache=True,
+                        persist_intermediate=True,
+                    )
+                    preview = build_cnas_preview(parsed.records)
 
                     if preview["total"] == 0:
                         st.error("❌ 未解析到任何有效校准能力记录。")
@@ -444,6 +464,20 @@ else:
 
                     st.success(f"✅ 解析完成！共提取 **{preview['total']}** 条校准能力记录")
                     st.info(f"🔬 涉及 **{preview['instrument_count']}** 种测量仪器")
+                    cache_text = "命中结构化缓存" if parsed.cache_hit else "新生成结构化缓存"
+                    st.caption(f"解析后端: `{parsed.backend}` · {cache_text}")
+
+                    quality = parsed.quality or {}
+                    q1, q2, q3, q4 = st.columns(4)
+                    q1.metric("PDF 页数", quality.get("pdf_pages", "—"))
+                    q2.metric("接受表格", quality.get("accepted_tables", "—"))
+                    q3.metric("候选行", quality.get("candidate_records", "—"))
+                    q4.metric("最终记录", quality.get("record_count", preview["total"]))
+                    quality_warnings = quality.get("warnings") or []
+                    if quality_warnings:
+                        with st.expander(f"⚠️ 解析质量警告（{len(quality_warnings)}）"):
+                            for warning in quality_warnings:
+                                st.caption(f"- {warning}")
 
                     # 仪器列表
                     if preview["instruments"]:
@@ -457,8 +491,10 @@ else:
                             import pandas as pd
                             st.dataframe(pd.DataFrame(preview["records_preview"]), use_container_width=True)
 
-                    # 保存中间文件并记录路径
-                    out_path = save_cnas_records(records, pdf_path=pdf_path, config=config)
+                    # 解析服务已经原子发布内容寻址的 v2 中间文件。
+                    out_path = parsed.intermediate_path
+                    if out_path is None:
+                        raise RuntimeError("解析成功但未生成 CNAS 中间文件")
                     st.session_state["cnas_intermediate_path"] = str(out_path)
                     st.session_state["cnas_mid_input"] = str(out_path)
 

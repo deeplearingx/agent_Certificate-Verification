@@ -16,6 +16,7 @@ from langchain_app.services.cnas_intermediate import (
     cnas_parser_version,
     default_cnas_intermediate_path,
     load_cnas_records,
+    load_fresh_cnas_cache,
     save_cnas_records,
 )
 
@@ -81,9 +82,16 @@ class TestSaveLoad:
         assert loaded.records == SAMPLE_RECORDS
 
     def test_default_path_uses_config_dir(self, sample_pdf):
-        cfg = SimpleNamespace(cnas_intermediate_dir=Path("/tmp/inter"))
+        cfg = SimpleNamespace(
+            cnas_intermediate_dir=Path("/tmp/inter"),
+            local_json_dir=Path("/tmp/json"),
+            cnas_parser_backend="auto",
+            cnas_allow_mineru_fallback=True,
+        )
         path = default_cnas_intermediate_path(cfg, sample_pdf)
-        assert path == Path("/tmp/inter") / "CNAS能力范围.cnas.json"
+        assert path.parent == Path("/tmp/inter")
+        assert path.name.startswith("CNAS能力范围.")
+        assert path.name.endswith(".cnas.json")
 
     def test_provenance_fields(self, tmp_path, sample_pdf):
         out = tmp_path / "prov.cnas.json"
@@ -112,19 +120,19 @@ class TestSaveLoad:
 
 class TestStaleness:
     def test_stale_detection(self, tmp_path, sample_pdf, monkeypatch):
-        monkeypatch.setattr(cnas_intermediate, "cnas_parser_version", lambda: "abc123")
+        monkeypatch.setattr(cnas_intermediate, "cnas_parser_version", lambda backend="auto": "abc123")
         out = tmp_path / "s.cnas.json"
         save_cnas_records(SAMPLE_RECORDS, pdf_path=sample_pdf, out_path=out)
         prov = load_cnas_records(out).provenance
 
         # 解析器版本变化 → stale
-        monkeypatch.setattr(cnas_intermediate, "cnas_parser_version", lambda: "def456")
+        monkeypatch.setattr(cnas_intermediate, "cnas_parser_version", lambda backend="auto": "def456")
         stale, reason = cnas_intermediate_is_stale(prov)
         assert stale is True
         assert "重新解析" in reason
 
         # 版本一致 → 不 stale
-        monkeypatch.setattr(cnas_intermediate, "cnas_parser_version", lambda: "abc123")
+        monkeypatch.setattr(cnas_intermediate, "cnas_parser_version", lambda backend="auto": "abc123")
         stale, _ = cnas_intermediate_is_stale(prov)
         assert stale is False
 
@@ -155,7 +163,7 @@ class TestLoadErrors:
         payload = json.loads(out.read_text(encoding="utf-8"))
         payload["provenance"]["record_count"] = 99
         out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        with pytest.raises(ValueError, match="record_count"):
+        with pytest.raises(ValueError, match="完整性"):
             load_cnas_records(out)
 
     def test_record_missing_metadata(self, tmp_path, sample_pdf):
@@ -164,7 +172,16 @@ class TestLoadErrors:
         payload = json.loads(out.read_text(encoding="utf-8"))
         del payload["records"][0]["metadata"]
         out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-        with pytest.raises(ValueError, match="第 1 条记录"):
+        with pytest.raises(ValueError, match="完整性"):
+            load_cnas_records(out)
+
+    def test_payload_integrity_detects_content_edit(self, tmp_path, sample_pdf):
+        out = tmp_path / "integrity.cnas.json"
+        save_cnas_records(SAMPLE_RECORDS, pdf_path=sample_pdf, out_path=out)
+        payload = json.loads(out.read_text(encoding="utf-8"))
+        payload["records"][0]["text"] += " changed"
+        out.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        with pytest.raises(ValueError, match="完整性"):
             load_cnas_records(out)
 
 
@@ -204,3 +221,39 @@ class TestRecordIds:
         r2 = normalize_record_ids(SAMPLE_RECORDS, "cnas", "CNAS能力范围.pdf")
         assert [x[0] for x in r1] == [x[0] for x in r2]
         assert r1[0][0] == "cnas||CNAS能力范围.pdf||" + SAMPLE_RECORDS[0][0]
+
+
+class TestContentCache:
+    def _config(self, tmp_path: Path, *, backend: str = "auto"):
+        return SimpleNamespace(
+            cnas_intermediate_dir=tmp_path / "intermediate",
+            local_json_dir=tmp_path / "json",
+            cnas_parser_backend=backend,
+            cnas_allow_mineru_fallback=True,
+            cnas_parse_cache_enabled=True,
+        )
+
+    def test_saved_artifact_is_reused_only_for_matching_identity(self, tmp_path, sample_pdf):
+        cfg = self._config(tmp_path)
+        saved = save_cnas_records(
+            SAMPLE_RECORDS,
+            pdf_path=sample_pdf,
+            config=cfg,
+            requested_backend="auto",
+            actual_backend="pdfplumber",
+            quality={"record_count": len(SAMPLE_RECORDS), "errors": []},
+        )
+        cached = load_fresh_cnas_cache(sample_pdf, cfg, requested_backend="auto")
+        assert cached is not None
+        assert cached[0] == saved
+        assert cached[1].records == SAMPLE_RECORDS
+
+        # Parser configuration participates in identity, so forcing a backend
+        # cannot silently reuse an artifact generated under the auto policy.
+        assert load_fresh_cnas_cache(sample_pdf, cfg, requested_backend="mineru") is None
+
+    def test_pdf_content_change_invalidates_cache(self, tmp_path, sample_pdf):
+        cfg = self._config(tmp_path)
+        save_cnas_records(SAMPLE_RECORDS, pdf_path=sample_pdf, config=cfg)
+        sample_pdf.write_bytes(sample_pdf.read_bytes() + b"changed")
+        assert load_fresh_cnas_cache(sample_pdf, cfg) is None
