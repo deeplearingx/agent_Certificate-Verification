@@ -162,11 +162,12 @@ with st.sidebar:
 
     st.divider()
 
-    # Excel 模式：可选知识库类型；CNAS PDF 模式：锁定为 cnas
+    # Excel 模式：可选知识库类型（cnas 仅走 PDF 解析入库，不在此列出）；
+    # CNAS PDF 模式：锁定为 cnas
     if sync_mode == "excel":
         kb_key = st.selectbox(
             "选择知识库类型",
-            options=list(KB_TYPES.keys()),
+            options=[k for k in KB_TYPES if k != "cnas"],
             format_func=lambda k: KB_TYPES[k]["label"],
             key="kb_type",
         )
@@ -523,6 +524,19 @@ else:
     st.subheader("② 中间文件入库")
     st.caption("选择上一步生成的 .cnas.json 中间文件，直接入库（不再重新解析 PDF）。")
 
+    def _browse_cnas_mid():
+        # on_click 回调在 widget 实例化之前执行，可安全写入 widget 的会话状态；
+        # 写入 widget key 后 Streamlit 会自动触发一次 rerun。
+        root = _tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        file = _filedialog.askopenfilename(
+            filetypes=[("CNAS 中间文件", "*.cnas.json"), ("JSON 文件", "*.json")]
+        )
+        root.destroy()
+        if file:
+            st.session_state["cnas_mid_input"] = file
+
     _row = st.columns([5, 1])
     with _row[0]:
         mid_input = st.text_input(
@@ -533,17 +547,12 @@ else:
             label_visibility="collapsed",
         )
     with _row[1]:
-        if st.button("📂", key="browse_cnas_mid_btn", help="选择中间文件"):
-            root = _tk.Tk()
-            root.withdraw()
-            root.attributes("-topmost", True)
-            file = _filedialog.askopenfilename(
-                filetypes=[("CNAS 中间文件", "*.cnas.json"), ("JSON 文件", "*.json")]
-            )
-            root.destroy()
-            if file:
-                st.session_state["cnas_mid_input"] = file
-                st.rerun()
+        st.button(
+            "📂",
+            key="browse_cnas_mid_btn",
+            help="选择中间文件",
+            on_click=_browse_cnas_mid,
+        )
 
     col_btn2, col_rebuild2 = st.columns([1, 3])
     with col_btn2:

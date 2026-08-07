@@ -425,14 +425,6 @@ _KB_CONFIG: dict[str, dict[str, str]] = {
         "text_column": "content",
         "label": "华为周期",
     },
-    "cnas": {
-        "db_dir_env": "CNAS_DB_DIR",
-        "db_dir_default": "vector_db/cnas_calibration",
-        "collection": "calibration_data",
-        "id_column": "id",
-        "text_column": "content",
-        "label": "CNAS 校准能力",
-    },
 }
 
 
