@@ -505,6 +505,110 @@ def _mineru_internal_engine_error_count(log_text: str) -> int:
     return sum(lowered.count(pattern) for pattern in _MINERU_INTERNAL_ENGINE_ERROR_PATTERNS)
 
 
+# MinerU 窗口日志形如：
+#   Hybrid processing window 1/11: pages 1-16/169 (16 pages)
+# 正则同时兼容 VLM processing window 与 hybrid 两种前缀。
+_MINERU_WINDOW_RE = re.compile(
+    r"window\s+(\d+)\s*/\s*(\d+)\s*:\s*pages\s+(\d+)-(\d+)/(\d+)",
+    re.IGNORECASE,
+)
+
+# PDF -> MD 步骤内部，MinerU 实际解析阶段占用 emit_progress 的 [6, 9] 区间，
+# 与 pdf_to_md_first_step 中 6(MinerU running) -> 9(finalizing) 的语义一致。
+_MINERU_STEP_PROGRESS_START = 6
+_MINERU_STEP_PROGRESS_END = 9
+
+
+class _MineruProgressFeed:
+    """从捕获的 MinerU 输出中解析窗口进度，并透出到 hooks。
+
+    只负责解析与回调，不改变任何既有文本捕获行为。
+    """
+
+    def __init__(self, hooks=None):
+        self._hooks = hooks
+        self._buffer = ""
+
+    def feed(self, text: str) -> None:
+        if self._hooks is None:
+            return
+        self._buffer += text
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            self._handle_line(line.strip())
+        # tqdm 用 \r 更新进度、不产生换行，这里限制挂起缓冲，
+        # 避免超长 PDF 累积过多中间进度文本。
+        if len(self._buffer) > 16384:
+            self._buffer = self._buffer[-16384:]
+
+    def flush(self) -> None:
+        if self._buffer and self._hooks is not None:
+            self._handle_line(self._buffer.strip())
+        self._buffer = ""
+
+    def _handle_line(self, line: str) -> None:
+        if not line:
+            return
+        match = _MINERU_WINDOW_RE.search(line)
+        if not match:
+            return
+        current = int(match.group(1))
+        total = int(match.group(2))
+        if total <= 0:
+            return
+        page_start = int(match.group(3))
+        page_end = int(match.group(4))
+        page_total = int(match.group(5))
+
+        ratio = min(current / total, 1.0)
+        progress_value = int(
+            _MINERU_STEP_PROGRESS_START
+            + (_MINERU_STEP_PROGRESS_END - _MINERU_STEP_PROGRESS_START) * ratio
+        )
+        self._emit("emit_progress", progress_value)
+        self._emit(
+            "emit_status",
+            f"Processing [0/7]: PDF -> MD (MinerU {current}/{total} window)",
+        )
+        self._emit(
+            "emit_info",
+            f"MinerU 正在解析 PDF：窗口 {current}/{total}"
+            f"（第 {page_start}-{page_end}/{page_total} 页）",
+        )
+
+    def _emit(self, name: str, arg) -> None:
+        handler = getattr(self._hooks, name, None)
+        if handler is None:
+            return
+        try:
+            handler(arg)
+        except Exception:
+            # 进度回调失败不应中断解析主流程。
+            pass
+
+
+class _MineruCapturingStream(io.TextIOBase):
+    """在保留完整文本捕获的同时，把 MinerU 输出喂给进度解析器。"""
+
+    def __init__(self, sink: io.StringIO, feed: _MineruProgressFeed):
+        self._sink = sink
+        self._feed = feed
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        self._sink.write(text)
+        if self._feed is not None:
+            self._feed.feed(text)
+        return len(text)
+
+    def flush(self) -> None:
+        self._sink.flush()
+        if self._feed is not None:
+            self._feed.flush()
+
+
 def _run_pdf_md_parse_with_capture(
     pdf_md_module,
     *,
@@ -513,11 +617,15 @@ def _run_pdf_md_parse_with_capture(
     lang: str,
     backend: str,
     method: str,
+    hooks=None,
     **kwargs,
 ) -> str:
     stdout_buffer = io.StringIO()
     stderr_buffer = io.StringIO()
-    with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
+    feed = _MineruProgressFeed(hooks=hooks)
+    stdout_stream = _MineruCapturingStream(stdout_buffer, feed)
+    stderr_stream = _MineruCapturingStream(stderr_buffer, feed)
+    with contextlib.redirect_stdout(stdout_stream), contextlib.redirect_stderr(stderr_stream):
         pdf_md_module.parse_doc_md_only(
             path_list=path_list,
             output_dir=output_dir,
@@ -526,6 +634,7 @@ def _run_pdf_md_parse_with_capture(
             method=method,
             **kwargs,
         )
+    feed.flush()
     return stdout_buffer.getvalue() + "\n" + stderr_buffer.getvalue()
 
 
@@ -711,6 +820,7 @@ def pdf_to_md_first_step(
                         if debug_output_dir is not None
                         else None
                     ),
+                    hooks=hooks,
                 )
             except Exception as exc:
                 if not _should_retry_pipeline_after_hybrid_error(exc):
@@ -742,6 +852,7 @@ def pdf_to_md_first_step(
                         if debug_output_dir is not None
                         else None
                     ),
+                    hooks=hooks,
                 )
             if _mineru_internal_engine_error_count(parse_log) > 0:
                 if hooks:

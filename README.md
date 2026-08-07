@@ -137,6 +137,9 @@ MAX_WORKERS=5
 
 EMBED_MODEL_PATH=./models
 CNAS_DB_DIR=./vector_db/cnas_calibration
+CNAS_PARSER_BACKEND=auto              # auto | pdfplumber | mineru
+CNAS_ALLOW_MINERU_FALLBACK=1
+CNAS_PARSE_CACHE_ENABLED=1
 TEMPERATURE_DB_DIR=./vector_db/temperature
 GENERAL_CYCLE_DB_DIR=./vector_db/general_cycle
 HUAWEI_CYCLE_DB_DIR=./vector_db/huawei_cycle
