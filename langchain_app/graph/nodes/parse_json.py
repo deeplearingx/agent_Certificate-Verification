@@ -100,6 +100,7 @@ def parse_json_node(state: VerificationState) -> VerificationState:
                 result = parse_md_to_json(
                     str(md_path),
                     Path(temp_dir),
+                    source_pdf_path=source_pdf_path,
                     llm_client=state.llm_client,
                     allow_llm_fallback=bool(state.config and state.config.use_llm_verification),
                     hooks=hook_proxy,

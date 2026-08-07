@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from langchain_app.checks.parameter.foundation.contracts import parameter_contract_schema_version
 from langchain_app.core.embedding_loader import configure_torch_cuda_allocator
 from langchain_app.services.field_normalizer import normalize_certificate_json_file
+from langchain_app.services.certificate_cover_meta import extract_certificate_cover_meta
 from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signature
 from langchain_app.services.mineru_caption_repair import (
     table_caption_boundary_repair_config,
@@ -489,7 +490,12 @@ def probe_pdf_header_meta(
 ) -> dict:
     header_text = _extract_pdf_header_text(pdf_path)
     if _is_trustworthy_pdf_header_probe(header_text):
-        return _extract_meta_from_header_text(header_text)
+        meta = _extract_meta_from_header_text(header_text)
+        # Reuse the same label-bound cover extractor used by MD -> JSON.  The
+        # linear text probe is still useful for CNAS detection, while geometry
+        # prevents its reading order from contaminating cover field values.
+        meta.update(extract_certificate_cover_meta(pdf_path).values)
+        return meta
 
     if config is None:
         return {}
@@ -497,7 +503,9 @@ def probe_pdf_header_meta(
     probe_text = _extract_pdf_header_text_with_mineru_probe(pdf_path, config, hooks=hooks, lang=lang)
     if not _is_trustworthy_pdf_header_probe(probe_text):
         return {}
-    return _extract_meta_from_header_text(probe_text)
+    meta = _extract_meta_from_header_text(probe_text)
+    meta.update(extract_certificate_cover_meta(pdf_path).values)
+    return meta
 
 
 def _mineru_internal_engine_error_count(log_text: str) -> int:
@@ -1054,6 +1062,7 @@ def parse_md_to_json(
     md_path: str,
     out_dir: Optional[Path] = None,
     *,
+    source_pdf_path: Optional[Path] = None,
     llm_client: Optional[object] = None,
     allow_llm_fallback: bool = False,
     hooks=None,
@@ -1066,10 +1075,15 @@ def parse_md_to_json(
     try:
         import md_parser_no_llm
 
+        cover_meta = None
+        if source_pdf_path is not None and Path(source_pdf_path).is_file():
+            cover_meta = extract_certificate_cover_meta(Path(source_pdf_path)).to_dict()
+
         result = md_parser_no_llm.parse_md_to_json(
             md_path=str(md_path_obj),
             out_dir=output_dir,
             llm_client=llm_client if allow_llm_fallback else None,
+            cover_meta=cover_meta,
             progress_callback=getattr(hooks, "parser_progress_callback", None) if hooks is not None else None,
         )
         if not result:
