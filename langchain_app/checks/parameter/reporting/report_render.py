@@ -153,35 +153,34 @@ def _summarize_range_check(result: Dict[str, Any]) -> str:
     compared_value, compared_target = _extract_comparison_from_reason(reason)
     if "对称范围核验" in reason or "对称限值核验" in reason:
         prefix = {
-            "PASS": "指标值在允许区间内",
-            "FAIL": "指标值超出允许区间",
-            "REVIEW": "指标值需人工确认",
-            "ERROR": "指标值解析失败",
+            "PASS": "范围比较PASS",
+            "FAIL": "范围比较FAIL",
+            "REVIEW": "范围比较REVIEW",
+            "ERROR": "范围比较ERROR",
         }.get(status, "")
         if compared_value and compared_target:
-            return f"{prefix}（指标值: {compared_value}；允许区间: {compared_target}）"
+            return f"{prefix}（证书测量点: {compared_value}；KB范围: {compared_target}）"
         return prefix
 
     if "离散点" in reason:
         prefix = {
-            "PASS": "频点符合",
-            "FAIL": "频点未命中KB点集",
-            "REVIEW": "频点需人工确认",
-            "ERROR": "频点解析失败",
+            "PASS": "范围比较PASS",
+            "FAIL": "范围比较FAIL",
+            "REVIEW": "范围比较REVIEW",
+            "ERROR": "范围比较ERROR",
         }.get(status, "")
         if compared_value and compared_target:
-            return f"{prefix}（频点: {compared_value}；点集: {compared_target}）"
+            return f"{prefix}（证书测量点: {compared_value}；KB离散点集: {compared_target}）"
         return prefix
 
     prefix = {
-        "PASS": "范围符合",
-        "FAIL": "范围不符合",
-        "REVIEW": "范围需人工确认",
-        "ERROR": "范围解析失败",
+        "PASS": "范围比较PASS",
+        "FAIL": "范围比较FAIL",
+        "REVIEW": "范围比较REVIEW",
+        "ERROR": "范围比较ERROR",
     }.get(status, "")
     if compared_value and compared_target:
-        target_label = "允许区间" if compared_target.startswith("[") else "要求"
-        return f"{prefix}（对比值: {compared_value}；{target_label}: {compared_target}）"
+        return f"{prefix}（证书测量点: {compared_value}；KB范围: {compared_target}）"
     return prefix
 
 
@@ -191,46 +190,95 @@ def _summarize_error_check(result: Dict[str, Any]) -> str:
     reason = _coerce_text(payload.get("reason")).lower()
     if not status:
         return ""
+    target_source = _coerce_text(payload.get("comparison_target_source"))
+    comparison_mode = _coerce_text(payload.get("comparison_mode"))
+    if comparison_mode == "certificate_limit_not_applicable":
+        return "误差比较不适用（该仪器子项未规定证书允许误差）"
+    if comparison_mode == "not_applicable_missing_error":
+        return "误差比较不适用（证书未提供error_value，本项跳过）"
+    if comparison_mode == "not_applicable_zero_error":
+        error_display = (
+            _coerce_text(payload.get("certificate_error_value"))
+            or _format_scalar_or_interval(payload.get("error_value"))
+            or "0"
+        )
+        return (
+            "误差比较不适用（"
+            f"证书error_value: {error_display}，数值为0，本项跳过）"
+        )
     if "skip" in reason:
-        return "误差项缺少证书允许误差，已跳过"
+        if target_source == "missing_certificate_error_limit":
+            return "误差比较REVIEW（证书允许误差缺失，无法完成证书内部误差比较）"
+        return "误差比较已跳过（比较字段或限值缺失）"
 
-    err_display = _format_scalar_or_interval(payload.get("error_value"))
+    err_display = (
+        _coerce_text(payload.get("certificate_error_value"))
+        or _format_scalar_or_interval(payload.get("error_value"))
+    )
     limit_display = _format_scalar_or_interval(payload.get("limit_value"))
+    if target_source == "missing_certificate_error_limit":
+        return (
+            "误差比较REVIEW（"
+            f"证书error_value: {err_display or 'N/A'}；证书允许误差: 缺失）"
+        )
+    if payload.get("comparison_mode") == "certificate_one_sided_acceptance":
+        one_sided_value = _format_scalar_or_interval(payload.get("error_value"))
+        prefix = {
+            "PASS": "证书单边验收比较PASS",
+            "FAIL": "证书单边验收比较FAIL",
+            "REVIEW": "证书单边验收比较REVIEW",
+            "ERROR": "证书单边验收比较ERROR",
+        }.get(status, "")
+        if one_sided_value and limit_display:
+            return f"{prefix}（证书测量值: {one_sided_value}；证书验收限: {limit_display}）"
+        return prefix
+
     prefix = {
-        "PASS": "误差符合",
-        "FAIL": "误差超出允许误差",
-        "REVIEW": "误差需人工确认",
-        "ERROR": "误差解析失败",
+        "PASS": "误差比较PASS",
+        "FAIL": "误差比较FAIL",
+        "REVIEW": "误差比较REVIEW",
+        "ERROR": "误差比较ERROR",
     }.get(status, "")
     if err_display and limit_display:
-        label = "允许区间" if limit_display.startswith("[") else "允许误差"
-        return f"{prefix}（对比值: {err_display}；{label}: {limit_display}）"
+        if target_source == "certificate_error_limit":
+            limit_display = _coerce_text(payload.get("certificate_limit")) or limit_display
+            return (
+                f"{prefix}（证书error_value: {err_display}；"
+                f"证书允许误差: {limit_display}）"
+            )
+        return f"{prefix}（证书error_value: {err_display}；比较限值: {limit_display}）"
     return prefix
 
 
 def _summarize_uncertainty_check(result: Dict[str, Any]) -> str:
     payload = dict(result or {})
     status = _coerce_text(payload.get("status")).upper()
-    reason = _coerce_text(payload.get("reason")).lower()
+    reason_raw = _coerce_text(payload.get("reason"))
+    reason = reason_raw.lower()
     if not status:
         return ""
     if _coerce_text(payload.get("comparison_mode")) == "sampling_time_kb_gap":
         return "KB未给出与当前取样时间对应的CMC，需人工确认"
     if "skip compare" in reason or "skipped" in reason:
         return "不确定度按规则跳过比较"
+    if "占空比证书 u(%)" in reason and "kb urel(%)" in reason:
+        return (
+            "不确定度需人工确认（证书 U(%) 为绝对百分点，"
+            "KB Urel(%) 为相对不确定度，口径不同，未直接比较）"
+        )
     if "not directly comparable" in reason or "需人工核验" in reason:
         return "不确定度暂时无法直接比较，需人工确认"
 
     cert_display = _coerce_text(payload.get("cert_u_display")) or _coerce_text(payload.get("cert_u"))
     kb_display = _coerce_text(payload.get("kb_u_display")) or _coerce_text(payload.get("kb_u"))
     prefix = {
-        "PASS": "不确定度符合",
-        "FAIL": "不确定度不满足要求",
-        "REVIEW": "不确定度需人工确认",
-        "ERROR": "不确定度解析失败",
+        "PASS": "不确定度比较PASS",
+        "FAIL": "不确定度比较FAIL",
+        "REVIEW": "不确定度比较REVIEW",
+        "ERROR": "不确定度比较ERROR",
     }.get(status, "")
     if cert_display and kb_display:
-        return f"{prefix}（证书U: {cert_display}；要求: {kb_display}）"
+        return f"{prefix}（证书cert_u: {cert_display}；KB_U: {kb_display}）"
     return prefix
 
 
@@ -387,6 +435,11 @@ def _render_summary_lines(
     lines.append(f"- **语义/选择歧义型待人工核验**: {summary['semantic_review']} 个测量点")
     lines.append(f"- **其他待人工核验**: {summary['other_review']} 个测量点")
     lines.append(f"- **真实核验失败**: {summary['real_fail']} 个测量点")
+    excluded_pass = int(summary.get("cnas_scope_excluded_pass", 0) or 0)
+    if excluded_pass:
+        lines.append(
+            f"- **CNAS范围外专属规则PASS（▽）**: {excluded_pass} 个测量点"
+        )
     pending = max(total_expected - summary["total"], 0)
     if pending > 0:
         lines.append("")
@@ -472,6 +525,83 @@ def _render_param_rows_table(rows: List[ParamCheckRow]) -> List[str]:
     for idx, row in enumerate(rows, 1):
         lines.append(_row_to_markdown_line(idx, row))
     return lines
+
+
+def _contains_rise_time_term(value: Any) -> bool:
+    text = _coerce_text(value).lower()
+    return "上升时间" in text or re.search(r"\b(?:rise|rising)[\s-]*time\b", text) is not None
+
+
+def _contains_overshoot_term(value: Any) -> bool:
+    text = _coerce_text(value).lower()
+    return "过冲" in text or "overshoot" in text
+
+
+def _row_semantic_target(row: ParamCheckRow) -> str:
+    record = _row_evaluation_record(row)
+    target = _coerce_text(getattr(record, "semantic_target", "")).lower()
+    if target in {"rise_time", "overshoot"}:
+        return target
+
+    param_name = _coerce_text(row.param_name)
+    param_name_lower = param_name.lower()
+    if re.search(r"/\s*(?:过冲|overshoot)\s*$", param_name_lower):
+        return "overshoot"
+    if re.search(r"/\s*上升时间\s*$", param_name) or re.search(
+        r"/\s*(?:(?:rise|rising)[\s-]*time)\s*$", param_name_lower
+    ):
+        return "rise_time"
+    kb_item = _coerce_text(row.raw_row.get("KB条目")).lower()
+    if _contains_rise_time_term(kb_item):
+        return "rise_time"
+    if "%" in _coerce_text(row.raw_row.get("证书匹配项")):
+        return "overshoot"
+    if _contains_rise_time_term(param_name) and _contains_overshoot_term(param_name):
+        # Legacy reports kept the parent title only for Rise-Time rows.
+        return "rise_time"
+    return ""
+
+
+def _oscilloscope_rise_overshoot_parent_name(row: ParamCheckRow) -> str:
+    target = _row_semantic_target(row)
+    if target not in {"rise_time", "overshoot"}:
+        return ""
+    name = _coerce_text(row.param_name)
+    parent_name = re.sub(
+        r"\s*/\s*(?:上升时间|过冲|(?:rise|rising)[\s-]*time|overshoot)\s*$",
+        "",
+        name,
+        flags=re.IGNORECASE,
+    ).strip()
+    if not _contains_rise_time_term(parent_name):
+        return ""
+    # A combined title explicitly names both subitems.  A suffixed title may
+    # omit “Overshoot” from the parent but still represents the same grouped
+    # measurement family; sibling rows naturally share this parent key.
+    if _contains_overshoot_term(parent_name) or parent_name != name:
+        return parent_name
+    return ""
+
+
+def _is_oscilloscope_instrument_name(instrument_name: str) -> bool:
+    text = _coerce_text(instrument_name).lower()
+    return "示波" in text or "oscilloscope" in text or "oscillograph" in text
+
+
+def _oscilloscope_grouped_result_sort_key(row: ParamCheckRow) -> Tuple[int, int, int, int]:
+    channel = _coerce_text(row.raw_row.get("点位") or row.point_value)
+    channel_match = re.search(r"\bCH\s*(\d+)\b", channel, flags=re.IGNORECASE)
+    channel_number = int(channel_match.group(1)) if channel_match else 10**6
+    target_rank = 0 if _row_semantic_target(row) == "rise_time" else 1
+    return channel_number, target_rank, row.cert_index, row.row_index
+
+
+def _render_oscilloscope_rise_overshoot_table(rows: List[ParamCheckRow]) -> List[str]:
+    # Rise-Time 与 Overshoot 仍按通道成对排列，但必须复用全系统统一的
+    # 参数核验结果表。这样既保留示波器证书的专属分组语义，也不会丢失
+    # 范围、证书误差、KB_U、判定和说明等核验结果字段。
+    ordered_rows = sorted(rows, key=_oscilloscope_grouped_result_sort_key)
+    return _render_param_rows_table(ordered_rows)
 
 
 def _resolve_review_reason_type(status: str, reason: str) -> str:
@@ -592,6 +722,7 @@ def _render_merged_summary_section(
     total_params: int,
     total_measurement_points: int,
     merged_rows: List[ParamCheckRow],
+    profile_ids: Sequence[str] = (),
 ) -> List[str]:
     lines = [
         "# 【主结果】多依据参数核验结果汇总",
@@ -604,13 +735,33 @@ def _render_merged_summary_section(
         "",
     ]
 
-    grouped: Dict[str, List[ParamCheckRow]] = {}
+    grouped: Dict[Tuple[str, str], List[ParamCheckRow]] = {}
+    # Prefer the resolved parameter profile.  Certificate metadata may be N/A
+    # while GJB 7691 still resolves unambiguously to the oscilloscope profile.
+    # The name check remains as a compatibility fallback for direct callers.
+    is_oscilloscope = (
+        "scope_function.oscilloscope" in set(profile_ids)
+        or _is_oscilloscope_instrument_name(instrument_name)
+    )
     for row in merged_rows:
-        grouped.setdefault(row.param_name, []).append(row)
+        scope_parent = (
+            _oscilloscope_rise_overshoot_parent_name(row)
+            if is_oscilloscope
+            else ""
+        )
+        group_key = (
+            ("oscilloscope_rise_overshoot", scope_parent)
+            if scope_parent
+            else ("default", row.param_name)
+        )
+        grouped.setdefault(group_key, []).append(row)
 
-    for param_name, param_rows in grouped.items():
+    for (group_type, param_name), param_rows in grouped.items():
         lines.append(f"### 参数：{param_name}")
-        lines.extend(_render_param_rows_table(param_rows))
+        if group_type == "oscilloscope_rise_overshoot":
+            lines.extend(_render_oscilloscope_rise_overshoot_table(param_rows))
+        else:
+            lines.extend(_render_param_rows_table(param_rows))
         lines.append("")
 
     lines.append("---")

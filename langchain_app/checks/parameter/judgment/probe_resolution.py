@@ -114,9 +114,43 @@ def _resolve_uncertainty_probe_value(
     reference_val: str = "",
 ) -> str:
     """
-    证书列头是 plain U 且解析器标记 unit_inherited=true 时，
-    U 的量纲应继承结果列，而不是标称/参考值列。
+    Resolve the universal uncertainty conversion basis.
+
+    KB ``Urel`` is always converted with the certificate's normalized
+    measurement value (the certificate standard/reference value after the
+    parser or instrument adapter has assigned field roles).  Instrument
+    subtype probes are fallbacks only when the normalized measurement and
+    reference values are both unavailable; they must never replace an
+    existing measurement with a nominal setting or condition axis.
+
+    For legacy rows without a parameter contract, a plain ``U`` column with
+    ``unit_inherited=true`` still inherits the result/error column as before.
     """
+    contract = _get_parameter_contract(param)
+
+    # Universal rule for every instrument family: use the normalized
+    # certificate measurement/standard value as the Urel multiplication base.
+    # ``measure_val`` is supplied by the same normalized contract extractor,
+    # while reference_value supports contracts (for example impedance rows)
+    # whose measurement role is intentionally left empty.
+    standard_measurement = (
+        contract_source_value(contract, "measure_value")
+        or contract_source_value(contract, "reference_value")
+    )
+    if standard_measurement:
+        return standard_measurement
+
+    if (
+        contract_source_value(contract, "semantic_subtype")
+        == "relative_frequency_deviation"
+        and not contract_source_value(contract, "error_value")
+        and contract_source_value(contract, "measure_value")
+    ):
+        # Frequency-counter certificates publish the relative deviation as the
+        # measurand itself, while older reference-oscillator layouts store the
+        # same metric in error_value.  Preserve both layouts without changing
+        # any other instrument subtype.
+        return contract_source_value(contract, "measure_value")
     if selected_kb is not None:
         effective_subtype = _resolve_effective_probe_subtype(
             selected_kb,
@@ -131,7 +165,6 @@ def _resolve_uncertainty_probe_value(
             "uncertainty_probe_role",
             "measure_value",
         )
-        contract = _get_parameter_contract(param)
         role_map = {
             "measure_value": contract_source_value(contract, "measure_value") or _coerce_text(measure_val),
             "error_value": contract_source_value(contract, "error_value") or _coerce_text(error_val),
@@ -144,7 +177,7 @@ def _resolve_uncertainty_probe_value(
 
     parser_meta = _get_parser_meta(param)
     if not parser_meta:
-        return measure_val
+        return measure_val or reference_val
 
     header_rules = parser_meta.get("header_rules")
     cert_u_header = header_rules.get("cert_u") if isinstance(header_rules, dict) else ""
@@ -166,7 +199,7 @@ def _resolve_uncertainty_probe_value(
     if inherited_probe and not _coerce_text(measure_val) and _is_reference_oscillator_param_name(param_name):
         return inherited_probe
 
-    return measure_val
+    return measure_val or reference_val
 
 
 def _uncertainty_representation_kind(text: str) -> str:
@@ -215,6 +248,24 @@ def _resolve_uncertainty_comparability(
     cert_mode = subtype_comparison_mode(cert_target, cert_subtype, "")
     candidate_mode = subtype_comparison_mode(candidate_target, candidate_subtype, "")
     cert_u_policy = subtype_text_option(cert_target, cert_subtype, "uncertainty_policy", "")
+
+    if (
+        cert_target == "duty_cycle"
+        and "urel" in _coerce_text(kb_u).lower()
+        and "urel" not in _coerce_text(cert_u).lower()
+        and "%" in _coerce_text(cert_u)
+    ):
+        return {
+            "comparable": True,
+            "decision": "compare",
+            "reason": (
+                "占空比证书 U(%) 按绝对百分点表示，而 KB Urel(%) 是相对不确定度；"
+                "使用占空比测量值将 KB Urel 换算为绝对百分点后比较"
+            ),
+            "selected_target_relation": selected_target_relation,
+            "cert_mode": cert_mode,
+            "candidate_mode": candidate_mode,
+        }
 
     if (
         used_fallback

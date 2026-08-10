@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 import hashlib
 import html
 import json
@@ -329,7 +330,7 @@ PARSER_FALLBACK_BINDABLE_FIELDS = frozenset(
     {"measure_value", "reference_value", "error_value", "limit_value", "cert_u", "point_value", "condition_value"}
 )
 PARSER_FALLBACK_UNIT_FAMILIES = frozenset(
-    {"unknown", "frequency", "time", "voltage_power", "count", "motion", "length"}
+    {"unknown", "frequency", "time", "voltage_power", "ratio", "count", "motion", "length"}
 )
 
 
@@ -1044,11 +1045,238 @@ def _looks_like_power_metric_value(text: str) -> bool:
     lowered = _normalize_value_text(text).lower()
     if not lowered:
         return False
-    return bool(re.search(r"\b(?:dbm|db|w|mw|uv|mv|v)\b", lowered))
+    return bool(
+        re.search(
+            r"\b(?:dbm|db|w|mw|uv|mv|v|mvp-p|mvpp|vp-p|vpp)\b",
+            lowered,
+        )
+    )
+
+
+def _looks_like_voltage_amplitude_section(project_title: str) -> bool:
+    """Identify linear output-amplitude sections without catching flatness/modulation."""
+    lowered = _clean_header_text(project_title).lower()
+    if not lowered:
+        return False
+    if any(
+        token in lowered
+        for token in (
+            "amplitude flatness",
+            "flatness",
+            "幅度平坦度",
+            "平坦度",
+            "dc offset",
+            "直流偏置",
+            "amplitude modulation",
+            "调幅",
+        )
+    ):
+        return False
+    return "amplitude" in lowered or "幅度" in lowered
+
+
+def _looks_like_output_frequency_section(project_title: str) -> bool:
+    """Identify a certificate's generated/output-frequency accuracy section."""
+    lowered = _clean_header_text(project_title).lower()
+    return (
+        "output frequency" in lowered
+        or "frequency output" in lowered
+        or "输出频率" in lowered
+    )
+
+
+def _looks_like_amplitude_flatness_section(project_title: str) -> bool:
+    lowered = _clean_header_text(project_title).lower()
+    return "amplitude flatness" in lowered or "幅度平坦度" in lowered
+
+
+def _looks_like_duty_cycle_section(project_title: str) -> bool:
+    lowered = _clean_header_text(project_title).lower()
+    return "duty cycle" in lowered or "占空比" in lowered
+
+
+def _scope_function_grouped_subitem(value: str) -> str:
+    text = _normalize_value_text(value)
+    lowered = text.lower()
+    if lowered == "上升时间" or re.fullmatch(
+        r"(?:rise|rising)[\s-]*time",
+        lowered,
+    ):
+        return "上升时间"
+    if lowered in {"过冲", "overshoot"}:
+        return "过冲"
+    return ""
+
+
+def _scope_function_subitem_target(value: str) -> str:
+    subitem = _scope_function_grouped_subitem(value)
+    if subitem == "上升时间":
+        return "rise_time"
+    if subitem == "过冲":
+        return "overshoot"
+    return ""
+
+
+def _scope_function_grouped_subitem_from_row(
+    row: list[str],
+    headers: list[str],
+) -> str:
+    """Extract Rise-Time/Overshoot from its structural table column."""
+
+    for index, cell in enumerate(row):
+        subitem = _scope_function_grouped_subitem(cell)
+        if not subitem:
+            continue
+        header = headers[index] if index < len(headers) else ""
+        header_lower = _clean_header_text(header).lower()
+        if index == 0 or any(
+            token in header_lower
+            for token in ("parameter", "参数", "item", "项目", "measured", "被测量")
+        ):
+            return subitem
+    return ""
+
+
+def _detail_field_by_header_tokens(
+    details: dict[str, str],
+    *tokens: str,
+) -> tuple[str, str]:
+    for header, value in details.items():
+        header_text = _clean_header_text(header)
+        header_lower = header_text.lower()
+        if any(token.lower() in header_lower for token in tokens):
+            normalized_value = _normalize_value_text(value)
+            if normalized_value:
+                return normalized_value, header_text
+    return "", ""
+
+
+def _rebind_scope_function_semantic_fields(
+    *,
+    project_title: str,
+    section_rule: str,
+    details: dict[str, str],
+    normalized_fields: dict[str, str],
+    header_rules: dict[str, str],
+) -> None:
+    """Deterministically bind JJG 840 result tables.
+
+    The branch is deliberately gated by an exact semantic section so frequency
+    columns cannot leak into the measured result and affect other instruments.
+    """
+    if section_rule == "frequency_accuracy" and _looks_like_output_frequency_section(project_title):
+        reference_value, reference_header = _detail_field_by_header_tokens(
+            details,
+            "reference",
+            "标准值",
+            "参考值",
+        )
+        if reference_value:
+            normalized_fields["measure_value"] = reference_value
+            header_rules["measure_value"] = reference_header
+        return
+
+    if section_rule == "power_accuracy" and _looks_like_voltage_amplitude_section(project_title):
+        frequency_value, frequency_header = _detail_field_by_header_tokens(
+            details,
+            "frequency",
+            "频率",
+        )
+        if not frequency_value:
+            title_frequency = re.search(
+                r"([-+]?\d+(?:\.\d+)?)\s*(THz|GHz|MHz|kHz|Hz)",
+                _clean_header_text(project_title),
+                flags=re.IGNORECASE,
+            )
+            if title_frequency:
+                frequency_value = f"{title_frequency.group(1)} {title_frequency.group(2)}"
+                frequency_header = "标题频率 (Frequency)"
+
+        reference_value, reference_header = _detail_field_by_header_tokens(
+            details,
+            "reference",
+            "标准值",
+            "参考值",
+        )
+        impedance_value, impedance_header = _detail_field_by_header_tokens(
+            details,
+            "impedance",
+            "输出电阻",
+        )
+        channel_value, channel_header = _detail_field_by_header_tokens(details, "channel", "通道")
+        if frequency_value:
+            normalized_fields["condition_axis"] = "carrier_frequency"
+            normalized_fields["condition_value"] = frequency_value
+            header_rules["condition_value"] = frequency_header
+        if reference_value:
+            normalized_fields["measure_value"] = reference_value
+            header_rules["measure_value"] = reference_header
+        if impedance_value:
+            normalized_fields["setting_value"] = impedance_value
+            header_rules["setting_value"] = impedance_header
+        if channel_value:
+            normalized_fields["point_value"] = channel_value
+            header_rules["point_value"] = channel_header
+        return
+
+    if section_rule == "amplitude_flatness" or _looks_like_amplitude_flatness_section(project_title):
+        frequency_value, frequency_header = _detail_field_by_header_tokens(details, "frequency", "频率")
+        flatness_value, flatness_header = _detail_field_by_header_tokens(details, "flatness", "平坦度")
+        amplitude_value, amplitude_header = _detail_field_by_header_tokens(
+            details,
+            "output amplitude",
+            "输出幅度",
+        )
+        channel_value, channel_header = _detail_field_by_header_tokens(details, "channel", "通道")
+        if frequency_value:
+            normalized_fields["condition_value"] = frequency_value
+            header_rules["condition_value"] = frequency_header
+        if flatness_value:
+            normalized_fields["measure_value"] = flatness_value
+            header_rules["measure_value"] = flatness_header
+        if amplitude_value:
+            normalized_fields["setting_value"] = amplitude_value
+            header_rules["setting_value"] = amplitude_header
+        if channel_value:
+            normalized_fields["point_value"] = channel_value
+            header_rules["point_value"] = channel_header
+        return
+
+    if section_rule == "duty_cycle" or _looks_like_duty_cycle_section(project_title):
+        frequency_value, frequency_header = _detail_field_by_header_tokens(details, "frequency", "频率")
+        reference_value, reference_header = _detail_field_by_header_tokens(
+            details,
+            "reference",
+            "标准值",
+            "参考值",
+        )
+        if frequency_value:
+            normalized_fields["condition_value"] = frequency_value
+            header_rules["condition_value"] = frequency_header
+        if reference_value:
+            normalized_fields["measure_value"] = reference_value
+            header_rules["measure_value"] = reference_header
+        return
+
+    if section_rule in {"rise_time", "overshoot"}:
+        frequency_value, frequency_header = _detail_field_by_header_tokens(details, "frequency", "频率")
+        reference_value, reference_header = _detail_field_by_header_tokens(
+            details,
+            "reference",
+            "标准值",
+            "参考值",
+        )
+        if frequency_value:
+            normalized_fields["condition_value"] = frequency_value
+            header_rules["condition_value"] = frequency_header
+        if reference_value:
+            normalized_fields["measure_value"] = reference_value
+            header_rules["measure_value"] = reference_header
 
 
 def _rebind_measure_value_for_condition_sections(
     *,
+    project_title: str,
     section_rule: str,
     normalized_fields: dict[str, str],
     header_rules: dict[str, str],
@@ -1059,14 +1287,28 @@ def _rebind_measure_value_for_condition_sections(
 
     measure_value = _normalize_value_text(normalized_fields.get("measure_value", ""))
     reference_value = _normalize_value_text(normalized_fields.get("reference_value", ""))
-    if not measure_value or not reference_value:
-        return
-    if not _looks_like_condition_frequency_value(measure_value):
-        return
-    if _looks_like_condition_frequency_value(reference_value):
+    if not reference_value:
         return
 
     if section_rule == "power_accuracy":
+        is_voltage_amplitude = _looks_like_voltage_amplitude_section(project_title)
+        if is_voltage_amplitude:
+            if measure_value and not _looks_like_condition_frequency_value(measure_value):
+                return
+            if not _looks_like_power_metric_value(reference_value):
+                return
+        else:
+            if not measure_value or not _looks_like_condition_frequency_value(measure_value):
+                return
+            if _looks_like_condition_frequency_value(reference_value):
+                return
+    else:
+        if not measure_value or not _looks_like_condition_frequency_value(measure_value):
+            return
+        if _looks_like_condition_frequency_value(reference_value):
+            return
+
+    if section_rule == "power_accuracy" and not _looks_like_voltage_amplitude_section(project_title):
         point_value = _normalize_value_text(normalized_fields.get("point_value", ""))
         if not _looks_like_power_metric_value(reference_value):
             return
@@ -1245,7 +1487,14 @@ def _extract_item_or_parameter_value(details: dict[str, str]) -> str:
     for key, value in details.items():
         key_text = _clean_header_text(key)
         key_lower = key_text.lower()
-        if "项目" in key_text or "item" in key_lower or "参数" in key_text or "parameter" in key_lower:
+        if (
+            "项目" in key_text
+            or "item" in key_lower
+            or "参数" in key_text
+            or "parameter" in key_lower
+            or "被测量" in key_text
+            or "measured" in key_lower
+        ):
             cleaned = _normalize_value_text(value)
             if cleaned:
                 return cleaned
@@ -1258,14 +1507,16 @@ def _is_error_control_title(title: str) -> bool:
 
 
 def _resolve_row_project_title(project_title: str, details: dict[str, str]) -> str:
-    """Narrow rewrite: only when title is generic Error Control + row has Item/Parameter.
+    """Narrow rewrite for generic Error Control and known grouped scope rows.
 
     This keeps scope intentionally small to avoid changing unrelated sections.
     """
-    if not _is_error_control_title(project_title):
-        return project_title
     item_value = _extract_item_or_parameter_value(details)
     if not item_value:
+        return project_title
+    if _scope_function_grouped_subitem(item_value):
+        return f"{project_title} / {_scope_function_grouped_subitem(item_value)}"
+    if not _is_error_control_title(project_title):
         return project_title
     return f"{project_title} / {item_value}"
 
@@ -2817,7 +3068,12 @@ def _is_effective_unit_row(row: list[str]) -> bool:
     )
 
 
-def _is_contextual_unit_row(row: list[str], headers: list[str]) -> bool:
+def _is_contextual_unit_row(
+    row: list[str],
+    headers: list[str],
+    *,
+    frequency_as_context: bool = False,
+) -> bool:
     """Ignore rowspan-carried point/result cells when detecting unit rows."""
     saw_unit = False
     for i, cell in enumerate(row):
@@ -2835,6 +3091,19 @@ def _is_contextual_unit_row(row: list[str], headers: list[str]) -> bool:
 
         canonical_name, _ = _match_column_alias(header_text)
         if canonical_name in {"point_value", "result_flag"}:
+            continue
+        header_lower = _clean_header_text(header_text).lower()
+        if (
+            frequency_as_context
+            and canonical_name == "measure_value"
+            and ("frequency" in header_lower or "频率" in header_text)
+        ):
+            continue
+        if (
+            frequency_as_context
+            and canonical_name == "cert_u"
+            and re.fullmatch(r"[-+]?\d+(?:\.\d+)?", _normalize_value_text(text))
+        ):
             continue
 
         if _clean_header_text(text) == _clean_header_text(header_text):
@@ -3120,7 +3389,15 @@ def _build_measurement_row(
         normalized_fields=normalized_fields,
         header_rules=header_rules,
     )
+    _rebind_scope_function_semantic_fields(
+        project_title=project_title,
+        section_rule=section_rule,
+        details=details,
+        normalized_fields=normalized_fields,
+        header_rules=header_rules,
+    )
     _rebind_measure_value_for_condition_sections(
+        project_title=project_title,
         section_rule=section_rule,
         normalized_fields=normalized_fields,
         header_rules=header_rules,
@@ -3454,6 +3731,7 @@ def _synchronize_contract_with_parser_bindings(
         "error_value",
         "limit_value",
         "cert_u",
+        "condition_axis",
         "condition_value",
         "nominal_value",
     ):
@@ -3472,7 +3750,17 @@ def _synchronize_contract_with_parser_bindings(
     if str(contract.get("unit_family") or "").strip().lower() == "unknown":
         if semantic_target in {"period_accuracy", "period_range"}:
             contract["unit_family"] = "time"
-        elif semantic_target in {"frequency_accuracy", "frequency_range", "reference_oscillator"}:
+        elif semantic_target == "rise_time":
+            contract["unit_family"] = "time"
+        elif semantic_target in {"duty_cycle", "overshoot"}:
+            contract["unit_family"] = "ratio"
+        elif semantic_target == "amplitude_flatness":
+            contract["unit_family"] = "voltage_power"
+        elif semantic_target in {
+            "frequency_accuracy",
+            "frequency_range",
+            "reference_oscillator",
+        }:
             contract["unit_family"] = "frequency"
         elif semantic_target == "count_accuracy":
             contract["unit_family"] = "count"
@@ -3536,6 +3824,12 @@ def _row_needs_llm_fallback(row: dict[str, Any]) -> bool:
     normalized = row.get("__normalized_fields")
     if not isinstance(normalized, dict):
         return True
+    section_rule = str(parser_meta.get("section_rule") or "").strip().lower()
+    if (
+        section_rule in {"amplitude_flatness", "duty_cycle", "rise_time", "overshoot"}
+        and str(normalized.get("measure_value") or "").strip()
+    ):
+        return False
     bindable_values = [
         str(normalized.get(field_name) or "").strip()
         for field_name in ("measure_value", "reference_value", "error_value", "limit_value", "cert_u")
@@ -3587,6 +3881,39 @@ def _request_llm_parameter_row_repair(
     return _coerce_parser_fallback_decision(decision)
 
 
+def _llm_binding_matches_field(
+    *,
+    section_rule: str,
+    field_name: str,
+    source_header: str,
+    source_value: str,
+) -> bool:
+    """Reject impossible LLM bindings before they reach the contract."""
+    header_text = _clean_header_text(source_header)
+    header_lower = header_text.lower()
+    canonical_header, _ = _match_column_alias(header_text)
+
+    if field_name == "cert_u":
+        return canonical_header == "cert_u"
+    if field_name == "limit_value":
+        return canonical_header == "limit_value"
+    if field_name == "condition_value":
+        return any(
+            token in header_lower
+            for token in ("frequency", "频率", "offset", "偏置", "gate time", "闸门时间", "取样时间")
+        )
+    if section_rule == "amplitude_flatness" and field_name == "measure_value":
+        return (
+            ("flatness" in header_lower or "平坦度" in header_text)
+            and "db" in _normalize_value_text(source_value).lower()
+        )
+    if section_rule == "duty_cycle" and field_name == "measure_value":
+        return canonical_header in {"reference_value", "measure_value"} and "%" in _normalize_value_text(source_value)
+    if section_rule in {"rise_time", "overshoot"} and field_name == "measure_value":
+        return canonical_header in {"reference_value", "measure_value"}
+    return True
+
+
 def _apply_llm_parameter_row_repair(
     row: dict[str, Any],
     decision: Optional[ParserFallbackDecision],
@@ -3628,6 +3955,13 @@ def _apply_llm_parameter_row_repair(
             continue
         resolved_value = str(details.get(resolved_header) or "").strip()
         if not resolved_value:
+            continue
+        if not _llm_binding_matches_field(
+            section_rule=section_rule,
+            field_name=canonical_name,
+            source_header=resolved_header,
+            source_value=resolved_value,
+        ):
             continue
         normalized_fields[canonical_name] = resolved_value
         header_rules[canonical_name] = resolved_header
@@ -4200,7 +4534,12 @@ def _is_structural_header_row(row: list[str]) -> bool:
     return label_like == len(non_empty)
 
 
-def _classify_table_row(row: list[str], headers: list[str]) -> str:
+def _classify_table_row(
+    row: list[str],
+    headers: list[str],
+    *,
+    frequency_as_context: bool = False,
+) -> str:
     if not row or all(not str(cell or "").strip() for cell in row):
         return "empty"
     if (
@@ -4366,6 +4705,29 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         return split_rows
 
     section_rule = _match_section_rule(project_title)
+    voltage_amplitude_section = (
+        section_rule == "power_accuracy"
+        and _looks_like_voltage_amplitude_section(project_title)
+    )
+    amplitude_flatness_section = (
+        section_rule == "amplitude_flatness"
+        or _looks_like_amplitude_flatness_section(project_title)
+    )
+    duty_cycle_section = (
+        section_rule == "duty_cycle"
+        or _looks_like_duty_cycle_section(project_title)
+    )
+    grouped_scope_title = _clean_header_text(project_title).lower()
+    grouped_scope_result_section = (
+        "上升时间" in project_title
+        or re.search(r"\b(?:rise|rising)[\s-]*time\b", grouped_scope_title) is not None
+    )
+    frequency_context_section = (
+        voltage_amplitude_section
+        or amplitude_flatness_section
+        or duty_cycle_section
+        or grouped_scope_result_section
+    )
 
     if len(table_data) == 1:
         details = {}
@@ -4406,17 +4768,18 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
 
         if details:
             row_project_title = _resolve_row_project_title(project_title, details)
+            row_section_rule = _match_section_rule(row_project_title)
             row = _build_measurement_row(
                 row_project_title,
                 details,
                 parse_source="html_table_inline",
-                section_rule=_match_section_rule(row_project_title),
+                section_rule=row_section_rule,
             )
             if row:
                 if source_header_units:
                     row["__parser_meta"]["source_header_units"] = source_header_units
                 row["__parser_meta"]["unit_inherited"] = _should_mark_unit_inherited(
-                    section_rule=_match_section_rule(row_project_title),
+                    section_rule=row_section_rule,
                     normalized_fields=row["__normalized_fields"],
                     header_rules=row["__parser_meta"]["header_rules"],
                     inherited_from_header=unit_inherited,
@@ -4445,10 +4808,23 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     headers = _dedupe_headers(_merge_header_rows(header_rows))
     if not headers:
         headers = [f"列{i+1}" for i in range(len(table_data[0]))] if table_data else []
+    if amplitude_flatness_section:
+        headers = _infer_scope_flatness_result_headers(headers, table_data[data_start_idx:])
 
     prev_satellite = None
     group_columns = _find_inheritable_group_columns(headers)
     previous_group_values: dict[int, str] = {}
+    impedance_column_index = next(
+        (
+            index
+            for index, header in enumerate(headers)
+            if "impedance" in _clean_header_text(header).lower()
+            or "输出电阻" in _clean_header_text(header)
+        ),
+        None,
+    )
+    current_scope_subitem = ""
+    prev_condition_frequency = ""
     current_units = []
     for header in headers:
         unit = _extract_units_from_header(header)
@@ -4512,7 +4888,16 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
 
     for relative_index, source_row in enumerate(source_rows):
         row = list(source_row)
-        row_kind = _classify_table_row(row, headers)
+        row_repairs: list[str] = []
+        row_kind = _classify_table_row(
+            row,
+            headers,
+            frequency_as_context=frequency_context_section,
+        )
+        if voltage_amplitude_section and _is_scope_voltage_amplitude_unit_row(row, headers):
+            row_kind = "unit"
+        elif grouped_scope_result_section and _is_scope_grouped_unit_transition_row(row, headers):
+            row_kind = "unit"
         if row_kind == "empty":
             continue
 
@@ -4551,12 +4936,46 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             elif not current_satellite and prev_satellite:
                 row = [prev_satellite] + row[1:] if len(row) > 1 else [prev_satellite]
 
+        if (
+            voltage_amplitude_section
+            and impedance_column_index is not None
+            and impedance_column_index < len(row)
+        ):
+            impedance_value = _normalize_value_text(row[impedance_column_index])
+            for channel_index, dimension_kind in group_columns.items():
+                if dimension_kind != "channel" or channel_index >= len(row):
+                    continue
+                previous_channel = _normalize_value_text(
+                    previous_group_values.get(channel_index, "")
+                )
+                current_channel = _normalize_value_text(row[channel_index])
+                if (
+                    previous_channel
+                    and _looks_like_channel_value(previous_channel)
+                    and _looks_like_impedance_context_value(current_channel)
+                    and current_channel == impedance_value
+                ):
+                    row[channel_index] = previous_channel
+
         _carry_grouped_dimension_cells(
             row,
             group_columns,
             previous_group_values,
             fill_missing=True,
         )
+
+        if voltage_amplitude_section:
+            row, repair_name = _repair_scope_voltage_amplitude_shifted_row(row, headers)
+            if repair_name:
+                row_repairs.append(repair_name)
+        elif duty_cycle_section:
+            row, repair_name = _repair_scope_duty_cycle_zero_error_row(
+                row,
+                headers,
+                table_data[data_start_idx:],
+            )
+            if repair_name:
+                row_repairs.append(repair_name)
 
         details = {}
         unit_inherited = relative_index in retroactive_unit_rows
@@ -4584,11 +5003,38 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 if preferred_measured_alias or "被测量" not in details:
                     details["被测量"] = normalized_value
 
+        if grouped_scope_result_section:
+            raw_subitem = _scope_function_grouped_subitem_from_row(row, headers)
+            if raw_subitem:
+                current_scope_subitem = raw_subitem
+            if current_scope_subitem:
+                details.setdefault("项目", current_scope_subitem)
+
+        if frequency_context_section:
+            for header in headers:
+                canonical_name, _ = _match_column_alias(header)
+                header_lower = _clean_header_text(header).lower()
+                if canonical_name != "measure_value" or (
+                    "frequency" not in header_lower and "频率" not in header
+                ):
+                    continue
+                current_frequency = _normalize_value_text(details.get(header, ""))
+                if current_frequency and _looks_like_condition_frequency_value(current_frequency):
+                    prev_condition_frequency = current_frequency
+                elif prev_condition_frequency:
+                    details[header] = prev_condition_frequency
+                break
+
         if section_rule == "modulation_quality":
             details = _remap_modulation_quality_details(details)
 
         if details:
             row_project_title = _resolve_row_project_title(project_title, details)
+            row_section_rule = (
+                _scope_function_subitem_target(current_scope_subitem)
+                if grouped_scope_result_section and current_scope_subitem
+                else _match_section_rule(row_project_title)
+            )
             row_data = _build_measurement_row(
                 row_project_title,
                 details,
@@ -4600,8 +5046,10 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 continue
             if source_header_units:
                 row_data["__parser_meta"]["source_header_units"] = source_header_units
+            if row_repairs:
+                row_data["__parser_meta"]["deterministic_repairs"] = tuple(row_repairs)
             row_data["__parser_meta"]["unit_inherited"] = _should_mark_unit_inherited(
-                section_rule=_match_section_rule(row_project_title),
+                section_rule=row_section_rule,
                 normalized_fields=row_data["__normalized_fields"],
                 header_rules=row_data["__parser_meta"]["header_rules"],
                 inherited_from_header=unit_inherited,

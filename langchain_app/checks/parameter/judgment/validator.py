@@ -139,8 +139,7 @@ def _verify_cross_scale_level_range(measure_val: Any, range_str: Any) -> Optiona
     if not measure or not lower or not upper or len({measure[1], lower[1], upper[1]}) != 1:
         return None
     low, high = sorted((lower[0], upper[0]))
-    tolerance = max(abs(low), abs(high), 1e-30) * 1e-9
-    ok = low - tolerance <= measure[0] <= high + tolerance
+    ok = low <= measure[0] <= high
     return {
         "status": "PASS" if ok else "FAIL",
         "reason": (
@@ -171,6 +170,7 @@ def extract_primary_unit_token(text: str) -> str:
         r'(m/s|m/s2|m/s3)',
         r'(m2|m3)',
         r'(pm|nm|um|μm|mm|cm|m)',
+        r'(%)',
         r'(deg|°)',
     ]
 
@@ -228,6 +228,36 @@ def _format_period_band_range(lower_seconds: float, upper_seconds: float, unit: 
     return f"[{_format_period_band_scalar(lower_seconds, unit)}, {_format_period_band_scalar(upper_seconds, unit)}]"
 
 
+def _format_normalized_scalar(value: float, unit: str) -> str:
+    """Format normalized values back in the unit shown to the user."""
+    if str(unit or "").strip() == "%":
+        return f"{value * 100:.12g} %"
+    # parse_range_limit normalizes linear units to their base unit.  The
+    # explanation must convert the number back before appending the original
+    # unit; otherwise 800 kΩ was incorrectly rendered as 800000 kΩ.
+    unit_text = str(unit or "").strip()
+    display_factors = {
+        "THz": 1e12,
+        "GHz": 1e9,
+        "MHz": 1e6,
+        "kHz": 1e3,
+        "kV": 1e3,
+        "mV": 1e-3,
+        "uV": 1e-6,
+        "mA": 1e-3,
+        "uA": 1e-6,
+        "kΩ": 1e3,
+        "MΩ": 1e6,
+        "cm": 1e-2,
+        "mm": 1e-3,
+        "um": 1e-6,
+        "nm": 1e-9,
+        "pm": 1e-12,
+    }
+    factor = display_factors.get(unit_text, 1.0)
+    return f"{value / factor:.12g} {unit_text}".strip()
+
+
 def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
     """
     检测不确定度类型（与原始 core/uncertainty_verifier.py 完全一致）
@@ -245,8 +275,16 @@ def detect_uncertainty_kind(u_str: str, measure_val: str = "") -> str:
 
     lower = u_str.lower()
 
-    # 检查相对不确定度的关键字
-    if any(keyword in lower for keyword in ["urel", "%", "relative", "相对"]):
+    # 显式 Urel/U 必须优先于百分号判断。对于百分比 measurand，
+    # U=0.5% 表示绝对百分点，而 Urel=0.5% 才表示相对系数。
+    if any(keyword in lower for keyword in ["urel", "relative", "相对"]):
+        return "relative"
+    if re.search(r"(?:^|[^a-z])u\s*=", lower):
+        return "absolute"
+    if "%" in lower:
+        measure_unit = extract_primary_unit_token(measure_val)
+        if measure_unit == "%":
+            return "absolute"
         return "relative"
 
     # 检查是否包含明确的绝对不确定度单位
@@ -606,9 +644,8 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
             return None
         lower, upper = range_lower_upper
         range_unit = extract_primary_unit_token(range_str)
-        tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
         display_range = f"[{lower:.12g} {range_unit}, {upper:.12g} {range_unit}]"
-        if lower >= 0 and m_val < (lower - tolerance):
+        if lower >= 0 and m_val < lower:
             return {
                 "status": "REVIEW",
                 "reason": (
@@ -617,7 +654,7 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
                 ),
                 "calc_type": "range",
             }
-        pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
+        pass_flag = lower <= m_val <= upper
         return {
             "status": "PASS" if pass_flag else "FAIL",
             "reason": (
@@ -656,8 +693,7 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
         discrete_points = tuple(getattr(selected_candidate, "discrete_points", ()) or ())
         matched = None
         for point in discrete_points:
-            tol = max(abs(point) * 1e-12, 1e-12)
-            if abs(m_val - point) <= tol:
+            if m_val == point:
                 matched = point
                 break
         if matched is not None:
@@ -683,7 +719,6 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
         upper = getattr(selected_candidate, "band_upper", None)
         if lower is None or upper is None:
             return None
-        tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
         compared_token = measure_token
         if axis_family == "period_band":
             compared_token = _format_period_band_scalar(m_val, display_unit)
@@ -691,13 +726,16 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
             capability_target == "modulation_quality"
             and result_quantity == "evm"
             and lower >= 0
-            and m_val < (lower - tolerance)
+            and m_val < lower
         ):
             unit_label = display_unit or extract_primary_unit_token(range_str)
             if axis_family == "period_band":
                 display_range = _format_period_band_range(lower, upper, unit_label)
             else:
-                display_range = f"[{lower:.12g} {unit_label}, {upper:.12g} {unit_label}]"
+                display_range = (
+                    f"[{_format_normalized_scalar(lower, unit_label)}, "
+                    f"{_format_normalized_scalar(upper, unit_label)}]"
+                )
             return {
                 "status": "REVIEW",
                 "reason": (
@@ -707,11 +745,14 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
                 ),
                 "calc_type": "range",
             }
-        pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
+        pass_flag = lower <= m_val <= upper
         if axis_family == "period_band":
             display_range = _format_period_band_range(lower, upper, display_unit)
         else:
-            display_range = f"[{lower:.12g} {display_unit}, {upper:.12g} {display_unit}]"
+            display_range = (
+                f"[{_format_normalized_scalar(lower, display_unit)}, "
+                f"{_format_normalized_scalar(upper, display_unit)}]"
+            )
         if pass_flag:
             reason = f"范围核验:PASS({compared_token} 在 {display_range}；原始范围={range_str})"
         else:
@@ -818,7 +859,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
             unit = explicit_unit or measure_unit
             if unit in _TIME_DISPLAY_FACTORS:
                 return _format_period_band_scalar(val, unit)
-            return f"{val} {unit}".strip()
+            return _format_normalized_scalar(val, unit)
 
         m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
         if m_val is None:
@@ -836,8 +877,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
         if discrete_points and _is_discrete_frequency_point_list(str(range_str)):
             matched_point = None
             for candidate in discrete_points:
-                candidate_tol = max(abs(candidate) * 1e-9, 1e-12)
-                if abs(m_val - candidate) <= candidate_tol:
+                if m_val == candidate:
                     matched_point = candidate
                     break
 
@@ -854,8 +894,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
             range_lower_upper = parse_range_limit(range_str)
             if range_lower_upper is not None:
                 lower, upper = range_lower_upper
-                tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
-                pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
+                pass_flag = lower <= m_val <= upper
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
                     f"范围核验:PASS({measure_token} 在 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}])"
@@ -870,8 +909,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
             abs_val = abs(m_val)
             if kind == "range":
                 lower, upper = symmetric_limit[1], symmetric_limit[2]
-                tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
-                pass_flag = (abs_val >= (lower - tolerance)) and (abs_val <= (upper + tolerance))
+                pass_flag = lower <= abs_val <= upper
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
                     f"对称范围核验:PASS({ _fmt_with_unit(abs_val) } 在 [{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}])"
@@ -881,8 +919,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
                 return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
             if kind == "limit":
                 thr = symmetric_limit[1]
-                tolerance = max(abs(thr) * 1e-9, 1e-12)
-                pass_flag = abs_val <= (thr + tolerance)
+                pass_flag = abs_val <= thr
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
                     f"对称限值核验:PASS({ _fmt_with_unit(abs_val) } <= {_fmt_with_unit(thr, range_unit)})"
@@ -894,11 +931,10 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
         range_lower_upper = parse_range_limit(range_str)
         if range_lower_upper is not None:
             lower, upper = range_lower_upper
-            tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
             mixed_units = _has_mixed_units(str(range_str))
             display_range = str(range_str).strip() if mixed_units else f"[{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
 
-            if (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance)):
+            if lower <= m_val <= upper:
                 status = "PASS"
                 reason = f"范围核验:PASS({measure_token} 在 {display_range})"
             else:
@@ -909,15 +945,14 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
             if single_limit is not None:
                 op, thr = single_limit
                 pass_flag = False
-                tolerance = max(abs(thr) * 1e-9, 1e-12)
                 if op == "<":
-                    pass_flag = m_val < (thr + tolerance)
+                    pass_flag = m_val < thr
                 elif op == "<=":
-                    pass_flag = m_val <= (thr + tolerance)
+                    pass_flag = m_val <= thr
                 elif op == ">":
-                    pass_flag = m_val > (thr - tolerance)
+                    pass_flag = m_val > thr
                 elif op == ">=":
-                    pass_flag = m_val >= (thr - tolerance)
+                    pass_flag = m_val >= thr
 
                 if pass_flag:
                     status = "PASS"
@@ -1002,8 +1037,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                             ensure_ascii=False,
                         )
                     err_ratio = abs(err_abs) / abs(measure_abs)
-                tolerance = max(abs(limit_ratio) * 0.001, 1e-15)
-                ok = err_ratio <= (limit_ratio + tolerance)
+                ok = err_ratio <= limit_ratio
                 return json.dumps(
                     {
                         "status": "PASS" if ok else "FAIL",
@@ -1018,15 +1052,14 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                     },
                     ensure_ascii=False,
                 )
-            tolerance = max(abs(thr) * 0.001, 1e-15)
             if op == "<":
-                ok = err_value < (thr + tolerance)
+                ok = err_value < thr
             elif op == "<=":
-                ok = err_value <= (thr + tolerance)
+                ok = err_value <= thr
             elif op == ">":
-                ok = err_value > (thr - tolerance)
+                ok = err_value > thr
             else:
-                ok = err_value >= (thr - tolerance)
+                ok = err_value >= thr
             return json.dumps(
                 {
                     "status": "PASS" if ok else "FAIL",
@@ -1070,8 +1103,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                         ensure_ascii=False,
                     )
                 err_ratio = abs(err_abs) / abs(measure_abs)
-            tolerance = max(abs(limit_ratio) * 0.001, 1e-15)
-            ok = err_ratio <= (limit_ratio + tolerance)
+            ok = err_ratio <= limit_ratio
             return json.dumps(
                 {
                     "status": "PASS" if ok else "FAIL",
@@ -1093,8 +1125,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
             err_abs = abs(err_value)
             if kind == "range":
                 lower, upper = symmetric_limit[1], symmetric_limit[2]
-                tolerance = max(abs(upper - lower) * 0.001, 1e-15)
-                ok = (err_abs >= (lower - tolerance)) and (err_abs <= (upper + tolerance))
+                ok = lower <= err_abs <= upper
                 return json.dumps(
                     {
                         "status": "PASS" if ok else "FAIL",
@@ -1111,8 +1142,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                 )
             if kind == "limit":
                 thr = symmetric_limit[1]
-                tolerance = max(abs(thr) * 0.001, 1e-15)
-                ok = abs(err_value) <= (thr + tolerance)
+                ok = abs(err_value) <= thr
                 return json.dumps(
                     {
                         "status": "PASS" if ok else "FAIL",
@@ -1133,8 +1163,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
             lower, upper = range_limit
             if lower > upper:
                 lower, upper = upper, lower
-            tolerance = max(abs(upper - lower) * 0.001, 1e-15)
-            ok = (err_value >= (lower - tolerance)) and (err_value <= (upper + tolerance))
+            ok = lower <= err_value <= upper
             return json.dumps(
                 {
                     "status": "PASS" if ok else "FAIL",
@@ -1160,8 +1189,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
 
         err_abs = abs(err_value)
         limit_abs = abs(limit_value)
-        tolerance = max(limit_abs * 0.001, 1e-15)
-        if err_abs <= (limit_abs + tolerance):
+        if err_abs <= limit_abs:
             return json.dumps(
                 {
                     "status": "PASS",
@@ -1327,7 +1355,7 @@ def verify_uncertainty_logic(
                     f"与 KB CMC区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}]重叠或不低于，"
                     "满足可报能力下限要求"
                 )
-                status = "PASS"
+                status = "FAIL"
             return json.dumps(
                 {
                     "status": status,
@@ -1355,7 +1383,10 @@ def verify_uncertainty_logic(
         else:
             converted_note = ""
 
-        if cert_u_abs >= (kb_u_abs - tolerance):
+        # CMC lower-bound comparison is strict: the published certificate U
+        # must not be smaller than the KB requirement.  Do not apply display
+        # resolution or percentage tolerances to turn a smaller value into PASS.
+        if cert_u_abs >= kb_u_abs:
             if both_relative:
                 reason_text = f"证书不确定度({cert_u}) ≥ 知识库CMC({kb_u})，均为相对不确定度，直接比较系数"
             else:

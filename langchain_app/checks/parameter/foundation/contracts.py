@@ -36,7 +36,7 @@ def _has_strong_voltage_power_units(text: str) -> bool:
         return False
     return bool(
         re.search(
-            r"(?:dbc/hz|db/hz|dbm|dbc\b|db\b|vpp|vrms|\b(?:uv|mv|kv|v|ua|ma|a|mw|kw|w)\b)",
+            r"(?:dbc/hz|db/hz|dbm|dbc\b|db\b|m?v(?:p-p|pp)|vrms|\b(?:uv|mv|kv|v|ua|ma|a|mw|kw|w)\b)",
             lowered,
             flags=re.IGNORECASE,
         )
@@ -66,6 +66,53 @@ class ParameterContractV2:
 
 SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
     "frequency_accuracy": {
+        "counter_frequency_measurement": {
+            # Set only by the time_frequency.counter adapter.  The calibrated
+            # reference is the CNAS range/relative-CMC probe; the indicated
+            # value remains available for certificate consistency checks.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"frequency"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "oscilloscope_calibration_frequency": {
+            # Set explicitly by the GJB 7691 oscilloscope adapter only.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"frequency"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            # Universal uncertainty policy: Urel is based on the normalized
+            # certificate measurement (the calibration standard value), not
+            # on the nominal frequency setting in condition_value.
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "output_frequency": {
+            "text_aliases": (
+                "输出频率",
+                "output frequency",
+                "frequency output",
+            ),
+            # CNAS commonly stores the capability under the generic measured
+            # name “频率”.  Keep the KB candidate generic while making the
+            # certificate-side field roles explicit.
+            "kb_aliases": (),
+            "allowed_unit_families": {"frequency"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "carrier_frequency_error": {
             "text_aliases": ("载波频率偏差", "carrier frequency deviation", "rf cw frequency", "载波频率"),
             "kb_aliases": ("载波频率偏差", "carrier frequency deviation", "carrier_frequency_deviation"),
@@ -90,6 +137,32 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "period_accuracy": {
+        "counter_period_measurement": {
+            # Set only by the time_frequency.counter adapter.  It is explicit
+            # so a counter period row cannot drift into a time-interval row.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"time", "unknown"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "oscilloscope_timebase_scale": {
+            # The CNAS range axis is s/div, but Urel is converted with the
+            # normalized certificate measurement value by the common policy.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"time", "unknown"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "output_time_interval": {
             "text_aliases": (
                 "输出时间间隔",
@@ -131,6 +204,32 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "uncertainty_probe_role": "measure_value",
             "axis_probe_role": "condition_value",
             "comparison_mode": "range_measure",
+            "agent_eligible": False,
+        },
+    },
+    "amplitude_flatness": {
+        "__default__": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "measure_value",
+            "error_probe_role": "measure_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_measure",
+            "agent_eligible": False,
+        },
+    },
+    "duty_cycle": {
+        "__default__": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"ratio", "voltage_power", "unknown"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
             "agent_eligible": False,
         },
     },
@@ -366,6 +465,58 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "power_accuracy": {
+        "oscilloscope_vertical_scale": {
+            # Candidate range uses V/div; uncertainty Ux uses the normalized
+            # certificate measurement/standard value, not the vertical scale.
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "oscilloscope_calibration_level": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            # Ux is the calibration standard value stored as measure_value;
+            # condition_value contains only the nominal level setting.
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "voltage_amplitude": {
+            "text_aliases": (
+                "输出幅度",
+                "正弦波输出幅度",
+                "方波输出幅度",
+                "三角波输出幅度",
+                "斜波输出幅度",
+                "幅度准确度",
+                "幅度测量准确度",
+                "output amplitude",
+                "sine wave amplitude",
+                "square wave amplitude",
+                "triangle wave amplitude",
+                "ramp wave amplitude",
+                "amplitude accuracy",
+                "amplitude measurement accuracy",
+            ),
+            "kb_aliases": ("幅度", "amplitude"),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "power_resolution": {
             "text_aliases": ("功率分辨力", "power resolution", "resolution step"),
             "kb_aliases": ("功率分辨力", "power resolution"),
@@ -434,6 +585,21 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "agent_eligible": False,
         },
     },
+    "impedance_accuracy": {
+        "oscilloscope_input_impedance": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            # The legacy selector groups impedance with voltage/power for
+            # compatibility; accept both while the point itself stays Ω-based.
+            "allowed_unit_families": {"unknown", "voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+    },
 }
 
 
@@ -481,8 +647,7 @@ def _is_reference_oscillator_fixed_frequency(text: str) -> bool:
     if value_hz is None:
         return False
     for fixed_point in _REFERENCE_OSCILLATOR_FIXED_POINTS_HZ:
-        tol = max(abs(fixed_point) * 1e-12, 1e-6)
-        if abs(value_hz - fixed_point) <= tol:
+        if value_hz == fixed_point:
             return True
     return False
 
@@ -801,8 +966,6 @@ def _looks_like_power_accuracy_context(
             "square wave amplitude",
             "triangle wave amplitude",
             "ramp wave amplitude",
-            "amplitude flatness",
-            "flatness",
             "dc offset accuracy",
             "dc offset",
             "offset accuracy",
@@ -821,8 +984,6 @@ def _looks_like_power_accuracy_context(
             "方波输出幅度",
             "三角波输出幅度",
             "斜波输出幅度",
-            "幅度平坦度",
-            "平坦度",
             "直流偏置准确度",
             "直流偏置",
             "偏置准确度",
@@ -839,13 +1000,57 @@ def _looks_like_power_accuracy_context(
         return True
     if measure_value and limit_value and cert_u:
         return True
-    if cert_u and _contains_any_text(title_context, ("amplitude flatness", "flatness", "power linearity", "noise factor", "幅度平坦度", "平坦度", "功率线性度", "噪声系数")):
+    if cert_u and _contains_any_text(title_context, ("power linearity", "noise factor", "功率线性度", "噪声系数")):
         return True
     if cert_u and _contains_any_text(project_title, ("calibration signal", "校准信号")) and _contains_any_text(item_label, ("amplitude", "幅度")):
         return True
     if measure_value and cert_u and _contains_any_text(title_context, ("maximum output power", "最大输出功率")):
         return True
     return False
+
+
+def _looks_like_amplitude_flatness_context(
+    *,
+    project_title: str,
+    item_label: str,
+    measure_value: str,
+    reference_value: str,
+    limit_value: str,
+    cert_u: str,
+) -> bool:
+    title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
+    if not _contains_any_text(
+        title_context,
+        ("amplitude flatness", "幅度平坦度"),
+    ):
+        return False
+    return bool(measure_value or reference_value or limit_value or cert_u)
+
+
+def _looks_like_duty_cycle_context(
+    *,
+    project_title: str,
+    item_label: str,
+    nominal_value: str,
+    reference_value: str,
+    measure_value: str,
+    error_value: str,
+    cert_u: str,
+) -> bool:
+    title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
+    if not _contains_any_text(
+        title_context,
+        (
+            "pulse wave duty cycle",
+            "pulse duty cycle",
+            "duty cycle",
+            "脉冲波占空比",
+            "脉冲占空比",
+            "占空比",
+        ),
+    ):
+        return False
+    return bool(reference_value or measure_value or nominal_value or error_value or cert_u)
 
 
 def _looks_like_period_accuracy_context(
@@ -860,11 +1065,7 @@ def _looks_like_period_accuracy_context(
     cert_u: str,
 ) -> bool:
     title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
-    duty_cycle_context = _contains_any_text(title_context, ("duty cycle", "占空比"))
-    allowed_families = {"time"}
-    if duty_cycle_context:
-        allowed_families.update({"voltage_power", "unknown"})
-    if _coerce_text(unit_family).lower() not in allowed_families:
+    if _coerce_text(unit_family).lower() != "time":
         return False
     # ``Period Measurement`` is a calibration result table title, rather than
     # a mere range declaration, when the row supplies reference/error/U.
@@ -885,7 +1086,6 @@ def _looks_like_period_accuracy_context(
             "falling edge delay time",
             "time interval between two single pulses",
             "pulse repetition period",
-            "duty cycle",
             "时间测量准确度",
             "△t时间测量准确度",
             "脉冲周期",
@@ -896,7 +1096,6 @@ def _looks_like_period_accuracy_context(
             "上升沿延迟时间",
             "下降沿延迟时间",
             "两个单脉冲间的时间间隔",
-            "占空比",
         ),
     ):
         return False
@@ -1048,8 +1247,10 @@ def _scope_function_range_target(
     unit_family: str,
     limit_value: str,
 ) -> str:
-    if not limit_value:
-        return ""
+    # 参数属于哪一种测量语义，不能由证书是否提供验收限决定。示波器带宽
+    # 表中有些档位只给出指示值和 U；这些行仍然是 frequency_bandwidth，
+    # 仍需按带宽指示值选择 CNAS 条目并完成范围/不确定度核验。
+    # limit_value 只控制证书内部的单边验收比较是否可执行。
     title_context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
     family = _coerce_text(unit_family).lower()
     if family == "frequency" and _contains_any_text(
@@ -1267,6 +1468,35 @@ def _infer_semantic_target_from_evidence(
     )
     if scope_range_target:
         return scope_range_target
+
+    if hinted_target in {
+        "amplitude_flatness",
+        "duty_cycle",
+        "rise_time",
+        "overshoot",
+    }:
+        return hinted_target
+
+    if _looks_like_amplitude_flatness_context(
+        project_title=project_title,
+        item_label=item_label,
+        measure_value=measure_value,
+        reference_value=reference_value,
+        limit_value=limit_value,
+        cert_u=cert_u,
+    ):
+        return "amplitude_flatness"
+
+    if _looks_like_duty_cycle_context(
+        project_title=project_title,
+        item_label=item_label,
+        nominal_value=nominal_value,
+        reference_value=reference_value,
+        measure_value=measure_value,
+        error_value=error_value,
+        cert_u=cert_u,
+    ):
+        return "duty_cycle"
 
     if _looks_like_reference_oscillator_context(
         project_title=project_title,
@@ -1720,6 +1950,40 @@ def build_parameter_contract(
         cert_u=cert_u,
         unit_family=unit_family,
     )
+    if semantic_target == "duty_cycle":
+        unit_family = "ratio"
+    elif semantic_target == "rise_time":
+        unit_family = "time"
+    elif semantic_target == "overshoot":
+        unit_family = "ratio"
+    elif semantic_target == "amplitude_flatness":
+        unit_family = "voltage_power"
+
+    # Some oscilloscope tables name the value column "频带宽度 (Bandwidth)".
+    # The generic header extractor may initially place that value in
+    # item_label because "Bandwidth" also describes the measured item.  Once
+    # the semantic target is known, expose the same value as measure_value so
+    # CNAS selection never depends on a separate Limit column being present.
+    if semantic_target == "frequency_bandwidth" and not measure_value:
+        bandwidth_value, bandwidth_header = _extract_detail_value(
+            details,
+            (("frequency bandwidth", "bandwidth", "频带宽度", "带宽"),),
+        )
+        measure_value = bandwidth_value or item_label
+        measure_header = bandwidth_header or item_header
+
+    # Grouped scope/function tables use “项目” to distinguish 上升时间/过冲,
+    # while the actual point identity is the Channel column.  Keep the semantic
+    # subitem in project_title, but expose CH1/CH2 as item_label so reports do
+    # not collapse two independent channels into the same point.
+    channel_point = _coerce_text(normalized.get("point_value"))
+    if (
+        semantic_target in {"rise_time", "overshoot"}
+        and re.fullmatch(r"CH[ A-Za-z0-9_-]*", channel_point, flags=re.IGNORECASE)
+    ):
+        item_label = channel_point
+        item_header = headers.get("point_value", item_header)
+
     semantic_subtype, subtype_confidence, subtype_ambiguous = infer_semantic_subtype(
         semantic_target,
         section_label=project_title,
@@ -1733,6 +1997,14 @@ def build_parameter_contract(
         limit_value=limit_value,
         unit_family=unit_family,
     )
+    if semantic_target == "frequency_accuracy" and semantic_subtype == "output_frequency" and reference_value:
+        # Output-frequency certificates usually expose Nominal / Reference /
+        # Error without a separate Measurement column.  Reference is the
+        # calibrated quantity value, so use it consistently for CNAS range and
+        # relative-CMC conversion; nominal remains available for source
+        # consistency checks only.
+        measure_value = reference_value
+        measure_header = reference_header
 
     confidence = 0.7
     if row_shape != "generic_structured_row":

@@ -153,8 +153,7 @@ def _is_reference_oscillator_fixed_point(text: str) -> bool:
     if value_hz is None:
         return False
     for fixed_point in _REFERENCE_OSCILLATOR_FIXED_POINTS_HZ:
-        tol = max(abs(fixed_point) * 1e-12, 1e-6)
-        if abs(value_hz - fixed_point) <= tol:
+        if value_hz == fixed_point:
             return True
     return False
 
@@ -314,6 +313,8 @@ _SEMANTIC_RULE_PRIORITY = {
     "transmission_delay_consistency": 430,
     "jitter": 430,
     "overshoot": 430,
+    "amplitude_flatness": 430,
+    "duty_cycle": 430,
     "frequency_accuracy": 420,
     "period_accuracy": 420,
     "count_accuracy": 400,
@@ -434,7 +435,7 @@ def _infer_unit_family_from_structured_fields(
         if VOLT_POWER_UNITS.search(lowered):
             families.add("voltage_power")
             if re.search(
-                r"(?:dbc/hz|db/hz|dbm|dbc\b|db\b|vpp|vrms|\b(?:uv|mv|kv|v|ua|ma|a|mw|kw|w)\b)",
+                r"(?:dbc/hz|db/hz|dbm|dbc\b|db\b|m?v(?:p-p|pp)|vrms|\b(?:uv|mv|kv|v|ua|ma|a|mw|kw|w)\b)",
                 lowered,
                 flags=re.IGNORECASE,
             ):
@@ -1111,6 +1112,38 @@ def infer_param_semantics(
             },
         )
 
+    if _contains_any(text, PARAMETER_NAME_RULES["amplitude_flatness"]):
+        return ParamSemantic(
+            task_intent="flatness_check",
+            primary_quantity="amplitude_flatness",
+            unit_family="voltage_power",
+            condition_axis="frequency_band" if FREQ_UNITS.search(text) else None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            semantic_target="amplitude_flatness",
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
+    if _contains_any(text, PARAMETER_NAME_RULES["duty_cycle"]):
+        return ParamSemantic(
+            task_intent="accuracy_check",
+            primary_quantity="duty_cycle",
+            unit_family="ratio",
+            condition_axis="frequency_band" if FREQ_UNITS.search(text) else None,
+            uncertainty_kind=infer_uncertainty_kind(cert_u),
+            semantic_target="duty_cycle",
+            features={
+                "has_reference": has_reference,
+                "has_indicated": has_indicated,
+                "has_error": has_error,
+                "has_limit": has_limit,
+            },
+        )
+
     if _contains_any(text, PARAMETER_NAME_RULES["power_accuracy"]):
         return ParamSemantic(
             task_intent="accuracy_check",
@@ -1394,6 +1427,28 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             ).strip()
         elif uncertainty is not None:
             u_text = str(uncertainty).strip()
+
+    # Instrument adapters may attach an ephemeral capability override to a
+    # copied KB row.  No persisted CNAS row contains this private key, so the
+    # generic inference path and every other instrument profile are unchanged.
+    capability_override = entry.get("__instrument_capability_override")
+    if isinstance(capability_override, dict):
+        return KbCapability(
+            measured=measured,
+            capability_target=str(capability_override.get("capability_target") or "unknown"),
+            primary_quantity=str(capability_override.get("primary_quantity") or "unknown"),
+            result_quantity=str(capability_override.get("result_quantity") or "unknown"),
+            condition_axis=(
+                str(capability_override.get("condition_axis"))
+                if capability_override.get("condition_axis")
+                else None
+            ),
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            semantic_subtype=str(capability_override.get("semantic_subtype") or ""),
+            unit_family=str(capability_override.get("unit_family") or "unknown"),
+            contract_confidence=1.0,
+            source=entry,
+        )
     context_text = " ".join(
         part for part in [measured.lower(), measure_range_text, u_text.lower(), str(entry.get("raw", "") or "").lower()]
         if part
@@ -1401,6 +1456,41 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
     measured_lower = measured.lower()
     is_reference_oscillator_metric = _contains_any(measure_range_text, REFERENCE_OSCILLATOR_METRIC_TOKENS)
     inferred_unit_family = infer_contract_unit_family([measured, measure_range_text, u_text, context_text])
+
+    def _is_function_generator_voltage_amplitude() -> bool:
+        """Recognize CNAS' generic ``幅度`` only in a function-generator context."""
+        if measured_lower not in KB_MEASURED_RULES["function_generator_voltage_amplitude"]:
+            return False
+
+        source_parts = [
+            entry.get("file_code"),
+            entry.get("依据编号"),
+            entry.get("FILE_CODE"),
+            entry.get("仪器名称"),
+            entry.get("INSTRUMENT_NAME"),
+            entry.get("依据名称"),
+            entry.get("FILE_NAME"),
+            entry.get("校准依据"),
+            entry.get("page_content"),
+            entry.get("文档内容"),
+            entry.get("raw"),
+        ]
+        source_parts.extend(metadata.values())
+        source_text = " ".join(
+            str(value)
+            for value in source_parts
+            if value not in (None, "")
+        )
+        source_lower = source_text.lower()
+        normalized_source = re.sub(r"[^a-z0-9]", "", source_lower)
+
+        return (
+            "jjg840" in normalized_source
+            or "函数信号发生器" in source_text
+            or "函数发生器" in source_text
+            or "function signal generator" in source_lower
+            or "function generator" in source_lower
+        )
 
     def _make_capability(
         *,
@@ -1692,6 +1782,52 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             condition_axis=None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
             source=entry,
+        )
+
+    if measured_lower in KB_MEASURED_RULES["rise_time"]:
+        return _make_capability(
+            capability_target="rise_time",
+            primary_quantity="time",
+            result_quantity="transition_time",
+            condition_axis=None,
+            unit_family="time",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["overshoot"]:
+        return _make_capability(
+            capability_target="overshoot",
+            primary_quantity="ratio",
+            result_quantity="overshoot",
+            condition_axis=None,
+            unit_family="ratio",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["amplitude_flatness"]:
+        return _make_capability(
+            capability_target="amplitude_flatness",
+            primary_quantity="amplitude_flatness",
+            result_quantity="amplitude_flatness_db",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
+            unit_family="voltage_power",
+        )
+
+    if _is_function_generator_voltage_amplitude():
+        return _make_capability(
+            capability_target="power_accuracy",
+            primary_quantity="voltage_amplitude",
+            result_quantity="voltage_amplitude",
+            condition_axis=None,
+            unit_family="voltage_power",
+            semantic_subtype="voltage_amplitude",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["duty_cycle"]:
+        return _make_capability(
+            capability_target="duty_cycle",
+            primary_quantity="duty_cycle",
+            result_quantity="duty_cycle",
+            condition_axis=None,
+            unit_family="ratio",
         )
 
     if measured_lower in KB_MEASURED_RULES["power_accuracy"]:

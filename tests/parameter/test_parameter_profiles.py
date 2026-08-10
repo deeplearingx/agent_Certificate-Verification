@@ -49,3 +49,35 @@ def test_instrument_name_takes_priority_over_conflicting_criterion():
 
     assert [match.profile.profile_id for match in matches] == ["scope_function.oscilloscope"]
     assert matches[0].reason == "instrument_alias"
+
+
+def test_function_signal_generator_routes_to_scope_function():
+    profile = best_profile(
+        instrument_name="函数信号发生器",
+        criterion="JJG 840-2015 函数发生器检定规程",
+    )
+
+    assert profile is not None
+    assert profile.profile_id == "scope_function.function_generator"
+
+
+def test_rf_signal_generators_still_route_to_rf_profile():
+    for instrument_name in (
+        "射频信号发生器",
+        "微波信号发生器",
+        "矢量信号发生器",
+    ):
+        profile = best_profile(instrument_name=instrument_name)
+
+        assert profile is not None
+        assert profile.profile_id == "rf_microwave.signal_source"
+
+
+def test_bare_signal_generator_uses_jjg840_criterion():
+    profile = best_profile(
+        instrument_name="信号发生器",
+        criterion="JJG 840-2015",
+    )
+
+    assert profile is not None
+    assert profile.profile_id == "scope_function.function_generator"

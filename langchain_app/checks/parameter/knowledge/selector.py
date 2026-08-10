@@ -106,7 +106,11 @@ def _contains_any(text: str, tokens: Iterable[str]) -> bool:
 
 def _normalize_uncertainty_kind(u_text: str) -> str:
     lowered = (u_text or "").lower()
-    if "urel" in lowered or "%" in lowered:
+    if "urel" in lowered:
+        return "UREL"
+    if re.search(r"(?:^|[^a-z])u\s*=", lowered):
+        return "U"
+    if "%" in lowered:
         return "UREL"
     if lowered:
         return "U"
@@ -749,7 +753,14 @@ def normalize_cert_point(
         point_value=point_value,
         cert_u=cert_u,
         semantic_target=semantic_target,
-        semantic_subtype=_coerce_text(param_semantic.semantic_subtype) or _coerce_text(contract.get("semantic_subtype")),
+        semantic_subtype=(
+            _coerce_text(contract.get("semantic_subtype"))
+            if _coerce_text(contract.get("semantic_subtype")).startswith("oscilloscope_")
+            else (
+                _coerce_text(param_semantic.semantic_subtype)
+                or _coerce_text(contract.get("semantic_subtype"))
+            )
+        ),
         axis_value=axis_value,
         axis_family=axis_family,
         contract_confidence=float(param_semantic.contract_confidence or contract.get("confidence") or 0.0),
@@ -831,7 +842,10 @@ def _normalize_candidate_band(capability: KbCapability) -> Tuple[str, Optional[f
 
     if capability.condition_axis == "period_band":
         for text in texts:
-            parsed = _parse_range_to_base_units(text, "time")
+            period_text = text
+            if capability.semantic_subtype == "oscilloscope_timebase_scale":
+                period_text = re.sub(r"\s*/\s*div", "", period_text, flags=re.IGNORECASE)
+            parsed = _parse_range_to_base_units(period_text, "time")
             if parsed is not None:
                 lower, upper = parsed
                 if lower is not None and upper is not None:
@@ -940,6 +954,7 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
     if target in {
         "input_sensitivity",
         "power_accuracy",
+        "amplitude_flatness",
         "phase_noise",
         "noise_factor",
         "modulation_quality",
@@ -949,6 +964,10 @@ def _candidate_unit_family(candidate: NormalizedKbCandidate) -> str:
         "cnr_consistency",
     }:
         return "voltage_power"
+    if target == "rise_time":
+        return "time"
+    if target in {"overshoot", "duty_cycle"}:
+        return "ratio"
     return "unknown"
 
 
@@ -1166,8 +1185,7 @@ def _axis_match_score(
         upper = candidate.band_upper
         if lower is None or upper is None:
             return 160, "count candidate without normalized bounds"
-        tol = max(abs(upper - lower) * 1e-12, 1e-12)
-        if lower - tol <= axis_value <= upper + tol:
+        if lower <= axis_value <= upper:
             return 300, f"contains [{lower:.12g}, {upper:.12g}]"
         return 100, f"same semantic but out of range [{lower:.12g}, {upper:.12g}]"
 
@@ -1175,8 +1193,7 @@ def _axis_match_score(
         if axis_value is None:
             return 160, "axis missing, keep discrete candidate"
         for point in candidate.discrete_points:
-            tol = max(abs(point) * 1e-12, 1e-12)
-            if abs(axis_value - point) <= tol:
+            if axis_value == point:
                 return 300, f"discrete hit @ {point:.12g}"
         return 100, "same semantic, discrete point miss"
 
@@ -1185,16 +1202,15 @@ def _axis_match_score(
         upper = candidate.band_upper
         if lower is None or upper is None:
             return 160, "range candidate without normalized bounds"
-        tol = max(abs(upper - lower) * 1e-12, 1e-12)
         if axis_value is not None:
-            if lower - tol <= axis_value <= upper + tol:
-                if abs(axis_value - lower) <= tol or abs(axis_value - upper) <= tol:
+            if lower <= axis_value <= upper:
+                if axis_value == lower or axis_value == upper:
                     return 280, f"boundary hit [{lower:.12g}, {upper:.12g}]"
                 return 300, f"contains [{lower:.12g}, {upper:.12g}]"
             return 100, f"same semantic but out of range [{lower:.12g}, {upper:.12g}]"
         if point_interval is not None:
             interval_lower, interval_upper = point_interval
-            if max(interval_lower, lower) <= min(interval_upper, upper) + tol:
+            if max(interval_lower, lower) <= min(interval_upper, upper):
                 return 220, f"interval overlap [{lower:.12g}, {upper:.12g}]"
             return 100, f"same semantic but no overlap [{lower:.12g}, {upper:.12g}]"
         return 160, "axis missing, keep ranged candidate"
@@ -1234,7 +1250,10 @@ def _specificity(candidate: NormalizedKbCandidate) -> float:
     return float("inf")
 
 
-_POWER_RANGE_UNITS = re.compile(r"(?:dbm|db|mw|uw|µw|μw|w)\b", re.IGNORECASE)
+_POWER_RANGE_UNITS = re.compile(
+    r"(?:dbm|db|mvp-p|mvpp|vp-p|vpp|kv|mv|uv|µv|μv|v|mw|uw|µw|μw|w)\b",
+    re.IGNORECASE,
+)
 
 
 def _parse_power_probe_value(text: str) -> Optional[float]:
@@ -1246,12 +1265,23 @@ def _parse_power_probe_value(text: str) -> Optional[float]:
 
 
 def _candidate_power_interval(candidate: NormalizedKbCandidate) -> Optional[Tuple[float, float]]:
-    if candidate.result_quantity != "power_value":
+    if candidate.result_quantity not in {"power_value", "voltage_amplitude"}:
         return None
     for text in _candidate_texts(candidate.source):
         raw = _coerce_text(text)
         if not raw or not _POWER_RANGE_UNITS.search(raw):
             continue
+        # Oscilloscope vertical-scale ranges are voltage intervals decorated
+        # with /div.  Strip only that decoration and keep engineering prefixes.
+        if candidate.semantic_subtype.startswith("oscilloscope_"):
+            voltage_interval = _parse_range_to_base_units(
+                re.sub(r"\s*/\s*div", "", raw, flags=re.IGNORECASE),
+                "voltage",
+            )
+            if voltage_interval is not None:
+                lower, upper = voltage_interval
+                if lower is not None and upper is not None:
+                    return (min(lower, upper), max(lower, upper))
         parsed = parse_range_limit(raw)
         if parsed is None:
             continue
@@ -1267,7 +1297,11 @@ def _power_range_priority(cert_point: NormalizedCertPoint, candidate: Normalized
         return 1
 
     probe_value = None
-    for text in (cert_point.point_value, cert_point.reference_value, cert_point.measure_value):
+    probe_texts = (cert_point.point_value, cert_point.reference_value, cert_point.measure_value)
+    if cert_point.semantic_subtype.startswith("oscilloscope_"):
+        condition_value = _coerce_text((cert_point.parameter_contract or {}).get("condition_value"))
+        probe_texts = (condition_value, *probe_texts)
+    for text in probe_texts:
         probe_value = _parse_power_probe_value(text)
         if probe_value is not None:
             break
@@ -1279,12 +1313,139 @@ def _power_range_priority(cert_point: NormalizedCertPoint, candidate: Normalized
         return 1
 
     lower, upper = interval
-    tol = max(abs(upper - lower) * 1e-12, 1e-12)
-    return 0 if lower - tol <= probe_value <= upper + tol else 2
+    return 0 if lower <= probe_value <= upper else 2
 
 
 def _power_range_specificity(candidate: NormalizedKbCandidate) -> float:
     interval = _candidate_power_interval(candidate)
+    if interval is None:
+        return float("inf")
+    lower, upper = interval
+    return max(upper - lower, 0.0)
+
+
+_IMPEDANCE_VALUE_RE = re.compile(
+    r"([-+]?\d+(?:\.\d+)?)\s*([kKmM]?)\s*(?:Ω|Ω|ohms?|欧姆)?",
+    re.IGNORECASE,
+)
+
+
+def _parse_impedance_value(text: str, *, inherited_prefix: str = "") -> Optional[float]:
+    raw = _coerce_text(text)
+    if not raw:
+        return None
+    match = _IMPEDANCE_VALUE_RE.search(raw)
+    if not match:
+        return None
+    prefix = (match.group(2) or inherited_prefix or "").lower()
+    factor = {"": 1.0, "k": 1e3, "m": 1e6}.get(prefix)
+    if factor is None:
+        return None
+    return float(match.group(1)) * factor
+
+
+def _impedance_interval(text: str) -> Optional[Tuple[float, float]]:
+    raw = _coerce_text(text)
+    parts = [part.strip() for part in re.split(r"[~～]", raw) if part.strip()]
+    if len(parts) != 2:
+        return None
+    suffix_match = re.search(r"([kKmM]?)\s*(?:Ω|Ω|ohms?|欧姆)\s*$", raw, flags=re.IGNORECASE)
+    inherited_prefix = suffix_match.group(1) if suffix_match else ""
+    left = _parse_impedance_value(parts[0], inherited_prefix=inherited_prefix)
+    right = _parse_impedance_value(parts[1], inherited_prefix=inherited_prefix)
+    if left is None or right is None:
+        return None
+    return min(left, right), max(left, right)
+
+
+def _candidate_impedance_interval(candidate: NormalizedKbCandidate) -> Optional[Tuple[float, float]]:
+    if candidate.capability_target != "impedance_accuracy":
+        return None
+    for text in _candidate_texts(candidate.source):
+        interval = _impedance_interval(text)
+        if interval is not None:
+            return interval
+    return None
+
+
+def _impedance_range_priority(cert_point: NormalizedCertPoint, candidate: NormalizedKbCandidate) -> int:
+    if (
+        cert_point.semantic_target != "impedance_accuracy"
+        or cert_point.semantic_subtype != "oscilloscope_input_impedance"
+    ):
+        return 1
+    contract = cert_point.parameter_contract or {}
+    probe_text = _coerce_text(contract.get("condition_value") or contract.get("nominal_value"))
+    probe_value = _parse_impedance_value(probe_text)
+    interval = _candidate_impedance_interval(candidate)
+    if probe_value is None or interval is None:
+        return 1
+    lower, upper = interval
+    return 0 if lower <= probe_value <= upper else 2
+
+
+def _impedance_range_specificity(
+    cert_point: NormalizedCertPoint,
+    candidate: NormalizedKbCandidate,
+) -> float:
+    if (
+        cert_point.semantic_target != "impedance_accuracy"
+        or cert_point.semantic_subtype != "oscilloscope_input_impedance"
+    ):
+        return float("inf")
+    interval = _candidate_impedance_interval(candidate)
+    if interval is None:
+        return float("inf")
+    lower, upper = interval
+    return max(upper - lower, 0.0)
+
+
+def _target_measure_range_interval(
+    candidate: NormalizedKbCandidate,
+) -> Optional[Tuple[float, float]]:
+    target = _coerce_text(candidate.capability_target)
+    if target not in {"rise_time", "overshoot", "duty_cycle"}:
+        return None
+    for text in _candidate_texts(candidate.source):
+        raw = _coerce_text(text)
+        if not raw:
+            continue
+        if target == "rise_time":
+            parsed = _parse_range_to_base_units(raw, "time")
+        else:
+            parsed = parse_range_limit(raw)
+        if parsed is None:
+            continue
+        lower, upper = parsed
+        if lower is None or upper is None:
+            continue
+        return min(lower, upper), max(lower, upper)
+    return None
+
+
+def _target_measure_range_priority(
+    cert_point: NormalizedCertPoint,
+    candidate: NormalizedKbCandidate,
+) -> int:
+    if cert_point.semantic_target not in {"rise_time", "overshoot", "duty_cycle"}:
+        return 1
+    interval = _target_measure_range_interval(candidate)
+    if interval is None:
+        return 1
+    probe_value = None
+    for text in (cert_point.reference_value, cert_point.measure_value):
+        parsed, _ = parse_value_with_unit(_coerce_text(text), keep_sign=True)
+        if parsed is not None:
+            probe_value = parsed
+            break
+    if probe_value is None:
+        return 1
+    lower, upper = interval
+    return 0 if lower <= probe_value <= upper else 2
+
+
+def _target_measure_range_specificity(candidate: NormalizedKbCandidate) -> float:
+    interval = _target_measure_range_interval(candidate)
     if interval is None:
         return float("inf")
     lower, upper = interval
@@ -1640,6 +1801,10 @@ def select_kb_candidates(
             _axis_proximity(cert_point, candidate),
             _power_range_priority(cert_point, candidate),
             _power_range_specificity(candidate),
+            _impedance_range_priority(cert_point, candidate),
+            _impedance_range_specificity(cert_point, candidate),
+            _target_measure_range_priority(cert_point, candidate),
+            _target_measure_range_specificity(candidate),
             _specificity(candidate),
             discrete_rank,
             _section_match_priority(cert_point, candidate),

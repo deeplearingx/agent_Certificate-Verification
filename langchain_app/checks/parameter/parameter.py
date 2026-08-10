@@ -71,6 +71,7 @@ from .foundation.contracts import (
 )
 from .knowledge.retrieval import (
     search_calibration_data,
+    filter_exact_basis_entries,
     select_best_kb_entries,
     filter_kb_entries,
     parse_kb_entry,
@@ -304,6 +305,7 @@ _RUNTIME_BINDING_SYMBOLS = {
     ),
     "retrieval": (
         "search_calibration_data",
+        "filter_exact_basis_entries",
         "select_best_kb_entries",
         "filter_kb_entries",
         "parse_kb_entry",
@@ -382,6 +384,35 @@ def _runtime_dependency_paths() -> List[Path]:
     return paths
 
 
+def _version_dependency_paths() -> List[Path]:
+    """Return every source file that materially defines the parameter input contract."""
+    paths = list(_runtime_dependency_paths())
+    parameter_root = Path(__file__).resolve().parent
+    app_root = parameter_root.parents[1]
+    for path in (
+        parameter_root / "foundation" / "contracts.py",
+        parameter_root / "judgment" / "evaluation.py",
+        parameter_root / "judgment" / "one_sided.py",
+        parameter_root / "judgment" / "probe_resolution.py",
+        parameter_root / "reporting" / "batch.py",
+        parameter_root / "reporting" / "report_render.py",
+        parameter_root / "profiles" / "oscilloscope_function.py",
+        parameter_root / "profiles" / "time_frequency.py",
+        parameter_root / "rule_sets" / "adapters.py",
+        parameter_root / "rule_sets" / "counter_matching.py",
+        parameter_root / "rule_sets" / "oscilloscope_function.py",
+        parameter_root / "rule_sets" / "oscilloscope_matching.py",
+        parameter_root / "rule_sets" / "scope_function_rules.py",
+        parameter_root / "rule_sets" / "time_frequency.py",
+        parameter_root / "rule_sets" / "semantic_rules" / "scope_function.py",
+        app_root / "services" / "md_parser_pipeline.py",
+    ):
+        path = path.resolve()
+        if path.exists() and path not in paths:
+            paths.append(path)
+    return paths
+
+
 def _runtime_source_signature() -> Tuple[Tuple[str, int], ...]:
     signature: List[Tuple[str, int]] = []
     for path in _runtime_dependency_paths():
@@ -451,6 +482,7 @@ from .llm_assist.runtime import (
 from .reporting.batch import (
     STANDARD_PARAMETER_PARSE_SOURCES,
     _resolve_document_parameter_review_reason,
+    _build_cnas_scope_excluded_pass_rows,
     _build_error_rows_for_params,
     _build_review_rows_for_params,
     _merge_param_rows,
@@ -462,7 +494,7 @@ from .reporting.batch import (
 
 def _build_param_check_version_stamp() -> str:
     """构建参数核验运行时版本戳，包含主入口和关键依赖模块。"""
-    paths = _runtime_dependency_paths()
+    paths = _version_dependency_paths()
     latest_mtime = max((path.stat().st_mtime for path in paths), default=time.time())
     digest = hashlib.sha1()
     for path in sorted(paths):
@@ -672,6 +704,7 @@ def check_parameters(
                 total_params=total_params,
                 total_measurement_points=total_measurement_points,
                 merged_rows=merged_rows,
+                profile_ids=overview_rule_context.profile_ids,
             )
         )
 
@@ -731,14 +764,6 @@ def check_parameters(
         except Exception as e:
             LAST_QUERY_ERROR = str(e)
             kb_raw_items = []
-
-        kb_items = [
-            parse_kb_entry(
-                item.get("page_content") or item.get("文档内容", ""),
-                item.get("metadata", {}),
-            )
-            for item in kb_raw_items
-        ]
 
         if LAST_QUERY_ERROR:
             reason = (
@@ -884,7 +909,13 @@ def check_parameters(
                 all_basis_rows.extend(criterion_rows)
                 continue
 
-            kb_items = kb_items_same_basis
+            kb_items = [
+                parse_kb_entry(
+                    item.get("page_content") or item.get("文档内容", ""),
+                    item.get("metadata", {}),
+                )
+                for item in exact_basis_raw_items
+            ]
         else:
             reason = "无法从依据中解析 JJG/JJF 规程代号，因此该依据下全部参数按 ERROR 记录"
             criterion_rows.extend(
@@ -1064,6 +1095,7 @@ def check_parameters(
             total_params=total_params,
             total_measurement_points=total_measurement_points,
             merged_rows=merged_rows,
+            profile_ids=overview_rule_context.profile_ids,
         )
     )
 

@@ -38,6 +38,10 @@ CANONICAL_UNIT_MAP = {
     "khz": "kHz",
     "hz": "Hz",
     "kv": "kV",
+    "mvp-p": "mV",
+    "mvpp": "mV",
+    "vp-p": "V",
+    "vpp": "V",
     "mv": "mV",
     "uv": "uV",
     "v": "V",
@@ -97,6 +101,10 @@ EXACT_UNIT_MULTIPLIERS = {
     "mHz": 1e-3,
     "kHz": 1e3,
     "Hz": 1.0,
+    "mHz": 1e-3,
+    "uHz": 1e-6,
+    "nHz": 1e-9,
+    "pHz": 1e-12,
     "kV": 1e3,
     "V": 1.0,
     "mV": 1e-3,
@@ -240,8 +248,12 @@ def _normalize_unit_text(unit: str) -> str:
     u = u.replace("²", "2").replace("³", "3").replace("^2", "2").replace("^3", "3")
     u = u.replace("虏", "2").replace("鲁", "3")
 
-    # 功率/电阻单位存在大小写语义，必须在 lower() 之前处理。
+    # 频率/功率/电阻单位存在大小写语义，必须在 lower() 之前处理。
+    # 特别是 mHz(毫赫兹) 与 MHz(兆赫兹) 相差 10^9，不能通过 lower()
+    # 共用同一个 "mhz" 映射。全小写 mhz 的 OCR 兼容仍由
+    # parse_value_with_unit() 在进入这里前按 MHz 处理。
     case_sensitive = {
+        "THz", "GHz", "MHz", "kHz", "Hz", "mHz", "uHz", "nHz", "pHz",
         "W", "kW", "MW", "GW", "mW", "uW",
         "Ω", "kΩ", "MΩ", "F", "uF", "nF", "pF",
     }

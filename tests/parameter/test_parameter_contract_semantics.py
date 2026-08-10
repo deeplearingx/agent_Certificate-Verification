@@ -214,6 +214,24 @@ def test_build_parameter_contract_prefers_frequency_bandwidth_for_bandwidth_rows
     assert contract["unit_family"] == "frequency"
 
 
+def test_bandwidth_semantic_does_not_depend_on_certificate_limit_column():
+    contract = build_parameter_contract(
+        project_title="4 频带宽度(Frequecy Bandwidth)(DC Coupled)",
+        details={
+            "通道 (Channel)": "CH1",
+            "偏转因数 (Deflection)": "2 mV/div",
+            "频带宽度 (Bandwidth)": "149 MHz",
+            "U (k=2)": "1 MHz",
+        },
+        section_rule="frequency_range",
+    )
+
+    assert contract["semantic_target"] == "frequency_bandwidth"
+    assert contract["measure_value"] == "149 MHz"
+    assert contract["limit_value"] == ""
+    assert contract["unit_family"] == "frequency"
+
+
 def test_build_parameter_contract_prefers_rise_time_for_scope_rows():
     contract = build_parameter_contract(
         project_title="5 上升时间(Rise Time)",
@@ -243,7 +261,37 @@ def test_build_parameter_contract_prefers_frequency_accuracy_for_output_frequenc
     )
 
     assert contract["semantic_target"] == "frequency_accuracy"
+    assert contract["semantic_subtype"] == "output_frequency"
     assert contract["unit_family"] == "frequency"
+    assert contract["nominal_value"] == "10 MHz"
+    assert contract["reference_value"] == "9.999990 MHz"
+    assert contract["measure_value"] == "9.999990 MHz"
+    assert contract["source_headers"]["measure_value"] == "标准值 (Reference)"
+    assert contract["needs_disambiguation"] is False
+
+
+def test_output_frequency_subtype_does_not_capture_other_frequency_semantics():
+    carrier = build_parameter_contract(
+        project_title="载波频率偏差(Carrier Frequency Deviation)",
+        details={
+            "误差 (Error)": "0.2 Hz",
+            "允许误差 (Limit)": "±1 Hz",
+            "U (k=2)": "0.1 Hz",
+        },
+        section_rule="frequency_accuracy",
+    )
+    timebase = build_parameter_contract(
+        project_title="时基准确度(Timebase Accuracy)",
+        details={
+            "误差 (Error)": "1×10^-8",
+            "允许误差 (Limit)": "±1×10^-7",
+            "U (k=2)": "2×10^-9",
+        },
+        section_rule="frequency_accuracy",
+    )
+
+    assert carrier["semantic_subtype"] == "carrier_frequency_error"
+    assert timebase["semantic_subtype"] == "timebase_accuracy"
 
 
 def test_build_parameter_contract_prefers_count_accuracy_for_receiving_channel_rows():
@@ -261,7 +309,7 @@ def test_build_parameter_contract_prefers_count_accuracy_for_receiving_channel_r
     assert contract["semantic_target"] == "count_accuracy"
 
 
-def test_build_parameter_contract_prefers_power_accuracy_for_amplitude_flatness_rows():
+def test_build_parameter_contract_uses_distinct_target_for_amplitude_flatness_rows():
     contract = build_parameter_contract(
         project_title="7 幅度平坦度(Amplitude Flatness)(50Ω)(Sine Wave)",
         details={
@@ -274,7 +322,8 @@ def test_build_parameter_contract_prefers_power_accuracy_for_amplitude_flatness_
         section_rule="unknown",
     )
 
-    assert contract["semantic_target"] == "power_accuracy"
+    assert contract["semantic_target"] == "amplitude_flatness"
+    assert contract["unit_family"] == "voltage_power"
 
 
 def test_build_parameter_contract_prefers_frequency_accuracy_for_playback_signal_frequency_rows():
@@ -339,7 +388,7 @@ def test_build_parameter_contract_prefers_power_accuracy_for_pulse_amplitude_row
     assert contract["semantic_target"] == "power_accuracy"
 
 
-def test_build_parameter_contract_prefers_period_accuracy_for_duty_cycle_rows():
+def test_build_parameter_contract_uses_distinct_target_for_duty_cycle_rows():
     contract = build_parameter_contract(
         project_title="8 脉冲波占空比(Pulse Wave Duty Cycle)(50Ω、10Vpp)",
         details={
@@ -352,7 +401,8 @@ def test_build_parameter_contract_prefers_period_accuracy_for_duty_cycle_rows():
         section_rule="unknown",
     )
 
-    assert contract["semantic_target"] == "period_accuracy"
+    assert contract["semantic_target"] == "duty_cycle"
+    assert contract["unit_family"] == "ratio"
 
 
 def test_build_parameter_contract_preserves_reference_oscillator_for_diurnal_fluctuation_rows():

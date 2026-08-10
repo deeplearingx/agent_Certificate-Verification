@@ -16,6 +16,7 @@ from langchain_app.checks.parameter.parameter import (
     _summarize_structured_rows,
     _extract_kb_error_limit,
     _extract_param_condition_text,
+    _extract_param_error_value,
     _format_cert_axis_for_candidate,
     _resolve_range_probe_value,
     _resolve_uncertainty_probe_value,
@@ -59,6 +60,141 @@ def test_extract_param_condition_text_skips_plain_frequency_result_rows():
     }
 
     assert _extract_param_condition_text(param) == ""
+
+
+def test_flatness_output_amplitude_is_a_condition_not_certificate_error():
+    param = {
+        "param_name": "7 幅度平坦度(Amplitude Flatness)(Sine Wave,50Ω)",
+        "数据明细": {
+            "通道 (Channel)": "CH1",
+            "频率 (Frequency)": "50 kHz",
+            "输出幅度 (Amplitude)": "5.0 Vp-p",
+            "平坦度 (Flatness)": "0.01 dB",
+            "允许范围 (Limit)": "±0.10 dB",
+        },
+        "__normalized_fields": {
+            "point_value": "CH1",
+            "condition_value": "50 kHz",
+            "setting_value": "5.0 Vp-p",
+            "measure_value": "0.01 dB",
+            "limit_value": "±0.10 dB",
+        },
+        "__parameter_contract": {
+            "semantic_target": "amplitude_flatness",
+            "condition_axis": "carrier_frequency",
+            "condition_value": "50 kHz",
+            "measure_value": "0.01 dB",
+            "limit_value": "±0.10 dB",
+            "source_headers": {
+                "condition_value": "频率 (Frequency)",
+                "measure_value": "平坦度 (Flatness)",
+            },
+        },
+        "__parser_meta": {
+            "section_rule": "amplitude_flatness",
+            "header_rules": {
+                "condition_value": "频率 (Frequency)",
+                "setting_value": "输出幅度 (Amplitude)",
+                "measure_value": "平坦度 (Flatness)",
+            },
+        },
+    }
+
+    assert (
+        _extract_param_condition_text(param)
+        == "频率 (Frequency): 50 kHz; 输出幅度 (Amplitude): 5.0 Vp-p"
+    )
+    assert _extract_param_error_value(param) == ""
+
+
+def test_voltage_amplitude_uncertainty_strictly_fails_below_kb_requirement():
+    selected_kb = SimpleNamespace(
+        capability_target="power_accuracy",
+        semantic_subtype="voltage_amplitude",
+        measured="幅度",
+        result_quantity="voltage_amplitude",
+        condition_axis=None,
+        band_kind="range",
+        band_lower=0.1,
+        band_upper=100.0,
+        source={
+            "file_code": "JJG840",
+            "measured": "幅度",
+            "measure_range_text": "100mV～100V",
+            "uncertainty": {"type": "Urel", "value_display": "Urel=0.05%"},
+        },
+    )
+    selection_result = SimpleNamespace(
+        cert_point=SimpleNamespace(
+            semantic_target="power_accuracy",
+            semantic_subtype="voltage_amplitude",
+        ),
+        audit=SimpleNamespace(
+            selected_target_relation="exact",
+            used_fallback_candidate_target=False,
+        ),
+    )
+    param = {
+        "param_name": "方波输出幅度(Square Wave Amplitude)",
+        "__normalized_fields": {
+            "measure_value": "10.023 Vp-p",
+            "reference_value": "10.023 Vp-p",
+            "error_value": "-0.023 Vp-p",
+            "limit_value": "±0.101 Vp-p",
+            "cert_u": "0.005 Vp-p",
+        },
+        "__parameter_contract": {
+            "semantic_target": "power_accuracy",
+            "semantic_subtype": "voltage_amplitude",
+            "nominal_value": "10.000 Vp-p",
+            "measure_value": "10.023 Vp-p",
+            "reference_value": "10.023 Vp-p",
+            "error_value": "-0.023 Vp-p",
+            "limit_value": "±0.101 Vp-p",
+            "cert_u": "0.005 Vp-p",
+        },
+    }
+
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=selection_result,
+        selected_candidate=selected_kb,
+        selected_kb=selected_kb,
+        param=param,
+        measure_val="10.023 Vp-p",
+        reference_val="10.023 Vp-p",
+        error_val="-0.023 Vp-p",
+        cert_u="0.005 Vp-p",
+    )
+
+    assert evaluation["u_result"]["status"] == "FAIL"
+    assert evaluation["u_result"]["comparison_mode"] == "normalized_abs"
+    assert "证书不确定度(0.005 Vp-p) < 知识库要求(Urel=0.05%)" in evaluation[
+        "u_result"
+    ]["reason"]
+
+    near_boundary = _evaluate_selected_kb_results(
+        selection_result=selection_result,
+        selected_candidate=selected_kb,
+        selected_kb=selected_kb,
+        param=param,
+        measure_val="10.023 Vp-p",
+        reference_val="10.023 Vp-p",
+        error_val="-0.023 Vp-p",
+        cert_u="0.005010 Vp-p",
+    )
+    exact_boundary = _evaluate_selected_kb_results(
+        selection_result=selection_result,
+        selected_candidate=selected_kb,
+        selected_kb=selected_kb,
+        param=param,
+        measure_val="10.023 Vp-p",
+        reference_val="10.023 Vp-p",
+        error_val="-0.023 Vp-p",
+        cert_u="0.0050115 Vp-p",
+    )
+
+    assert near_boundary["u_result"]["status"] == "FAIL"
+    assert exact_boundary["u_result"]["status"] == "PASS"
 
 
 def test_markdown_row_includes_condition_column():
@@ -580,7 +716,7 @@ def test_extract_param_measure_value_does_not_reuse_range_point_for_accuracy_row
     assert _extract_param_measure_value(param) == ""
 
 
-def test_period_accuracy_row_with_range_point_can_pass_without_source_anomaly():
+def test_period_accuracy_row_uses_certificate_error_limit_and_can_pass():
     candidate_source = {
         "measure_range_text": "≥1.5 μs～24 h",
         "measured": "时间间隔",
@@ -654,6 +790,7 @@ def test_period_accuracy_row_with_range_point_can_pass_without_source_anomaly():
     assert evaluation["source_anomaly"]["detected"] is False
     assert evaluation["range_result"]["status"] == "PASS"
     assert evaluation["error_result"]["status"] == "PASS"
+    assert evaluation["error_result"]["comparison_target_source"] == "certificate_error_limit"
     assert evaluation["u_result"]["status"] == "PASS"
     assert _resolve_selected_kb_status(
         evaluation["range_result"],
@@ -697,8 +834,12 @@ def test_reference_oscillator_evaluation_does_not_treat_frequency_point_as_error
     )
 
     assert evaluation["display_limit"] == "N/A"
-    assert evaluation["error_result"]["status"] == "PASS"
-    assert "误差或限值缺失 -> Skip" in evaluation["error_result"]["reason"]
+    assert evaluation["error_result"]["status"] == "REVIEW"
+    assert evaluation["error_result"]["comparison_mode"] == "missing_error_comparison"
+    assert (
+        evaluation["error_result"]["comparison_target_source"]
+        == "missing_certificate_error_limit"
+    )
 
 
 def test_reference_oscillator_metric_interval_uses_metric_probe_for_range_check():
@@ -761,6 +902,7 @@ def test_allowable_error_display_and_check_use_certificate_limit_only():
             "__parameter_contract": {
                 "measure_value": "10.00005 MHz",
                 "error_value": "0.005 kHz",
+                "limit_value": "±0.0100 kHz",
                 "cert_u": "0.0006 kHz",
             },
         },
@@ -771,9 +913,126 @@ def test_allowable_error_display_and_check_use_certificate_limit_only():
     )
 
     assert evaluation["kb_error"] == "±0.0020 kHz"
-    assert evaluation["display_limit"] == "N/A"
+    assert evaluation["display_limit"] == "±0.0100 kHz"
     assert evaluation["error_result"]["status"] == "PASS"
-    assert "误差或限值缺失 -> Skip" in evaluation["error_result"]["reason"]
+    assert (
+        evaluation["error_result"]["comparison_target_source"]
+        == "certificate_error_limit"
+    )
+    assert evaluation["error_result"]["kb_error_limit"] == "±0.0020 kHz"
+    assert evaluation["error_result"]["certificate_limit"] == "±0.0100 kHz"
+    assert evaluation["error_result"]["certificate_error_value"] == "0.005 kHz"
+
+
+def test_zero_error_without_certificate_limit_is_not_applicable_and_can_pass():
+    selected_kb = SimpleNamespace(
+        capability_target="duty_cycle",
+        semantic_subtype="",
+        measured="脉冲占空比",
+        result_quantity="duty_cycle",
+        condition_axis=None,
+        band_kind="range",
+        band_lower=0.01,
+        band_upper=0.99,
+        source={
+            "file_code": "JJG840",
+            "measured": "脉冲占空比",
+            "measure_range_text": "1%～99%",
+            "uncertainty": {"type": "Urel", "value_display": "Urel=0.1%"},
+        },
+    )
+    selection_result = SimpleNamespace(
+        cert_point=SimpleNamespace(
+            semantic_target="duty_cycle",
+            semantic_subtype="",
+        ),
+        audit=SimpleNamespace(
+            selected_target_relation="exact",
+            used_fallback_candidate_target=False,
+        ),
+    )
+    param = {
+        "param_name": "脉冲波占空比",
+        "__normalized_fields": {
+            "measure_value": "50.00 %",
+            "reference_value": "50.00 %",
+            "error_value": "0.00 %",
+            "cert_u": "0.12 %",
+        },
+        "__parameter_contract": {
+            "semantic_target": "duty_cycle",
+            "nominal_value": "50 %",
+            "measure_value": "50.00 %",
+            "reference_value": "50.00 %",
+            "error_value": "0.00 %",
+            "cert_u": "0.12 %",
+        },
+    }
+
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=selection_result,
+        selected_candidate=selected_kb,
+        selected_kb=selected_kb,
+        param=param,
+        measure_val="50.00 %",
+        reference_val="50.00 %",
+        error_val="0.00 %",
+        cert_u="0.12 %",
+    )
+
+    assert evaluation["range_result"]["status"] == "PASS"
+    assert evaluation["error_result"]["status"] == "PASS"
+    assert evaluation["error_result"]["comparison_mode"] == "not_applicable_zero_error"
+    assert evaluation["u_result"]["status"] == "PASS"
+    assert _resolve_selected_kb_status(
+        evaluation["range_result"],
+        evaluation["error_result"],
+        evaluation["u_result"],
+        evaluation["source_anomaly"],
+        evaluation["semantic_ambiguity"],
+    ) == "PASS"
+    assert "数值为0，本项跳过" in _summarize_check_result(
+        "误差",
+        evaluation["error_result"],
+    )
+
+
+def test_nonzero_error_without_certificate_limit_requires_review():
+    selected_kb = SimpleNamespace(
+        capability_target="frequency_accuracy",
+        semantic_subtype="",
+        measured="频率",
+        source={
+            "file_code": "JJG840",
+            "measured": "频率",
+            "measure_range_text": "0.1 Hz～3 GHz",
+            "uncertainty": {"type": "Urel", "value_display": "Urel=9.2×10⁻⁸"},
+        },
+    )
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=None,
+        selected_candidate=selected_kb,
+        selected_kb=selected_kb,
+        param={
+            "param_name": "输出频率",
+            "__parameter_contract": {
+                "measure_value": "120 MHz",
+                "error_value": "0.12 kHz",
+                "cert_u": "0.04 kHz",
+            },
+        },
+        measure_val="120 MHz",
+        reference_val="119.99988 MHz",
+        error_val="0.12 kHz",
+        cert_u="0.04 kHz",
+    )
+
+    assert evaluation["error_result"]["status"] == "REVIEW"
+    assert evaluation["error_result"]["comparison_mode"] == "missing_error_comparison"
+    assert (
+        evaluation["error_result"]["comparison_target_source"]
+        == "missing_certificate_error_limit"
+    )
 
 
 def test_symmetric_error_limit_reason_uses_greater_than_when_over_limit():
@@ -819,9 +1078,22 @@ def test_real_fail_takes_priority_over_validator_error():
 def test_summarize_check_result_prefers_short_human_readable_text():
     assert (
         _summarize_check_result("范围", {"status": "PASS", "reason": "范围核验:PASS(10 MHz 在 [1 MHz, 20 MHz])"})
-        == "范围符合（对比值: 10 MHz；允许区间: [1 MHz, 20 MHz]）"
+        == "范围比较PASS（证书测量点: 10 MHz；KB范围: [1 MHz, 20 MHz]）"
     )
-    assert _summarize_check_result("误差", {"status": "PASS", "reason": "误差或限值缺失 -> Skip"}) == "误差项缺少证书允许误差，已跳过"
+    assert (
+        _summarize_check_result(
+            "误差",
+            {
+                "status": "PASS",
+                "reason": "abs(0.12 kHz) <= 0.24 kHz",
+                "error_value": "0.12 kHz",
+                "limit_value": "0.24 kHz",
+                "certificate_limit": "0.24 kHz",
+                "comparison_target_source": "certificate_error_limit",
+            },
+        )
+        == "误差比较PASS（证书error_value: 0.12 kHz；证书允许误差: 0.24 kHz）"
+    )
     assert (
         _summarize_check_result(
             "不确定度",
@@ -832,8 +1104,25 @@ def test_summarize_check_result_prefers_short_human_readable_text():
                 "kb_u_display": "Urel=1.6×10^-11",
             },
         )
-        == "不确定度不满足要求（证书U: 1.0×10^-12；要求: Urel=1.6×10^-11）"
+        == "不确定度比较FAIL（证书cert_u: 1.0×10^-12；KB_U: Urel=1.6×10^-11）"
     )
+
+
+def test_error_summary_requires_review_when_certificate_limit_is_missing():
+    summary = _summarize_check_result(
+        "误差",
+        {
+            "status": "REVIEW",
+            "reason": "certificate error limit missing",
+            "certificate_error_value": "0.12 kHz",
+            "certificate_limit": "N/A",
+            "comparison_target_source": "missing_certificate_error_limit",
+        },
+    )
+
+    assert "误差比较REVIEW" in summary
+    assert "证书error_value: 0.12 kHz" in summary
+    assert "证书允许误差: 缺失" in summary
 
 
 def test_summarize_check_result_uses_metric_interval_wording_for_symmetric_range_fail():
@@ -845,7 +1134,7 @@ def test_summarize_check_result_uses_metric_interval_wording_for_symmetric_range
                 "reason": "对称范围核验:FAIL(1.0×10^-8 不在 [1×10^-11, 2×10^-10])",
             },
         )
-        == "指标值超出允许区间（指标值: 1.0×10^-8；允许区间: [1×10^-11, 2×10^-10]）"
+        == "范围比较FAIL（证书测量点: 1.0×10^-8；KB范围: [1×10^-11, 2×10^-10]）"
     )
 
 

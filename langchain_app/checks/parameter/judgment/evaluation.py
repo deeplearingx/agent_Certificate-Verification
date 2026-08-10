@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import re
+from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from ..foundation.text_utils import coerce_text as _coerce_text
@@ -46,25 +46,88 @@ from .probe_resolution import (
     _uncertainty_representation_kind,
 )
 from ..rule_sets.reference_oscillator_rules import _is_plausible_reference_oscillator_frequency
+from .one_sided import (
+    one_sided_mode,
+    verify_one_sided_limit,
+)
 from ..rule_sets.semantic_rules import RangeEvalContext, evaluate_range
 from ..rule_sets import ParameterRuleContext
+from ..rule_sets.adapters import resolve_instrument_parameter_adapter
 from ..knowledge.semantic import KbCapability
 from ..reporting.report_render import _classify_review_reason
+
+
+_DECIMAL_NUMBER_PATTERN = re.compile(
+    r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
+)
+
+
+def _parse_linear_value_as_decimal(value: str) -> Optional[Decimal]:
+    """Parse a linear engineering value without passing through ``float``.
+
+    Source-consistency checking is intentionally exact.  Converting a value
+    such as ``2.000002 kHz`` to a binary float before subtraction can produce
+    ``0.001999999999...`` instead of the exact decimal result ``0.002 Hz``.
+    Parse the original numeric token and apply the unit scale as Decimals so
+    exact comparison does not require (or accidentally introduce) tolerance.
+    """
+    text = _coerce_text(value)
+    number_match = _DECIMAL_NUMBER_PATTERN.search(text)
+    unit = extract_unit_token(text)
+    if number_match is None or not unit:
+        return None
+
+    multiplier = EXACT_UNIT_MULTIPLIERS.get(unit)
+    if multiplier is None:
+        return None
+
+    try:
+        number = Decimal(number_match.group(0))
+        scale = Decimal(str(multiplier))
+    except Exception:
+        return None
+    return number * scale
+
+
+def _display_resolution_as_decimal(value: str) -> Optional[Decimal]:
+    """Return one displayed least-significant digit in normalized units.
+
+    This is used only by the redundant source-consistency guard.  It is never
+    used by range, error-limit, or uncertainty compliance comparisons.
+    """
+
+    text = _coerce_text(value)
+    number_match = _DECIMAL_NUMBER_PATTERN.search(text)
+    unit = extract_unit_token(text)
+    if number_match is None or not unit:
+        return None
+    multiplier = EXACT_UNIT_MULTIPLIERS.get(unit)
+    if multiplier is None:
+        return None
+    try:
+        number = Decimal(number_match.group(0))
+        quantum = Decimal(1).scaleb(number.as_tuple().exponent)
+        return abs(quantum * Decimal(str(multiplier)))
+    except Exception:
+        return None
 
 
 def _evaluate_reference_measure_error_consistency(
     reference_value: str,
     measure_value: str,
     error_value: str,
+    nominal_value: str = "",
 ) -> Dict[str, Any]:
     reference_text = _coerce_text(reference_value)
     measure_text = _coerce_text(measure_value)
     error_text = _coerce_text(error_value)
-    if not reference_text or not measure_text or not error_text:
+    nominal_text = _coerce_text(nominal_value)
+    if not reference_text or not error_text:
         return {"detected": False, "reason": ""}
 
     reference_kind = _uncertainty_representation_kind(reference_text)
-    measure_kind = _uncertainty_representation_kind(measure_text)
+    comparison_text = nominal_text or measure_text
+    comparison_kind = _uncertainty_representation_kind(comparison_text)
     error_kind = _uncertainty_representation_kind(error_text)
     comparable_kinds = {
         "frequency_linear",
@@ -74,17 +137,21 @@ def _evaluate_reference_measure_error_consistency(
     }
     if (
         reference_kind not in comparable_kinds
-        or measure_kind not in comparable_kinds
+        or comparison_kind not in comparable_kinds
         or error_kind not in comparable_kinds
-        or reference_kind != measure_kind
+        or reference_kind != comparison_kind
         or reference_kind != error_kind
     ):
         return {"detected": False, "reason": ""}
 
-    reference_num, _ = parse_value_with_unit(reference_text, keep_sign=True)
-    measure_num, _ = parse_value_with_unit(measure_text, keep_sign=True)
-    error_num, _ = parse_value_with_unit(error_text, keep_sign=True)
-    if reference_num is None or measure_num is None or error_num is None:
+    reference_decimal = _parse_linear_value_as_decimal(reference_text)
+    comparison_decimal = _parse_linear_value_as_decimal(comparison_text)
+    observed_decimal = _parse_linear_value_as_decimal(error_text)
+    if (
+        reference_decimal is None
+        or comparison_decimal is None
+        or observed_decimal is None
+    ):
         return {"detected": False, "reason": ""}
 
     # Calibration certificates use both error conventions: ``measured -
@@ -114,6 +181,28 @@ def _evaluate_reference_measure_error_consistency(
             "error_sign_convention": "reference_minus_measure",
         }
 
+    # The printed Error column may legitimately have fewer digits than the
+    # Reference/Indicated columns.  Reconcile only values covered by that
+    # explicit display resolution.  A dropped OCR digit remains far outside
+    # this interval and is still reported as a source anomaly.  This does not
+    # relax the exact error-vs-limit or certificate-U-vs-KB-U comparisons.
+    display_resolution = _display_resolution_as_decimal(error_text)
+    magnitude_delta = abs(abs(expected_decimal) - abs(observed_decimal))
+    if (
+        display_resolution is not None
+        and magnitude_delta <= display_resolution / Decimal(2)
+    ):
+        return {
+            "detected": False,
+            "reason": "",
+            "display_rounding_consistent": True,
+            "display_resolution": float(display_resolution),
+        }
+
+    expected_error = float(expected_decimal)
+    expected_candidates = tuple(float(value) for value in expected_candidates_decimal)
+    observed_error = float(observed_decimal)
+    comparison_label = "nominal-reference" if nominal_text else "measure-reference"
     reason = (
         "parser/source anomaly: normalized reference/measure/error are inconsistent "
         "(neither measure-reference="
@@ -124,8 +213,9 @@ def _evaluate_reference_measure_error_consistency(
         "detected": True,
         "reason": reason,
         "expected_error": expected_error,
+        "expected_error_candidates": expected_candidates,
         "observed_error": observed_error,
-        "tolerance": tolerance,
+        "tolerance": 0.0,
     }
 
 
@@ -473,6 +563,17 @@ def _evaluate_selected_kb_results(
         selected_kb.capability_target if selected_kb else "",
     )
     explicit_limit_text = _extract_param_limit_value(param)
+    kb_error_text = _coerce_text(kb_error)
+    # Error compliance is a certificate-internal consistency check:
+    # certificate error_value vs the certificate's own allowed error/limit.
+    # CNAS capability rows generally do not publish an error_limit, so any
+    # similarly named KB field is retained only for audit and is not used here.
+    limit_for_check = explicit_limit_text
+    error_limit_source = (
+        "certificate_error_limit"
+        if explicit_limit_text
+        else "missing_certificate_error_limit"
+    )
     display_limit = explicit_limit_text or "N/A"
     contract = _get_parameter_contract(param)
     explicit_limit = bool(
@@ -485,7 +586,6 @@ def _evaluate_selected_kb_results(
         and _is_plausible_reference_oscillator_frequency(display_limit)
     ):
         display_limit = "N/A"
-    limit_for_check = explicit_limit_text
     range_probe_value = _resolve_range_probe_value(
         selected_kb,
         measure_val,
@@ -567,32 +667,36 @@ def _evaluate_selected_kb_results(
         }
     elif uncertainty_gate.get("decision") == "review_skip":
         if (
-            not source_anomaly.get("detected")
-            and range_result.get("status") == "PASS"
-            and error_result.get("status") == "PASS"
+            _coerce_text(error_result.get("status")).upper() == "PASS"
+            and "skip" in _coerce_text(error_result.get("reason")).lower()
         ):
-            u_result = {
-                "status": "PASS",
-                "reason": (
-                    "period_accuracy fallback_cross_target accepted by policy; "
-                    + _coerce_text(uncertainty_gate.get("reason"))
-                    + ", so uncertainty comparison was skipped"
-                ),
-                "comparison_mode": "skip_compare_by_policy",
-                "calc_type": "uncertainty",
-            }
-        else:
-            u_result = {
+            error_result = {
                 "status": "REVIEW",
-                "reason": uncertainty_gate.get("reason"),
-                "comparison_mode": "review_skip",
-                "calc_type": "uncertainty",
+                "reason": (
+                    "证书 error_value 或可比较的误差限缺失，"
+                    "无法完成误差比较"
+                ),
+                "comparison_mode": "missing_error_comparison",
+                "calc_type": "error",
+                "error_value": _coerce_text(error_val),
+                "limit_value": _coerce_text(limit_for_check),
             }
+    error_result["comparison_target_source"] = error_limit_source
+    error_result["certificate_error_value"] = _coerce_text(error_val) or "N/A"
+    error_result["kb_error_limit"] = kb_error_text or "N/A"
+    error_result["certificate_limit"] = explicit_limit_text or "N/A"
+    if uncertainty_gate.get("decision") == "review_skip":
+        u_result = {
+            "status": "REVIEW",
+            "reason": uncertainty_gate.get("reason"),
+            "comparison_mode": "review_skip",
+            "calc_type": "uncertainty",
+        }
     elif uncertainty_gate.get("decision") == "skip_compare":
         u_result = {
-            "status": "PASS",
+            "status": "REVIEW",
             "reason": uncertainty_gate.get("reason"),
-            "comparison_mode": "skip_compare",
+            "comparison_mode": "review_skip",
             "calc_type": "uncertainty",
         }
     else:
@@ -634,6 +738,7 @@ def _evaluate_selected_kb_results(
         "uncertainty_reference_value": uncertainty_reference_value,
         "uncertainty_reference_label": uncertainty_reference_label,
         "uncertainty_gate": uncertainty_gate,
+        "error_applicability": error_applicability,
         "source_anomaly": source_anomaly,
         "semantic_ambiguity": semantic_ambiguity,
         "range_result": range_result,

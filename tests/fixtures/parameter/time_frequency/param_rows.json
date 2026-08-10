@@ -1,23 +1,86 @@
 [
   {
-    "__expected": {"intent": "pass", "semantic_target": "reference_oscillator", "note": "内晶振相对频率偏差，标准 10 MHz"},
+    "__expected": {"intent": "pass", "semantic_target": "reference_oscillator", "note": "相对频率偏差是独立被测量，10 MHz 是条件轴"},
     "项目名称": "2.1 相对频率偏差(Relative Frequency Deviation)",
     "数据明细": {"输出频率(Frequency)(MHz)": "10 MHz", "相对频率偏差(Relative Frequency Deviation)": "-4.0×10^-7", "Urel(k=2)": "4×10^-8"},
-    "__normalized_fields": {"measure_value": "10 MHz", "error_value": "-4.0×10^-7", "cert_u": "4×10^-8"},
-    "__parameter_contract": {"semantic_target": "reference_oscillator", "semantic_subtype": "relative_frequency_deviation", "unit_family": "frequency", "condition_axis": "carrier_frequency", "condition_value": "10 MHz", "measure_value": "10 MHz", "error_value": "-4.0×10^-7", "cert_u": "4×10^-8"}
+    "__normalized_fields": {"condition_value": "10 MHz", "measure_value": "-4.0×10^-7", "cert_u": "Urel=4×10^-8"},
+    "__parameter_contract": {"semantic_target": "reference_oscillator", "semantic_subtype": "relative_frequency_deviation", "unit_family": "frequency", "condition_axis": "carrier_frequency", "condition_value": "10 MHz", "measure_value": "-4.0×10^-7", "error_value": "", "cert_u": "Urel=4×10^-8"}
   },
   {
-    "__expected": {"intent": "pass", "semantic_target": "input_sensitivity", "note": "触发灵敏度，文本正常"},
-    "项目名称": "3 触发灵敏度(Trigger Sensitivity)",
+    "__expected": {"intent": "fail", "semantic_target": "reference_oscillator", "note": "证书U严格小于同子项KB U时失败"},
+    "项目名称": "2.1 相对频率偏差(Relative Frequency Deviation)",
+    "数据明细": {"输出频率(Frequency)(MHz)": "10 MHz", "相对频率偏差(Relative Frequency Deviation)": "-4.0×10^-7", "Urel(k=2)": "1×10^-12"},
+    "__normalized_fields": {"condition_value": "10 MHz", "measure_value": "-4.0×10^-7", "cert_u": "Urel=1×10^-12"},
+    "__parameter_contract": {"semantic_target": "reference_oscillator", "semantic_subtype": "relative_frequency_deviation", "unit_family": "frequency", "condition_axis": "carrier_frequency", "condition_value": "10 MHz", "measure_value": "-4.0×10^-7", "error_value": "", "cert_u": "Urel=1×10^-12"}
+  },
+  {
+    "__expected": {"intent": "review", "semantic_target": "reference_oscillator", "note": "缺少输出频率条件，不能稳定匹配晶振子项"},
+    "项目名称": "2.1 相对频率偏差(Relative Frequency Deviation)",
+    "数据明细": {"相对频率偏差(Relative Frequency Deviation)": "-4.0×10^-7", "Urel(k=2)": "4×10^-8"},
+    "__normalized_fields": {"measure_value": "-4.0×10^-7", "cert_u": "Urel=4×10^-8"},
+    "__parameter_contract": {"semantic_target": "reference_oscillator", "semantic_subtype": "relative_frequency_deviation", "unit_family": "frequency", "condition_axis": "carrier_frequency", "condition_value": "", "measure_value": "-4.0×10^-7", "error_value": "", "cert_u": "Urel=4×10^-8"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "input_sensitivity", "note": "输入灵敏度结果满足证书单边限"},
+    "项目名称": "3 输入灵敏度检查(Input Sensitivity Check)",
     "数据明细": {"通道 (Channel)": "Band 0", "频率 (Frequency)": "100 Hz", "灵敏度 (Sensitivity)": "-22.1 dBm", "允许范围 (Limit)": "≤-15 dBm", "U (k=2)": "0.2 dB"},
-    "__normalized_fields": {"point_value": "Band 0", "measure_value": "100 Hz", "error_value": "-22.1 dBm", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"},
-    "__parameter_contract": {"semantic_target": "input_sensitivity", "unit_family": "voltage_power", "condition_axis": "carrier_frequency", "measure_value": "100 Hz", "error_value": "-22.1 dBm", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"}
+    "__normalized_fields": {"point_value": "Band 0", "condition_value": "100 Hz", "measure_value": "-22.1 dBm", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"},
+    "__parameter_contract": {"semantic_target": "input_sensitivity", "semantic_subtype": "counter_input_sensitivity", "unit_family": "voltage_power", "condition_axis": "carrier_frequency", "condition_value": "100 Hz", "measure_value": "-22.1 dBm", "error_value": "", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"}
   },
   {
-    "__expected": {"intent": "review", "semantic_target": "input_sensitivity", "note": "灵敏度文本乱码，应进入复核/FAIL 业务 override"},
-    "项目名称": "3 触发灵敏度(Trigger Sensitivity)",
-    "数据明细": {"通道 (Channel)": "Band 1", "灵敏度 (Sensitivity)": "锝鍔垫晱", "U (k=2)": "0.5 dB"},
-    "__normalized_fields": {"point_value": "Band 1", "measure_value": "锝鍔垫晱", "cert_u": "0.5 dB"},
-    "__parameter_contract": {"semantic_target": "input_sensitivity", "unit_family": "voltage_power", "measure_value": "锝鍔垫晱", "cert_u": "0.5 dB"}
+    "__expected": {"intent": "fail", "semantic_target": "input_sensitivity", "note": "输入灵敏度结果违反证书单边限"},
+    "项目名称": "3 输入灵敏度检查(Input Sensitivity Check)",
+    "数据明细": {"通道 (Channel)": "Band 0", "频率 (Frequency)": "100 Hz", "灵敏度 (Sensitivity)": "-10 dBm", "允许范围 (Limit)": "≤-15 dBm", "U (k=2)": "0.2 dB"},
+    "__normalized_fields": {"point_value": "Band 0", "condition_value": "100 Hz", "measure_value": "-10 dBm", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"},
+    "__parameter_contract": {"semantic_target": "input_sensitivity", "semantic_subtype": "counter_input_sensitivity", "unit_family": "voltage_power", "condition_axis": "carrier_frequency", "condition_value": "100 Hz", "measure_value": "-10 dBm", "error_value": "", "limit_value": "≤-15 dBm", "cert_u": "0.2 dB"}
+  },
+  {
+    "__expected": {"intent": "review", "semantic_target": "input_sensitivity", "note": "灵敏度文本乱码，应人工复核"},
+    "项目名称": "3 输入灵敏度检查(Input Sensitivity Check)",
+    "数据明细": {"通道 (Channel)": "Band 1", "频率 (Frequency)": "100 Hz", "灵敏度 (Sensitivity)": "锝鍔垫晱", "U (k=2)": "0.5 dB"},
+    "__normalized_fields": {"point_value": "Band 1", "condition_value": "100 Hz", "measure_value": "锝鍔垫晱", "cert_u": "0.5 dB"},
+    "__parameter_contract": {"semantic_target": "input_sensitivity", "semantic_subtype": "counter_input_sensitivity", "unit_family": "voltage_power", "condition_axis": "carrier_frequency", "condition_value": "100 Hz", "measure_value": "锝鍔垫晱", "error_value": "", "cert_u": "0.5 dB"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "frequency_accuracy", "note": "频率误差满足证书允许误差"},
+    "项目名称": "4 频率测量误差(Frequency Measurement Error)",
+    "数据明细": {"通道 (Channel)": "CH1", "标准值 (Reference)": "100.000000 kHz", "指示值 (Indicated)": "100.000020 kHz", "误差 (Error)": "0.02 Hz", "允许误差 (Limit)": "±0.20 Hz", "U (k=2)": "0.01 Hz"},
+    "__normalized_fields": {"point_value": "CH1", "reference_value": "100.000000 kHz", "measure_value": "100.000020 kHz", "error_value": "0.02 Hz", "limit_value": "±0.20 Hz", "cert_u": "0.01 Hz"},
+    "__parameter_contract": {"semantic_target": "frequency_accuracy", "semantic_subtype": "counter_frequency_measurement", "unit_family": "frequency", "condition_axis": "frequency_band", "condition_value": "100.000000 kHz", "reference_value": "100.000000 kHz", "measure_value": "100.000020 kHz", "error_value": "0.02 Hz", "limit_value": "±0.20 Hz", "cert_u": "0.01 Hz"}
+  },
+  {
+    "__expected": {"intent": "fail", "semantic_target": "frequency_accuracy", "note": "频率误差超出证书允许误差"},
+    "项目名称": "4 频率测量误差(Frequency Measurement Error)",
+    "数据明细": {"通道 (Channel)": "CH1", "标准值 (Reference)": "100.000000 kHz", "指示值 (Indicated)": "100.000300 kHz", "误差 (Error)": "0.30 Hz", "允许误差 (Limit)": "±0.20 Hz", "U (k=2)": "0.01 Hz"},
+    "__normalized_fields": {"point_value": "CH1", "reference_value": "100.000000 kHz", "measure_value": "100.000300 kHz", "error_value": "0.30 Hz", "limit_value": "±0.20 Hz", "cert_u": "0.01 Hz"},
+    "__parameter_contract": {"semantic_target": "frequency_accuracy", "semantic_subtype": "counter_frequency_measurement", "unit_family": "frequency", "condition_axis": "frequency_band", "condition_value": "100.000000 kHz", "reference_value": "100.000000 kHz", "measure_value": "100.000300 kHz", "error_value": "0.30 Hz", "limit_value": "±0.20 Hz", "cert_u": "0.01 Hz"}
+  },
+  {
+    "__expected": {"intent": "review", "semantic_target": "frequency_accuracy", "note": "存在非零频率误差但缺少证书允许误差"},
+    "项目名称": "4 频率测量误差(Frequency Measurement Error)",
+    "数据明细": {"通道 (Channel)": "CH1", "标准值 (Reference)": "100.000000 kHz", "指示值 (Indicated)": "100.000020 kHz", "误差 (Error)": "0.02 Hz", "U (k=2)": "0.01 Hz"},
+    "__normalized_fields": {"point_value": "CH1", "reference_value": "100.000000 kHz", "measure_value": "100.000020 kHz", "error_value": "0.02 Hz", "cert_u": "0.01 Hz"},
+    "__parameter_contract": {"semantic_target": "frequency_accuracy", "semantic_subtype": "counter_frequency_measurement", "unit_family": "frequency", "condition_axis": "frequency_band", "condition_value": "100.000000 kHz", "reference_value": "100.000000 kHz", "measure_value": "100.000020 kHz", "error_value": "0.02 Hz", "cert_u": "0.01 Hz"}
+  },
+  {
+    "__expected": {"intent": "pass", "semantic_target": "period_accuracy", "note": "周期误差满足证书允许误差"},
+    "项目名称": "5 周期测量误差(Period Measurement Error)",
+    "数据明细": {"通道 (Channel)": "CH1", "标准值 (Reference)": "10.000000 μs", "指示值 (Indicated)": "9.999998 μs", "误差 (Error)": "-0.002 ns", "允许误差 (Limit)": "±0.020 ns", "U (k=2)": "0.001 ns"},
+    "__normalized_fields": {"point_value": "CH1", "reference_value": "10.000000 μs", "measure_value": "9.999998 μs", "error_value": "-0.002 ns", "limit_value": "±0.020 ns", "cert_u": "0.001 ns"},
+    "__parameter_contract": {"semantic_target": "period_accuracy", "semantic_subtype": "counter_period_measurement", "unit_family": "time", "condition_axis": "period_band", "condition_value": "10.000000 μs", "reference_value": "10.000000 μs", "measure_value": "9.999998 μs", "error_value": "-0.002 ns", "limit_value": "±0.020 ns", "cert_u": "0.001 ns"}
+  },
+  {
+    "__expected": {"intent": "fail", "semantic_target": "period_accuracy", "note": "周期误差超出证书允许误差"},
+    "项目名称": "5 周期测量误差(Period Measurement Error)",
+    "数据明细": {"通道 (Channel)": "CH1", "标准值 (Reference)": "10.000000 μs", "指示值 (Indicated)": "9.999900 μs", "误差 (Error)": "-0.100 ns", "允许误差 (Limit)": "±0.020 ns", "U (k=2)": "0.001 ns"},
+    "__normalized_fields": {"point_value": "CH1", "reference_value": "10.000000 μs", "measure_value": "9.999900 μs", "error_value": "-0.100 ns", "limit_value": "±0.020 ns", "cert_u": "0.001 ns"},
+    "__parameter_contract": {"semantic_target": "period_accuracy", "semantic_subtype": "counter_period_measurement", "unit_family": "time", "condition_axis": "period_band", "condition_value": "10.000000 μs", "reference_value": "10.000000 μs", "measure_value": "9.999900 μs", "error_value": "-0.100 ns", "limit_value": "±0.020 ns", "cert_u": "0.001 ns"}
+  },
+  {
+    "__expected": {"intent": "review", "semantic_target": "period_accuracy", "note": "存在非零周期误差但缺少证书允许误差"},
+    "项目名称": "5 周期测量误差(Period Measurement Error)",
+    "数据明细": {"通道 (Channel)": "CH1", "标准值 (Reference)": "10.000000 μs", "指示值 (Indicated)": "9.999998 μs", "误差 (Error)": "-0.002 ns", "U (k=2)": "0.001 ns"},
+    "__normalized_fields": {"point_value": "CH1", "reference_value": "10.000000 μs", "measure_value": "9.999998 μs", "error_value": "-0.002 ns", "cert_u": "0.001 ns"},
+    "__parameter_contract": {"semantic_target": "period_accuracy", "semantic_subtype": "counter_period_measurement", "unit_family": "time", "condition_axis": "period_band", "condition_value": "10.000000 μs", "reference_value": "10.000000 μs", "measure_value": "9.999998 μs", "error_value": "-0.002 ns", "cert_u": "0.001 ns"}
   }
 ]

@@ -22,7 +22,14 @@ from ..knowledge.semantic import (
     _extract_frequency_hz_from_text,
 )
 from ..knowledge.rules import SEMANTIC_TARGET_WHITELIST
-from ..rule_sets import ParameterRuleContext
+from ..rule_sets import (
+    CNAS_SCOPE_EXCLUSION_MARK,
+    CNAS_SCOPE_EXCLUSION_REASON,
+    CNAS_SCOPE_EXCLUSION_RULE_ID,
+    ParameterRuleContext,
+    is_cnas_scope_excluded_parameter,
+)
+from ..rule_sets.adapters import resolve_instrument_parameter_adapter
 from ..foundation.param_access import _get_parameter_contract, _get_parser_meta
 from ..parsing.param_fields import (
     _extract_param_condition_text,
@@ -36,9 +43,6 @@ from ..parsing.param_fields import (
 from ..rule_sets.reference_oscillator_rules import (
     _is_structured_flat_reference_oscillator_param,
     _is_reference_frequency_param,
-)
-from ..rule_sets.input_sensitivity_rules import (
-    _resolve_input_sensitivity_business_override,
 )
 from ..knowledge.kb_adapter import (
     _candidate_matches_frequency_point,
@@ -203,6 +207,17 @@ def _build_error_rows_for_params(
 ) -> List[ParamCheckRow]:
     rows: List[ParamCheckRow] = []
     for row_index, param in enumerate(params, 1):
+        if is_cnas_scope_excluded_parameter(param):
+            rows.append(
+                _build_cnas_scope_excluded_pass_row(
+                    param,
+                    basis_code=basis_code,
+                    batch_label=batch_label,
+                    batch_index=batch_index,
+                    row_index=row_index,
+                )
+            )
+            continue
         param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
         condition_text = _extract_param_condition_text(param) or "N/A"
@@ -261,6 +276,17 @@ def _build_review_rows_for_params(
 ) -> List[ParamCheckRow]:
     rows: List[ParamCheckRow] = []
     for row_index, param in enumerate(params, 1):
+        if is_cnas_scope_excluded_parameter(param):
+            rows.append(
+                _build_cnas_scope_excluded_pass_row(
+                    param,
+                    basis_code=basis_code,
+                    batch_label=batch_label,
+                    batch_index=batch_index,
+                    row_index=row_index,
+                )
+            )
+            continue
         param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
         condition_text = _extract_param_condition_text(param) or "N/A"
@@ -310,6 +336,162 @@ def _build_review_rows_for_params(
     return rows
 
 
+def _build_cnas_scope_excluded_pass_row(
+    param: Dict[str, Any],
+    *,
+    basis_code: str,
+    batch_label: str,
+    batch_index: int,
+    row_index: int,
+) -> ParamCheckRow:
+    """Build the universal PASS row for a name ending in ``▽``."""
+
+    param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
+    point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+    condition_text = _extract_param_condition_text(param) or "N/A"
+    measure_val = _extract_param_measure_value(param)
+    error_val = _extract_param_error_value(param)
+    cert_u = _extract_param_cert_u(param)
+    match_value = _coerce_text(measure_val, "N/A") or "N/A"
+    row_dict = _build_table_row_dict(
+        point_value=point_value,
+        param_name=param_name,
+        condition_text=condition_text,
+        kb_code="不适用",
+        kb_item="不适用",
+        match_value=match_value,
+        range_text="不适用",
+        cert_error=_coerce_text(error_val, "N/A") or "N/A",
+        limit_text="不适用",
+        cert_u=cert_u or "N/A",
+        kb_u="不适用",
+        status="PASS",
+        reason=CNAS_SCOPE_EXCLUSION_REASON,
+    )
+    row_dict.update(
+        {
+            "special_rule_id": CNAS_SCOPE_EXCLUSION_RULE_ID,
+            "special_rule_marker": CNAS_SCOPE_EXCLUSION_MARK,
+            "comparison_skipped": ["range", "error", "uncertainty"],
+        }
+    )
+    point_key = _build_point_key(
+        param=param,
+        param_name=param_name,
+        match_value=match_value,
+        point_value=point_value,
+        measure_value=measure_val,
+    )
+    evaluation_record = _build_evaluation_record(
+        basis_code=basis_code,
+        batch_label=batch_label,
+        batch_index=batch_index,
+        row_index=row_index,
+        cert_index=int(param.get("__cert_index", row_index) or row_index),
+        param_name=param_name,
+        point_key=point_key,
+        match_value=match_value,
+        point_value=point_value,
+        status="PASS",
+        reason=CNAS_SCOPE_EXCLUSION_REASON,
+        anomaly_flags=(),
+        display_fields=row_dict,
+    )
+    return _record_to_param_check_row(evaluation_record)
+
+
+def _build_profile_direct_decision_row(
+    param: Dict[str, Any],
+    decision: Dict[str, Any],
+    *,
+    basis_code: str,
+    batch_label: str,
+    batch_index: int,
+    row_index: int,
+) -> ParamCheckRow:
+    """Build a row for a profile-owned rule that bypasses KB comparisons."""
+
+    param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
+    point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+    condition_text = _extract_param_condition_text(param) or "N/A"
+    measure_val = _extract_param_measure_value(param)
+    match_value = _coerce_text(measure_val, "N/A") or "N/A"
+    status = _coerce_text(decision.get("status"), "REVIEW").upper() or "REVIEW"
+    reason = _coerce_text(decision.get("reason"), "专属规则未给出说明")
+    contract = _get_parameter_contract(param)
+
+    row_dict = _build_table_row_dict(
+        point_value=point_value,
+        param_name=param_name,
+        condition_text=condition_text,
+        kb_code="不适用",
+        kb_item="输入灵敏度数据质量检查",
+        match_value=match_value,
+        range_text="不适用",
+        cert_error="不适用",
+        limit_text="不适用",
+        cert_u="不适用",
+        kb_u="不适用",
+        status=status,
+        reason=reason,
+    )
+    row_dict.update(
+        {
+            "special_rule_id": _coerce_text(decision.get("rule_id")),
+            "comparison_skipped": list(
+                decision.get("comparison_skipped")
+                or ["range", "error", "uncertainty"]
+            ),
+            "data_quality_checked_fields": dict(decision.get("checked_fields") or {}),
+        }
+    )
+    point_key = _build_point_key(
+        param=param,
+        param_name=param_name,
+        match_value=match_value,
+        point_value=point_value,
+        measure_value=measure_val,
+    )
+    evaluation_record = _build_evaluation_record(
+        basis_code=basis_code,
+        batch_label=batch_label,
+        batch_index=batch_index,
+        row_index=row_index,
+        cert_index=int(param.get("__cert_index", row_index) or row_index),
+        param_name=param_name,
+        point_key=point_key,
+        match_value=match_value,
+        point_value=point_value,
+        status=status,
+        reason=reason,
+        semantic_target=_coerce_text(contract.get("semantic_target")),
+        semantic_subtype=_coerce_text(contract.get("semantic_subtype")),
+        anomaly_flags=tuple(decision.get("anomaly_flags") or ()),
+        display_fields=row_dict,
+    )
+    return _record_to_param_check_row(evaluation_record)
+
+
+def _build_cnas_scope_excluded_pass_rows(
+    params: List[Dict[str, Any]],
+    *,
+    basis_code: str,
+    batch_label: str = "Batch 0",
+    batch_index: int = 0,
+) -> List[ParamCheckRow]:
+    return [
+        _build_cnas_scope_excluded_pass_row(
+            param,
+            basis_code=basis_code,
+            batch_label=batch_label,
+            batch_index=batch_index,
+            row_index=row_index,
+        )
+        for row_index, param in enumerate(params, 1)
+        if is_cnas_scope_excluded_parameter(param)
+    ]
+
+
 REVIEW_REASON_LABELS = {
     "kb_coverage_gap": "KB覆盖缺口",
     "source_field_gap": "源字段缺口",
@@ -320,7 +502,24 @@ REVIEW_REASON_LABELS = {
 
 def _build_merged_reason(rows: List[ParamCheckRow], final_status: str, final_rationale: str) -> str:
     basis_states = ", ".join(f"{row.basis_code}:{row.status}" for row in rows)
+    if len(rows) == 1:
+        row = rows[0]
+        lines = [f"`最终结论` {row.basis_code}:{final_status}"]
+        detail = _coerce_text(row.reason)
+        if detail:
+            lines.append(f"`三项比较` {detail}")
+        return _format_explanation_block(lines)
+
     lines = [f"`归并结论` {final_rationale}", f"`依据状态` {basis_states}"]
+
+    if final_status == "PASS":
+        pass_notes = [
+            f"{row.basis_code}:{_coerce_text(row.reason)}"
+            for row in rows
+            if _coerce_text(row.status).upper() == "PASS" and _coerce_text(row.reason)
+        ]
+        if pass_notes:
+            lines.append("`PASS比较明细` " + "；".join(pass_notes))
 
     if final_status == "REVIEW":
         review_notes: List[str] = []
@@ -364,8 +563,16 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
     for point_key, point_rows in grouped.items():
         ordered_rows = sorted(point_rows, key=lambda item: (item.cert_index, item.basis_code, item.batch_index, item.row_index))
         statuses = {row.status for row in ordered_rows}
+        scope_excluded_rows = [
+            row
+            for row in ordered_rows
+            if row.raw_row.get("special_rule_id") == CNAS_SCOPE_EXCLUSION_RULE_ID
+        ]
 
-        if "PASS" in statuses:
+        if scope_excluded_rows:
+            final_status = "PASS"
+            final_rationale = CNAS_SCOPE_EXCLUSION_REASON
+        elif "PASS" in statuses:
             final_status = "PASS"
             final_rationale = "至少一个依据判定为 PASS，因此最终按 PASS 归并"
         elif "FAIL" in statuses and all(
@@ -398,8 +605,16 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
             final_status = "REVIEW"
             final_rationale = "依据结果存在混合异常，无法证明全 FAIL 或明确 PASS，按 REVIEW 兜底"
 
-        representative = _select_representative_row(ordered_rows, final_status)
-        merged_reason = _build_merged_reason(ordered_rows, final_status, final_rationale)
+        representative = (
+            scope_excluded_rows[0]
+            if scope_excluded_rows
+            else _select_representative_row(ordered_rows, final_status)
+        )
+        merged_reason = (
+            CNAS_SCOPE_EXCLUSION_REASON
+            if scope_excluded_rows
+            else _build_merged_reason(ordered_rows, final_status, final_rationale)
+        )
         merged_row_dict = dict(representative.raw_row)
         merged_row_dict["判定"] = final_status
         merged_row_dict["说明"] = merged_reason
@@ -740,8 +955,29 @@ def run_agentic_batch(
         if rule_context is not None
         else SEMANTIC_TARGET_WHITELIST
     )
+    instrument_adapter = resolve_instrument_parameter_adapter(rule_context, criterion)
+    # Adapter hooks only prepare matching evidence.  The shared range, error,
+    # uncertainty validators and final status aggregation remain unchanged.
+    kb_items = instrument_adapter.adapt_kb_entries(kb_items)
+    effective_batch_params = instrument_adapter.prepare_parameters(batch_params)
 
-    for idx, param in enumerate(batch_params, 1):
+    for idx, source_param in enumerate(effective_batch_params, 1):
+        # 证书项目名称末尾的 ▽ 明确表示该项目不在 CNAS 认可范围内。
+        # 这是所有仪器共用的最高优先级规则：在任何 profile 适配、KB 选择、
+        # LLM 规划以及范围/误差/不确定度比较之前直接生成 PASS 结果。
+        if is_cnas_scope_excluded_parameter(source_param):
+            row = _build_cnas_scope_excluded_pass_row(
+                source_param,
+                basis_code=criterion,
+                batch_label=f"Batch {batch_index}",
+                batch_index=batch_index,
+                row_index=idx,
+            )
+            rows.append(row)
+            report.add_section(_row_to_markdown_line(idx, row))
+            continue
+
+        param = instrument_adapter.adapt_parameter(source_param, rule_context)
         param_name = param.get("param_name", "unknown")
         point_text = str(param)
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
@@ -749,7 +985,25 @@ def run_agentic_batch(
         measure_val = _extract_param_measure_value(param)
         reference_val = _extract_param_reference_value(param)
         error_val = _extract_param_error_value(param)
+        error_val = instrument_adapter.resolve_error_probe(param, error_val)
         cert_u = _extract_param_cert_u(param)
+
+        # Exact profile subtypes may define a data-quality decision that must
+        # run before KB selection and before the shared three-comparator path.
+        direct_decision = instrument_adapter.resolve_direct_decision(param)
+        if direct_decision is not None:
+            row = _build_profile_direct_decision_row(
+                param,
+                direct_decision,
+                basis_code=criterion,
+                batch_label=f"Batch {batch_index}",
+                batch_index=batch_index,
+                row_index=idx,
+            )
+            rows.append(row)
+            report.add_section(_row_to_markdown_line(idx, row))
+            continue
+
         # 语义层不再依赖自由文本抢 token，结构化数值优先。
         selection_context = " ".join(
             part
@@ -818,6 +1072,12 @@ def run_agentic_batch(
         selection_result = planner_execution.selection_result
         selected_candidate = planner_execution.selected_candidate
         selected_kb = planner_execution.selected_kb
+        if not instrument_adapter.candidate_is_compatible(param, selected_kb):
+            # A frequency in an input-sensitivity row is a condition, not the
+            # measured quantity.  Likewise, ordinary frequency/period rows
+            # must not drift to crystal-frequency/time-interval capabilities.
+            selected_candidate = None
+            selected_kb = None
         active_selection_context = planner_execution.selection_context or selection_context
         planner_note = planner_execution.note
         if planner_execution.trace:
@@ -852,48 +1112,7 @@ def run_agentic_batch(
                 )
                 selected_candidate = None
 
-        input_sensitivity_override = _resolve_input_sensitivity_business_override(
-            param_name=param_name,
-            selection_result=selection_result,
-            measure_val=measure_val or condition_text or point_text,
-            cert_u=cert_u,
-            error_val=error_val,
-            limit_val=_extract_param_limit_value(param),
-        )
-
-        if input_sensitivity_override is not None:
-            override_status, override_reason = input_sensitivity_override
-            notes = []
-            cert_point = getattr(selection_result, "cert_point", None) if selection_result is not None else None
-            if cert_point is not None:
-                notes.append(f"`semantic_target` {getattr(cert_point, 'semantic_target', 'unknown') or 'unknown'}")
-                notes.append(f"`axis_family` {getattr(cert_point, 'axis_family', 'N/A') or 'N/A'}")
-                notes.append(
-                    "`axis_value` "
-                    + _format_normalized_axis_value(
-                        getattr(cert_point, "axis_value", None),
-                        getattr(cert_point, "axis_family", None),
-                    )
-                )
-            notes.append(f"`业务规则` {override_reason}")
-            if planner_note:
-                notes.append(planner_note)
-            row_dict = _build_table_row_dict(
-                point_value=point_value,
-                param_name=param_name,
-                condition_text=condition_text,
-                kb_code="无",
-                kb_item="N/A",
-                match_value=_coerce_text(measure_val or condition_text, "N/A") or "N/A",
-                range_text="N/A",
-                cert_error=_coerce_text(error_val, "N/A") or "N/A",
-                limit_text=_extract_param_limit_value(param) or "N/A",
-                cert_u=cert_u or "N/A",
-                kb_u="N/A",
-                status=override_status,
-                reason=_format_explanation_block(notes),
-            )
-        elif selected_kb:
+        if selected_kb:
             evaluation = _evaluate_selected_kb_results(
                 selection_result=selection_result,
                 selected_candidate=selected_candidate,
@@ -1020,6 +1239,19 @@ def run_agentic_batch(
             ]
 
             match_value = _resolve_match_display_value(selected_kb, measure_val, range_probe_value) or "N/A"
+            cert_error_display = _coerce_text(error_val, "N/A") or "N/A"
+            match_value = (
+                instrument_adapter.resolve_report_match_value(param, match_value)
+                or "N/A"
+            )
+            cert_error_display = (
+                instrument_adapter.resolve_report_cert_error(
+                    param,
+                    error_result,
+                    cert_error_display,
+                )
+                or "N/A"
+            )
             explanation = _format_reason_summary(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
@@ -1029,7 +1261,7 @@ def run_agentic_batch(
                 kb_item=kb_measured,
                 match_value=match_value,
                 range_text=kb_range,
-                cert_error=_coerce_text(error_val, "N/A") or "N/A",
+                cert_error=cert_error_display,
                 limit_text=display_limit,
                 cert_u=cert_u or "N/A",
                 kb_u=kb_u,
@@ -1103,6 +1335,12 @@ def run_agentic_batch(
                     review_reason = _format_reason_summary(reason_parts)
             except Exception:
                 pass
+            # Known profile coverage gaps should not be presented as a generic
+            # parser/unit problem merely because no KB candidate exists.
+            review_reason = (
+                instrument_adapter.resolve_uncovered_reason(param)
+                or review_reason
+            )
             anomaly_flags.append("kb_missing")
             row_dict = _build_table_row_dict(
                 point_value=point_value,

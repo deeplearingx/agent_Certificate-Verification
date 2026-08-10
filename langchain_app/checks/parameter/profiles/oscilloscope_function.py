@@ -43,22 +43,34 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
         profile_id="scope_function.function_generator",
         display_name="函数/任意波形发生器",
         family="scope_function",
-        instrument_aliases=("函数", "函数发生器", "任意波形", "function generator"),
+        instrument_aliases=(
+                "函数发生器",
+                "函数信号发生器",
+                "任意波形发生器",
+                "任意函数发生器",
+                "function generator",
+                "arbitrary waveform generator",
+            ),
         criterion_aliases=("JJG840", "JJG 840"),
         pdf_category_aliases=("函数",),
         semantic_targets=(
             "frequency_accuracy",   # 输出频率（±对称限，通用误差判定）
             "period_accuracy",
-            "power_accuracy",       # 正弦/方波/三角/斜波 输出幅度、幅度平坦度（Vp-p，通用误差判定）
+            "power_accuracy",       # 正弦/方波/三角/斜波输出幅度（Vp-p，通用误差判定）
+            "amplitude_flatness",   # 频率响应相对变化（dB），不再作为线性幅度核验
+            "duty_cycle",           # 脉冲占空比（%），不再作为周期准确度核验
             # 函数发生器单边限目标：方波上升时间 ≤上限（复用 rise_time）、过冲 <上限。
             "rise_time",
             "overshoot",
         ),
         special_policies={
-            "gap": "占空比/失真/对称度等后续可继续按 scope_function 族范式新增；"
-                   "rise_time(方波上升时间)/overshoot 已接入单边限判定，幅度走通用 power_accuracy。",
+            "gap": "失真/对称度等后续可继续按 scope_function 族范式新增；"
+                   "幅度平坦度和占空比已使用独立语义，rise_time/overshoot 已接入。",
         },
-        verification_notes=("JJG 840-2015 函数发生器：频率/幅度走通用误差，rise_time/overshoot 走族单边限判定。",),
+        verification_notes=(
+            "JJG 840-2015 函数发生器：频率/幅度走通用误差；"
+            "幅度平坦度、占空比独立路由；rise_time/overshoot 走族单边限判定。",
+        ),
         priority=65,
     ),
 )
