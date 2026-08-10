@@ -13,7 +13,7 @@ import pytest
 from langchain_app.checks.parameter.profiles.registry import PROFILE_REGISTRY
 from langchain_app.checks.parameter.rule_sets.router import _FAMILY_BUILDERS
 
-FIXTURE_ROOT = Path(__file__).parent / "fixtures" / "parameter"
+FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "parameter"
 VALID_INTENTS = {"pass", "fail", "review"}
 
 

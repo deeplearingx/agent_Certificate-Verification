@@ -364,6 +364,73 @@ class MetaFallbackDecision(BaseModel):
     reason: str = ""
 
 
+_COVER_META_ALLOWED_FIELDS = frozenset(
+    {
+        *META_FALLBACK_FIELDS,
+        "证书编号",
+        "结论",
+        "校准人",
+        "核验人",
+        "签发人",
+    }
+)
+
+
+def _apply_cover_meta(
+    meta: Dict[str, Any],
+    cover_meta: Optional[dict[str, Any]],
+) -> tuple[Dict[str, Any], Dict[str, Any], set[str]]:
+    """Merge high-confidence, geometry-bound PDF cover fields into metadata."""
+    if not isinstance(meta, dict) or not isinstance(cover_meta, dict):
+        return meta, {}, set()
+    raw_fields = cover_meta.get("fields")
+    if not isinstance(raw_fields, dict):
+        return meta, {}, set()
+
+    merged = dict(meta)
+    protected_fields: set[str] = set()
+    applied_fields: list[str] = []
+    confirmed_fields: list[str] = []
+    conflicts: dict[str, dict[str, str]] = {}
+    evidence_fields: dict[str, dict[str, Any]] = {}
+    for field, raw_evidence in raw_fields.items():
+        if field not in _COVER_META_ALLOWED_FIELDS or not isinstance(raw_evidence, dict):
+            continue
+        value = str(raw_evidence.get("value") or "").strip()
+        try:
+            confidence = float(raw_evidence.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if not value or confidence < 0.95:
+            continue
+        current = str(merged.get(field) or "").strip()
+        if current == value:
+            confirmed_fields.append(field)
+        else:
+            if current:
+                conflicts[field] = {"markdown": current, "pdf_text": value}
+            merged[field] = value
+            applied_fields.append(field)
+        protected_fields.add(field)
+        evidence_fields[field] = dict(raw_evidence)
+
+    warnings = [str(item) for item in (cover_meta.get("warnings") or []) if str(item).strip()]
+    if not protected_fields and not warnings:
+        return meta, {}, set()
+    debug_meta: dict[str, Any] = {
+        "cover_meta_backend": str(cover_meta.get("backend") or ""),
+        "cover_meta_parser_version": int(cover_meta.get("parser_version") or 0),
+        "cover_meta_applied_fields": sorted(applied_fields),
+        "cover_meta_confirmed_fields": sorted(confirmed_fields),
+        "cover_meta_evidence": evidence_fields,
+    }
+    if conflicts:
+        debug_meta["cover_meta_conflicts"] = conflicts
+    if warnings:
+        debug_meta["cover_meta_warnings"] = warnings
+    return merged, debug_meta, protected_fields
+
+
 def _build_parser_fallback_slot_context(details: dict[str, Any]) -> dict[str, Any]:
     slots: list[dict[str, Any]] = []
     slot_to_header: dict[int, str] = {}
@@ -1522,6 +1589,8 @@ def _is_header_noise_line(line: str) -> bool:
         return True
     if text.startswith("中国认可国际互认校准"):
         return True
+    if text.startswith("按校准结果使用") or text.lower().startswith("calibrated"):
+        return True
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
         return False
     if text.startswith("证书编号") or text.startswith("Certificate No"):
@@ -1825,6 +1894,8 @@ def _apply_llm_meta_repair(
     text: str,
     meta: Dict[str, Any],
     decision: Optional[MetaFallbackDecision],
+    *,
+    protected_fields: Optional[set[str]] = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     if decision is None or not isinstance(meta, dict):
         return meta, {}
@@ -1832,6 +1903,7 @@ def _apply_llm_meta_repair(
     if str(getattr(decision, "action", "") or "").strip().lower() != "suggest":
         return meta, {}
 
+    protected_fields = set(protected_fields or set())
     slot_context = _build_meta_fallback_slot_context(text)
     slot_to_line = dict(slot_context.get("slot_to_line") or {})
     repaired_meta = dict(meta)
@@ -1845,6 +1917,8 @@ def _apply_llm_meta_repair(
     for field, slot in dict(getattr(decision, "field_slots", {}) or {}).items():
         if field not in META_FALLBACK_FIELDS:
             continue
+        if field in protected_fields:
+            continue
         line = slot_to_line.get(int(slot))
         if not line:
             continue
@@ -1855,6 +1929,8 @@ def _apply_llm_meta_repair(
         applied_slots[field] = int(slot)
 
     for field in META_FALLBACK_FIELDS:
+        if field in protected_fields:
+            continue
         if field in applied_slots:
             continue
         current_value = str(repaired_meta.get(field) or "").strip()
@@ -1884,14 +1960,21 @@ def _extract_meta_with_llm(
     text: str,
     *,
     llm_client: Any = None,
+    cover_meta: Optional[dict[str, Any]] = None,
 ) -> tuple[Dict[str, Any], Dict[str, Any]]:
     meta = extract_meta_generic(text)
+    meta, cover_debug, protected_fields = _apply_cover_meta(meta, cover_meta)
     if llm_client is None or not _meta_needs_llm_fallback(text, meta):
-        return meta, {}
+        return meta, cover_debug
 
     decision = _request_llm_meta_repair(text, meta, llm_client)
-    repaired_meta, debug_meta = _apply_llm_meta_repair(text, meta, decision)
-    return repaired_meta, debug_meta
+    repaired_meta, debug_meta = _apply_llm_meta_repair(
+        text,
+        meta,
+        decision,
+        protected_fields=protected_fields,
+    )
+    return repaired_meta, {**cover_debug, **debug_meta}
 
 
 def extract_meta_from_header_layout(text: str, meta: Dict[str, Any]) -> None:
@@ -1907,6 +1990,11 @@ def extract_meta_from_header_layout(text: str, meta: Dict[str, Any]) -> None:
             inline_value, nested_segments = _split_inline_meta_segments(field, line)
             if not inline_value:
                 inline_value = _extract_header_inline_value(field, line)
+            # A conclusion/signature section terminates the pending device
+            # metadata queue.  Otherwise a value printed below "结论" can be
+            # incorrectly assigned to an earlier empty instrument field.
+            if field in {"校准人", "核验人", "签发人"}:
+                pending_fields.clear()
             if field in _HEADER_META_QUEUE_FIELDS and _meta_value_is_valid_for_field(field, inline_value):
                 _assign_header_meta_value(meta, field, inline_value)
                 for nested_field, nested_value in nested_segments:
@@ -4129,9 +4217,17 @@ def _classify_table_row(row: list[str], headers: list[str]) -> str:
     return "data"
 
 
-def _phase1_build_document_context(md_text: str, llm_client: Any = None) -> DocumentParseContext:
+def _phase1_build_document_context(
+    md_text: str,
+    llm_client: Any = None,
+    cover_meta: Optional[dict[str, Any]] = None,
+) -> DocumentParseContext:
     blocks = split_md_to_blocks(md_text)
-    final_meta, meta_debug = _extract_meta_with_llm(md_text, llm_client=llm_client)
+    final_meta, meta_debug = _extract_meta_with_llm(
+        md_text,
+        llm_client=llm_client,
+        cover_meta=cover_meta,
+    )
     return DocumentParseContext(
         md_text=md_text,
         blocks=blocks,
@@ -4544,7 +4640,9 @@ def parse_md_to_json(
     md_path: str,
     out_dir: Optional[Path] = None,
     *,
+    source_pdf_path: Optional[Path] = None,
     llm_client: Any = None,
+    cover_meta: Optional[dict[str, Any]] = None,
     progress_callback: Optional[ParserProgressCallback] = None,
 ) -> dict:
     """解析MD文件为JSON"""
@@ -4553,7 +4651,11 @@ def parse_md_to_json(
     md_text = _repair_markdown_mojibake(md_text)
     if progress_callback is not None:
         progress_callback("meta_extract_start", 0, 1, "头部信息解析")
-    context = _phase1_build_document_context(md_text, llm_client=llm_client)
+    context = _phase1_build_document_context(
+        md_text,
+        llm_client=llm_client,
+        cover_meta=cover_meta,
+    )
     if progress_callback is not None:
         meta_message = "头部字段 LLM 修补完成" if context.meta_debug.get("meta_llm_fallback_applied") else "头部信息解析完成"
         progress_callback("meta_extract_done", 1, 1, meta_message)

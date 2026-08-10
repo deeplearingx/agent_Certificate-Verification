@@ -32,7 +32,7 @@ from langchain_app.core.llm_client import LLMInvocationError, describe_llm_excep
 from langchain_app.utils import AppConfig
 
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 FIXTURE_ROOT = REPO_ROOT / "tests" / "fixtures" / "parameter"
 
 

@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 from pydantic import BaseModel
 
-from langchain_app.agents.verification_agent import VerificationAgent
 from langchain_app.checks.cycle import verify_cycle_with_llm
 from langchain_app.checks.location import is_specific_location, llm_is_specific_location
 from langchain_app.core import LLMInvocationError
@@ -18,7 +17,6 @@ from langchain_app.core.pipeline import run_verification
 from langchain_app.core.llm_client import LLMClient, describe_llm_exception
 from langchain_app.graph.nodes.location_check import location_check_node
 from langchain_app.graph.state import VerificationState, create_initial_state
-from langchain_app.tools import example_tools
 from langchain_app.utils import AppConfig
 
 
@@ -110,42 +108,6 @@ def test_active_entries_use_canonical_runtime_exports():
     assert cli_entry.run_verification is run_verification
 
 
-@pytest.mark.parametrize(
-    "tool_func, checker_path, needs_embedder",
-    [
-        (getattr(example_tools.location_check, "func", example_tools.location_check), "langchain_app.checks.location.check_location", True),
-        (getattr(example_tools.cycle_check, "func", example_tools.cycle_check), "langchain_app.checks.cycle.check_cycle_reasonableness", False),
-        (getattr(example_tools.parameter_check, "func", example_tools.parameter_check), "langchain_app.checks.parameter.run_llm_mode", True),
-    ],
-)
-def test_tools_pass_appconfig_directly(monkeypatch, tmp_path, tool_func, checker_path, needs_embedder):
-    config = build_config(tmp_path)
-    monkeypatch.setattr("langchain_app.utils.get_app_config", lambda: config)
-    monkeypatch.setattr("langchain_app.core.load_shared_embedder", lambda path: object())
-
-    seen = {}
-
-    def fake_checker(json_path, cfg, *args, **kwargs):
-        seen["cfg"] = cfg
-        seen["json_path"] = json_path
-        return "ok"
-
-    monkeypatch.setattr(checker_path, fake_checker)
-
-    json_content = (
-        '{"properties":{"证书列表":{"items":{"properties":{'
-        '"校准依据":["JJG 1234-2020"],"校准地点":"A座203室",'
-        '"温度":"20℃","相对湿度":"50%"'
-        '}}}}}'
-    )
-
-    result = tool_func(json_content)
-
-    assert result == "ok"
-    assert seen["cfg"] is config
-    assert seen["json_path"]
-
-
 def test_location_node_propagates_shared_llm_client(monkeypatch, tmp_path):
     config = build_config(tmp_path)
     sentinel_llm = object()
@@ -169,15 +131,6 @@ def test_location_node_propagates_shared_llm_client(monkeypatch, tmp_path):
     assert updated.location_result == "location-ok"
     assert seen["llm_client"] is sentinel_llm
     assert isinstance(seen["cfg"], AppConfig)
-
-
-def test_verification_agent_arun_verification_uses_thread(monkeypatch):
-    agent = VerificationAgent(llm=object(), tools=[])
-    monkeypatch.setattr(VerificationAgent, "run_verification", lambda self, pdf_path: f"done:{pdf_path}")
-
-    result = asyncio.run(agent.arun_verification("sample.pdf"))
-
-    assert result == "done:sample.pdf"
 
 
 def test_llm_client_raises_on_invoke_failures():

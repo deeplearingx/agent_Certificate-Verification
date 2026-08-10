@@ -51,8 +51,17 @@ def test_parse_json_node_passes_shared_llm_client_to_md_parser(tmp_path, monkeyp
     md_path = config.local_md_dir / "sample.md"
     md_path.write_text("# sample\n中国认可国际互认校准 CALIBRATION CNASL13344\n证书编号：TEST-001\n", encoding="utf-8")
 
-    def fake_parse_md_to_json(md_path_arg, out_dir_arg, *, llm_client=None, allow_llm_fallback=False, hooks=None):
+    def fake_parse_md_to_json(
+        md_path_arg,
+        out_dir_arg,
+        *,
+        source_pdf_path=None,
+        llm_client=None,
+        allow_llm_fallback=False,
+        hooks=None,
+    ):
         seen["calls"] = seen.get("calls", 0) + 1
+        seen["source_pdf_path"] = source_pdf_path
         seen["llm_client"] = llm_client
         seen["allow_llm_fallback"] = allow_llm_fallback
         seen["hooks"] = hooks
@@ -96,6 +105,7 @@ def test_parse_json_node_passes_shared_llm_client_to_md_parser(tmp_path, monkeyp
     assert seen["llm_client"] is sentinel_llm
     assert seen["allow_llm_fallback"] is True
     assert seen["hooks"] is not None
+    assert seen["source_pdf_path"] == pdf_path
     payload = json.loads(Path(updated.json_path).read_text(encoding="utf-8"))
     assert payload[JSON_PARSE_PROVENANCE_KEY]["source_md"]["name"] == "sample.md"
     assert payload[JSON_PARSE_PROVENANCE_KEY]["parser_config"]["llm_fallback_active"] is True

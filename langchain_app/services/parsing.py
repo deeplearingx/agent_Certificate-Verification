@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from langchain_app.checks.parameter.foundation.contracts import parameter_contract_schema_version
 from langchain_app.core.embedding_loader import configure_torch_cuda_allocator
 from langchain_app.services.field_normalizer import normalize_certificate_json_file
+from langchain_app.services.certificate_cover_meta import extract_certificate_cover_meta
 from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signature
 from langchain_app.services.mineru_caption_repair import (
     table_caption_boundary_repair_config,
@@ -598,6 +599,7 @@ def _extract_pdf_header_text_with_mineru_probe(
                 lmdeploy_backend="pytorch",
                 start_page_id=0,
                 end_page_id=0,
+                hooks=hooks,
             )
             md_path = _collect_single_md_file(tmp_out_dir)
             if md_path is None:
@@ -634,6 +636,85 @@ def _mineru_internal_engine_error_count(log_text: str) -> int:
     return sum(lowered.count(pattern) for pattern in _MINERU_INTERNAL_ENGINE_ERROR_PATTERNS)
 
 
+_MINERU_WINDOW_RE = re.compile(
+    r"window\s+(\d+)\s*/\s*(\d+)\s*:\s*pages\s+(\d+)-(\d+)/(\d+)",
+    re.IGNORECASE,
+)
+_MINERU_STEP_PROGRESS_START = 6
+_MINERU_STEP_PROGRESS_END = 9
+
+
+class _MineruProgressFeed:
+    """Translate MinerU window logs into optional UI progress callbacks."""
+
+    def __init__(self, hooks=None):
+        self._hooks = hooks
+        self._buffer = ""
+
+    def feed(self, text: str) -> None:
+        if self._hooks is None:
+            return
+        self._buffer += str(text or "")
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            self._handle_line(line.strip())
+        if len(self._buffer) > 16384:
+            self._buffer = self._buffer[-16384:]
+
+    def flush(self) -> None:
+        if self._buffer and self._hooks is not None:
+            self._handle_line(self._buffer.strip())
+        self._buffer = ""
+
+    def _handle_line(self, line: str) -> None:
+        match = _MINERU_WINDOW_RE.search(line)
+        if not match:
+            return
+        current, total = int(match.group(1)), int(match.group(2))
+        if total <= 0:
+            return
+        page_start, page_end, page_total = map(int, match.groups()[2:])
+        ratio = min(current / total, 1.0)
+        progress = int(
+            _MINERU_STEP_PROGRESS_START
+            + (_MINERU_STEP_PROGRESS_END - _MINERU_STEP_PROGRESS_START) * ratio
+        )
+        self._emit("emit_progress", progress)
+        self._emit("emit_status", f"Processing [0/7]: PDF -> MD (MinerU {current}/{total} window)")
+        self._emit(
+            "emit_info",
+            f"MinerU 正在解析 PDF：窗口 {current}/{total}（第 {page_start}-{page_end}/{page_total} 页）",
+        )
+
+    def _emit(self, name: str, value) -> None:
+        handler = getattr(self._hooks, name, None) if self._hooks is not None else None
+        if handler is None:
+            return
+        try:
+            handler(value)
+        except Exception:
+            # Progress reporting must never change parser behavior.
+            pass
+
+
+class _MineruCapturingStream(io.TextIOBase):
+    def __init__(self, sink: io.StringIO, feed: _MineruProgressFeed):
+        self._sink = sink
+        self._feed = feed
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        self._sink.write(text)
+        self._feed.feed(text)
+        return len(text)
+
+    def flush(self) -> None:
+        self._sink.flush()
+        self._feed.flush()
+
+
 def _run_pdf_md_parse_with_capture(
     pdf_md_module,
     *,
@@ -642,11 +723,15 @@ def _run_pdf_md_parse_with_capture(
     lang: str,
     backend: str,
     method: str,
+    hooks=None,
     **kwargs,
 ) -> str:
     stdout_buffer = io.StringIO()
     stderr_buffer = io.StringIO()
-    with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
+    feed = _MineruProgressFeed(hooks=hooks)
+    stdout_stream = _MineruCapturingStream(stdout_buffer, feed)
+    stderr_stream = _MineruCapturingStream(stderr_buffer, feed)
+    with contextlib.redirect_stdout(stdout_stream), contextlib.redirect_stderr(stderr_stream):
         pdf_md_module.parse_doc_md_only(
             path_list=path_list,
             output_dir=output_dir,
@@ -655,6 +740,7 @@ def _run_pdf_md_parse_with_capture(
             method=method,
             **kwargs,
         )
+    feed.flush()
     return stdout_buffer.getvalue() + "\n" + stderr_buffer.getvalue()
 
 
@@ -698,6 +784,7 @@ def _rerun_hybrid_per_page(
             lmdeploy_backend="pytorch",
             start_page_id=page_index,
             end_page_id=page_index,
+            hooks=hooks,
             debug_output_dir=(
                 str(
                     debug_output_dir
@@ -859,6 +946,7 @@ def pdf_to_md_first_step(
                         if debug_output_dir is not None
                         else None
                     ),
+                    hooks=hooks,
                 )
             except Exception as exc:
                 if not _should_retry_pipeline_after_hybrid_error(exc):
@@ -890,6 +978,7 @@ def pdf_to_md_first_step(
                         if debug_output_dir is not None
                         else None
                     ),
+                    hooks=hooks,
                 )
             if _mineru_internal_engine_error_count(parse_log) > 0:
                 if hooks:
@@ -1112,6 +1201,7 @@ def parse_md_to_json(
     md_path: str,
     out_dir: Optional[Path] = None,
     *,
+    source_pdf_path: Optional[Path] = None,
     llm_client: Optional[object] = None,
     allow_llm_fallback: bool = False,
     hooks=None,
@@ -1124,10 +1214,15 @@ def parse_md_to_json(
     try:
         import md_parser_no_llm
 
+        cover_meta = None
+        if source_pdf_path is not None and Path(source_pdf_path).is_file():
+            cover_meta = extract_certificate_cover_meta(Path(source_pdf_path)).to_dict()
+
         result = md_parser_no_llm.parse_md_to_json(
             md_path=str(md_path_obj),
             out_dir=output_dir,
             llm_client=llm_client if allow_llm_fallback else None,
+            cover_meta=cover_meta,
             progress_callback=getattr(hooks, "parser_progress_callback", None) if hooks is not None else None,
         )
         if not result:

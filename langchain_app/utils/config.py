@@ -107,6 +107,9 @@ class AppConfig:
     local_json_dir: Path
     final_reports_dir: Path
     reports_dir: Path
+    # Optional CNAS PDF cover metadata/intermediate storage.  Keep a default
+    # so integrations constructing AppConfig directly remain compatible.
+    cnas_intermediate_dir: Optional[Path] = None
     parameter_planner_mode: str = "live"
     parameter_planner_confidence_threshold: float = 0.85
     parameter_planner_candidate_limit: int = 20
@@ -163,6 +166,9 @@ class AppConfig:
             local_pdf_dir=_env_path("LOCAL_PDF_DIR", root_dir / "local_pdf"),
             local_md_dir=_env_path("LOCAL_MD_DIR", root_dir / "local_md"),
             local_json_dir=_env_path("LOCAL_JSON_DIR", root_dir / "local_json"),
+            cnas_intermediate_dir=_env_path(
+                "CNAS_INTERMEDIATE_DIR", root_dir / "local_json" / "cnas"
+            ),
             final_reports_dir=_env_path("FINAL_REPORTS_DIR", root_dir / "final_reports"),
             reports_dir=_env_path("REPORTS_DIR", root_dir / "reports"),
             parameter_planner_mode=_env_str("PARAMETER_PLANNER_MODE", "live"),
@@ -230,6 +236,10 @@ class AppConfig:
             local_pdf_dir=_path(_get("LOCAL_PDF_DIR", _get("local_pdf_dir", root_dir / "local_pdf")), root_dir / "local_pdf"),
             local_md_dir=_path(_get("LOCAL_MD_DIR", _get("local_md_dir", root_dir / "local_md")), root_dir / "local_md"),
             local_json_dir=_path(_get("LOCAL_JSON_DIR", _get("local_json_dir", root_dir / "local_json")), root_dir / "local_json"),
+            cnas_intermediate_dir=_path(
+                _get("CNAS_INTERMEDIATE_DIR", _get("cnas_intermediate_dir", root_dir / "local_json" / "cnas")),
+                root_dir / "local_json" / "cnas",
+            ),
             final_reports_dir=_path(_get("FINAL_REPORTS_DIR", _get("final_reports_dir", root_dir / "final_reports")), root_dir / "final_reports"),
             reports_dir=_path(_get("REPORTS_DIR", _get("reports_dir", root_dir / "reports")), root_dir / "reports"),
             parameter_planner_mode=str(
@@ -311,6 +321,7 @@ class AppConfig:
             self.local_pdf_dir,
             self.local_md_dir,
             self.local_json_dir,
+            *([self.cnas_intermediate_dir] if self.cnas_intermediate_dir is not None else []),
             self.final_reports_dir,
             self.reports_dir,
         ]:
@@ -371,6 +382,11 @@ class AppConfig:
             LOCAL_PDF_DIR=str_path(self.local_pdf_dir),
             LOCAL_MD_DIR=str_path(self.local_md_dir),
             LOCAL_JSON_DIR=str_path(self.local_json_dir),
+            CNAS_INTERMEDIATE_DIR=(
+                str_path(self.cnas_intermediate_dir)
+                if self.cnas_intermediate_dir is not None
+                else ""
+            ),
             FINAL_REPORTS_DIR=str_path(self.final_reports_dir),
             PARAMETER_PLANNER_MODE=self.parameter_planner_mode,
             PARAMETER_PLANNER_CONFIDENCE_THRESHOLD=self.parameter_planner_confidence_threshold,

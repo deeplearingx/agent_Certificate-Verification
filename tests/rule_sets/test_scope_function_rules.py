@@ -81,6 +81,7 @@ def test_dispatch_bandwidth_pass():
 
 def test_dispatch_rise_time_fail():
     amb, rr = evaluate_range(_ctx(
+        param={"__parameter_contract": {"limit_value": "≤3.5 ns"}},
         selected_kb=_kb("rise_time"), measure_val="4.0 ns", kb_range="≤3.5",
     ))
     assert rr["status"] == "FAIL"
@@ -104,7 +105,13 @@ def test_dispatch_scope_target_but_symmetric_spec_falls_back():
 
 
 def test_scope_function_fixtures_cover_and_execute_all_three_statuses():
-    fixture_path = Path(__file__).parent / "fixtures" / "parameter" / "scope_function" / "param_rows.json"
+    fixture_path = (
+        Path(__file__).resolve().parents[1]
+        / "fixtures"
+        / "parameter"
+        / "scope_function"
+        / "param_rows.json"
+    )
     rows = json.loads(fixture_path.read_text(encoding="utf-8"))
     covered = {"frequency_bandwidth": set(), "rise_time": set()}
 
