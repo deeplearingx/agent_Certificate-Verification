@@ -22,10 +22,14 @@ import re
 from typing import Any, Dict, Iterable, List, Mapping, Optional
 
 from .common import ParameterRuleContext
+from .input_sensitivity_rules import _looks_like_garbled_text
 from ..foundation.param_access import _get_parameter_contract
 
 
 COUNTER_PROFILE_ID = "time_frequency.counter"
+COUNTER_INPUT_SENSITIVITY_RULE_ID = (
+    "time_frequency.counter.input_sensitivity_data_quality"
+)
 
 _NUMBER_PATTERN = re.compile(r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?")
 _ENGINEERING_UNIT_SCALES = {
@@ -575,6 +579,76 @@ def counter_candidate_is_compatible(param: Mapping[str, Any], selected_kb: Any) 
             token in candidate_text for token in ("时间间隔", "time interval")
         )
     return True
+
+
+def resolve_counter_direct_decision(param: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    """Return the counter-only data-quality decision for input sensitivity.
+
+    JJF 2196 certificate rows named ``输入灵敏度检查`` are result records,
+    not CNAS range/error/uncertainty comparison points.  For this exact
+    counter subtype, channel, test frequency and sensitivity are mandatory.
+    Readable complete data passes directly; missing or garbled evidence fails
+    the data-quality check.  The profile adapter calls this hook before KB
+    selection, so no ordinary frequency capability can be selected by mistake.
+    """
+
+    contract = _get_parameter_contract(dict(param))
+    if (
+        _text(contract.get("semantic_target")) != "input_sensitivity"
+        or _text(contract.get("semantic_subtype")) != "counter_input_sensitivity"
+    ):
+        return None
+
+    required_fields = {
+        "核验点名称": _project_name(param),
+        "通道": _text(contract.get("item_label")),
+        "频率": _text(contract.get("condition_value")),
+        "灵敏度": _text(contract.get("measure_value")),
+    }
+    missing_fields = [
+        name
+        for name, value in required_fields.items()
+        if not value or value.strip().lower() in {"n/a", "na", "none", "null", "-"}
+    ]
+    garbled_fields = [
+        name
+        for name, value in required_fields.items()
+        if value and name not in missing_fields and _looks_like_garbled_text(value)
+    ]
+
+    if missing_fields or garbled_fields:
+        details: List[str] = []
+        if missing_fields:
+            details.append(f"缺失字段：{', '.join(missing_fields)}")
+        if garbled_fields:
+            details.append(f"疑似乱码字段：{', '.join(garbled_fields)}")
+        return {
+            "status": "FAIL",
+            "reason": (
+                "输入灵敏度数据质量检查FAIL（"
+                + "；".join(details)
+                + "）；按频率计/计数器专属规则跳过范围、误差和不确定度比较。"
+            ),
+            "rule_id": COUNTER_INPUT_SENSITIVITY_RULE_ID,
+            "comparison_skipped": ["range", "error", "uncertainty"],
+            "anomaly_flags": [
+                *("input_sensitivity_missing" for _ in missing_fields[:1]),
+                *("input_sensitivity_garbled" for _ in garbled_fields[:1]),
+            ],
+            "checked_fields": required_fields,
+        }
+
+    return {
+        "status": "PASS",
+        "reason": (
+            "输入灵敏度数据质量检查PASS：核验点名称、通道、频率和灵敏度数据均完整，"
+            "且未检测到乱码；按频率计/计数器专属规则直接PASS，不执行范围、误差和不确定度比较。"
+        ),
+        "rule_id": COUNTER_INPUT_SENSITIVITY_RULE_ID,
+        "comparison_skipped": ["range", "error", "uncertainty"],
+        "anomaly_flags": [],
+        "checked_fields": required_fields,
+    }
 
 
 def resolve_counter_uncovered_review_reason(param: Mapping[str, Any]) -> str:

@@ -357,6 +357,78 @@ def _build_cnas_scope_excluded_pass_row(
     return _record_to_param_check_row(evaluation_record)
 
 
+def _build_profile_direct_decision_row(
+    param: Dict[str, Any],
+    decision: Dict[str, Any],
+    *,
+    basis_code: str,
+    batch_label: str,
+    batch_index: int,
+    row_index: int,
+) -> ParamCheckRow:
+    """Build a row for a profile-owned rule that bypasses KB comparisons."""
+
+    param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
+    point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+    condition_text = _extract_param_condition_text(param) or "N/A"
+    measure_val = _extract_param_measure_value(param)
+    match_value = _coerce_text(measure_val, "N/A") or "N/A"
+    status = _coerce_text(decision.get("status"), "REVIEW").upper() or "REVIEW"
+    reason = _coerce_text(decision.get("reason"), "专属规则未给出说明")
+    contract = _get_parameter_contract(param)
+
+    row_dict = _build_table_row_dict(
+        point_value=point_value,
+        param_name=param_name,
+        condition_text=condition_text,
+        kb_code="不适用",
+        kb_item="输入灵敏度数据质量检查",
+        match_value=match_value,
+        range_text="不适用",
+        cert_error="不适用",
+        limit_text="不适用",
+        cert_u="不适用",
+        kb_u="不适用",
+        status=status,
+        reason=reason,
+    )
+    row_dict.update(
+        {
+            "special_rule_id": _coerce_text(decision.get("rule_id")),
+            "comparison_skipped": list(
+                decision.get("comparison_skipped")
+                or ["range", "error", "uncertainty"]
+            ),
+            "data_quality_checked_fields": dict(decision.get("checked_fields") or {}),
+        }
+    )
+    point_key = _build_point_key(
+        param=param,
+        param_name=param_name,
+        match_value=match_value,
+        point_value=point_value,
+        measure_value=measure_val,
+    )
+    evaluation_record = _build_evaluation_record(
+        basis_code=basis_code,
+        batch_label=batch_label,
+        batch_index=batch_index,
+        row_index=row_index,
+        cert_index=int(param.get("__cert_index", row_index) or row_index),
+        param_name=param_name,
+        point_key=point_key,
+        match_value=match_value,
+        point_value=point_value,
+        status=status,
+        reason=reason,
+        semantic_target=_coerce_text(contract.get("semantic_target")),
+        semantic_subtype=_coerce_text(contract.get("semantic_subtype")),
+        anomaly_flags=tuple(decision.get("anomaly_flags") or ()),
+        display_fields=row_dict,
+    )
+    return _record_to_param_check_row(evaluation_record)
+
+
 def _build_cnas_scope_excluded_pass_rows(
     params: List[Dict[str, Any]],
     *,
@@ -855,6 +927,23 @@ def run_agentic_batch(
         error_val = _extract_param_error_value(param)
         error_val = instrument_adapter.resolve_error_probe(param, error_val)
         cert_u = _extract_param_cert_u(param)
+
+        # Exact profile subtypes may define a data-quality decision that must
+        # run before KB selection and before the shared three-comparator path.
+        direct_decision = instrument_adapter.resolve_direct_decision(param)
+        if direct_decision is not None:
+            row = _build_profile_direct_decision_row(
+                param,
+                direct_decision,
+                basis_code=criterion,
+                batch_label=f"Batch {batch_index}",
+                batch_index=batch_index,
+                row_index=idx,
+            )
+            rows.append(row)
+            report.add_section(_row_to_markdown_line(idx, row))
+            continue
+
         # 语义层不再依赖自由文本抢 token，结构化数值优先。
         selection_context = " ".join(
             part

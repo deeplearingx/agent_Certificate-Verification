@@ -8,6 +8,7 @@ from langchain_app.checks.parameter.rule_sets.counter_matching import (
     counter_candidate_is_compatible,
     is_counter_rule_context,
     repair_counter_parameter_sequence,
+    resolve_counter_direct_decision,
 )
 from langchain_app.checks.parameter.parsing.param_fields import _extract_param_error_value
 from langchain_app.checks.parameter.rule_sets.router import (
@@ -17,6 +18,69 @@ from langchain_app.checks.parameter.rule_sets.router import (
 
 def _param(title, details):
     return {"测量值": title, "数据明细": details}
+
+
+def test_counter_input_sensitivity_data_quality_decision():
+    complete = adapt_counter_parameter(
+        _param(
+            "3 Input Sensitivity Check",
+            {
+                "Channel": "1",
+                "Frequency": "100 kHz",
+                "Sensitivity": "9.2 mV",
+            },
+        )
+    )
+    complete_decision = resolve_counter_direct_decision(complete)
+    assert complete_decision is not None
+    assert complete_decision["status"] == "PASS"
+    assert complete_decision["comparison_skipped"] == [
+        "range",
+        "error",
+        "uncertainty",
+    ]
+
+    missing = adapt_counter_parameter(
+        _param(
+            "3 Input Sensitivity Check",
+            {
+                "Channel": "1",
+                "Frequency": "100 kHz",
+                "Sensitivity": "",
+            },
+        )
+    )
+    missing_decision = resolve_counter_direct_decision(missing)
+    assert missing_decision is not None
+    assert missing_decision["status"] == "FAIL"
+    assert "缺失字段：灵敏度" in missing_decision["reason"]
+
+    garbled = adapt_counter_parameter(
+        _param(
+            "3 Input Sensitivity Check",
+            {
+                "Channel": "1",
+                "Frequency": "100 kHz",
+                "Sensitivity": "9.2 m\ufffdV",
+            },
+        )
+    )
+    garbled_decision = resolve_counter_direct_decision(garbled)
+    assert garbled_decision is not None
+    assert garbled_decision["status"] == "FAIL"
+    assert "疑似乱码字段：灵敏度" in garbled_decision["reason"]
+
+    ordinary_frequency = adapt_counter_parameter(
+        _param(
+            "4 Frequency Measurement Error",
+            {
+                "Channel": "1",
+                "Reference": "100 kHz",
+                "Indicated": "100.0001 kHz",
+            },
+        )
+    )
+    assert resolve_counter_direct_decision(ordinary_frequency) is None
 
 
 def test_counter_fixtures_cover_three_states_for_adapted_targets():
@@ -343,7 +407,7 @@ def test_counter_sequence_does_not_replace_limits_without_distinct_channels():
     assert repaired[1]["数据明细"]["允许误差 (Limit)"] == "±0.20 kHz"
 
 
-def test_counter_batch_matches_jjf2196_frequency_and_period_but_reviews_missing_sensitivity():
+def test_counter_batch_directly_passes_complete_input_sensitivity_data():
     params = [
         _param(
             "3 输入灵敏度检查(Input Sensitivity Check)",
@@ -419,8 +483,19 @@ def test_counter_batch_matches_jjf2196_frequency_and_period_but_reviews_missing_
         rule_context=context,
     )
 
-    assert [row.status for row in result.rows] == ["REVIEW", "PASS", "PASS"]
-    assert "频率仅为测试条件" in result.rows[0].reason
+    assert [row.status for row in result.rows] == ["PASS", "PASS", "PASS"]
+    assert "数据均完整" in result.rows[0].reason
+    assert "不执行范围、误差和不确定度比较" in result.rows[0].reason
+    assert result.rows[0].raw_row["special_rule_id"] == (
+        "time_frequency.counter.input_sensitivity_data_quality"
+    )
+    assert result.rows[0].raw_row["comparison_skipped"] == [
+        "range",
+        "error",
+        "uncertainty",
+    ]
+    assert result.rows[0].raw_row["KB编号"] == "不适用"
+    assert result.rows[0].raw_row["KB条目"] == "输入灵敏度数据质量检查"
     assert result.rows[1].raw_row["KB条目"].startswith("频率")
     assert result.rows[1].raw_row["证书匹配项"] == "100.000000 kHz"
     assert result.rows[2].raw_row["KB条目"].startswith("周期")

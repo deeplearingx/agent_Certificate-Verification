@@ -19,6 +19,7 @@ from .counter_matching import (
     adapt_counter_parameter,
     counter_candidate_is_compatible,
     repair_counter_parameter_sequence,
+    resolve_counter_direct_decision,
     resolve_counter_report_match_value,
     resolve_counter_uncovered_review_reason,
 )
@@ -69,6 +70,10 @@ def _candidate_allowed(_param: Mapping[str, Any], _selected_kb: Any) -> bool:
     return True
 
 
+def _no_direct_decision(_param: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
+    return None
+
+
 def _identity_uncertainty(
     _kb_source: Mapping[str, Any],
     _probe_value: str,
@@ -117,6 +122,9 @@ class InstrumentParameterAdapter:
     report_cert_error_fn: Callable[
         [Mapping[str, Any], Mapping[str, Any], str], str
     ] = _identity_report_error
+    direct_decision_fn: Callable[
+        [Mapping[str, Any]], Optional[Dict[str, Any]]
+    ] = _no_direct_decision
     uncovered_reason_fn: Callable[[Mapping[str, Any]], str] = _empty_reason
     uncertainty_fn: Callable[[Mapping[str, Any], str, str], str] = _identity_uncertainty
 
@@ -165,6 +173,12 @@ class InstrumentParameterAdapter:
     ) -> str:
         return self.report_cert_error_fn(param, error_result, fallback)
 
+    def resolve_direct_decision(
+        self,
+        param: Mapping[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        return self.direct_decision_fn(param)
+
     def resolve_uncovered_reason(self, param: Mapping[str, Any]) -> str:
         return self.uncovered_reason_fn(param)
 
@@ -197,6 +211,7 @@ INSTRUMENT_PARAMETER_ADAPTERS: Tuple[InstrumentParameterAdapter, ...] = (
         prepare_parameters_fn=repair_counter_parameter_sequence,
         adapt_parameter_fn=_counter_parameter_with_declared_probes,
         candidate_compatible_fn=counter_candidate_is_compatible,
+        direct_decision_fn=resolve_counter_direct_decision,
         report_match_value_fn=resolve_counter_report_match_value,
         uncovered_reason_fn=resolve_counter_uncovered_review_reason,
     ),

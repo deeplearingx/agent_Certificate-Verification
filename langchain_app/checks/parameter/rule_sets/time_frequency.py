@@ -17,7 +17,7 @@ TIME_FREQUENCY_FIELD_PROBES = {
     "input_sensitivity": "sensitivity_composite_probe",
     # Executable counter semantic-subtype declarations.
     "relative_frequency_deviation": "reference_oscillator_frequency_probe",
-    "counter_input_sensitivity": "sensitivity_composite_probe",
+    "counter_input_sensitivity": "input_sensitivity_required_fields",
     "counter_frequency_measurement": "reference_value_probe",
     "counter_period_measurement": "reference_value_probe",
 }
@@ -25,7 +25,7 @@ TIME_FREQUENCY_COMPARISON_MODES = {
     "reference_oscillator": "reference_oscillator_range_with_ambiguity_guard",
     "input_sensitivity": "input_sensitivity_composite_range",
     "relative_frequency_deviation": "reference_oscillator_range_with_ambiguity_guard",
-    "counter_input_sensitivity": "input_sensitivity_composite_range",
+    "counter_input_sensitivity": "data_quality_only",
     "counter_frequency_measurement": "shared_range_error_uncertainty",
     "counter_period_measurement": "shared_range_error_uncertainty",
 }

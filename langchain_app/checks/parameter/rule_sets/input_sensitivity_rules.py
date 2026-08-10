@@ -46,6 +46,11 @@ def _looks_like_garbled_text(text: str) -> bool:
     if not s:
         return True
 
+    # One Unicode replacement/placeholder character is already conclusive
+    # evidence that the source cell was not decoded faithfully.
+    if "\ufffd" in s or "□" in s:
+        return True
+
     mojibake_markers = [
         "锝", "鍔", "鏍", "涓", "鐢", "鍙", "绗", "浠", "鑼", "寮", "璇", "璁", "鏃", "鈿", "馃",
         "鐏", "垫", "晱", "�",
