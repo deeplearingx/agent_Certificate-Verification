@@ -14,6 +14,8 @@ from typing import Any, Optional
 from dotenv import load_dotenv
 
 
+from dotenv import load_dotenv
+
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 load_dotenv(ROOT_DIR / ".env")
 
@@ -103,6 +105,15 @@ class AppConfig:
     sync_kb_version: str = "1.0"
     sync_max_deletion_ratio: float = 0.3
 
+    # === CNAS capability PDF parser ===
+    cnas_parser_backend: str = "auto"
+    cnas_allow_mineru_fallback: bool = True
+    cnas_parse_cache_enabled: bool = True
+
+    # CNAS PDF 解析中间文件目录；None 时回退到 <local_json_dir>/cnas。
+    # 保留默认值以便直接构造 AppConfig（如测试 fixture）时无需必填。
+    cnas_intermediate_dir: Optional[Path] = None
+
     @classmethod
     def from_env(cls) -> "AppConfig":
         """从环境变量加载配置"""
@@ -135,6 +146,7 @@ class AppConfig:
             local_pdf_dir=Path(_env_str("LOCAL_PDF_DIR", str(root_dir / "local_pdf"))),
             local_md_dir=Path(_env_str("LOCAL_MD_DIR", str(root_dir / "local_md"))),
             local_json_dir=Path(_env_str("LOCAL_JSON_DIR", str(root_dir / "local_json"))),
+            cnas_intermediate_dir=Path(_env_str("CNAS_INTERMEDIATE_DIR", str(root_dir / "local_json" / "cnas"))),
             final_reports_dir=Path(_env_str("FINAL_REPORTS_DIR", str(root_dir / "final_reports"))),
             reports_dir=Path(_env_str("REPORTS_DIR", str(root_dir / "reports"))),
             parameter_planner_mode=_env_str("PARAMETER_PLANNER_MODE", "live"),
@@ -153,6 +165,9 @@ class AppConfig:
             sync_collection_prefix=_env_str("SYNC_COLLECTION_PREFIX", "_staging_"),
             sync_kb_version=_env_str("SYNC_KB_VERSION", "1.0"),
             sync_max_deletion_ratio=_env_float("SYNC_MAX_DELETION_RATIO", 0.3),
+            cnas_parser_backend=_env_str("CNAS_PARSER_BACKEND", "auto"),
+            cnas_allow_mineru_fallback=_env_bool("CNAS_ALLOW_MINERU_FALLBACK", True),
+            cnas_parse_cache_enabled=_env_bool("CNAS_PARSE_CACHE_ENABLED", True),
         )
 
     @classmethod
@@ -202,6 +217,7 @@ class AppConfig:
             local_pdf_dir=_path(_get("LOCAL_PDF_DIR", _get("local_pdf_dir", root_dir / "local_pdf")), root_dir / "local_pdf"),
             local_md_dir=_path(_get("LOCAL_MD_DIR", _get("local_md_dir", root_dir / "local_md")), root_dir / "local_md"),
             local_json_dir=_path(_get("LOCAL_JSON_DIR", _get("local_json_dir", root_dir / "local_json")), root_dir / "local_json"),
+            cnas_intermediate_dir=_path(_get("CNAS_INTERMEDIATE_DIR", _get("cnas_intermediate_dir", root_dir / "local_json" / "cnas")), root_dir / "local_json" / "cnas"),
             final_reports_dir=_path(_get("FINAL_REPORTS_DIR", _get("final_reports_dir", root_dir / "final_reports")), root_dir / "final_reports"),
             reports_dir=_path(_get("REPORTS_DIR", _get("reports_dir", root_dir / "reports")), root_dir / "reports"),
             parameter_planner_mode=str(
@@ -275,6 +291,23 @@ class AppConfig:
             sync_max_deletion_ratio=float(
                 _get("SYNC_MAX_DELETION_RATIO", _get("sync_max_deletion_ratio", 0.3))
             ),
+            cnas_parser_backend=str(
+                _get("CNAS_PARSER_BACKEND", _get("cnas_parser_backend", "auto"))
+            ),
+            cnas_allow_mineru_fallback=_coerce_bool(
+                _get(
+                    "CNAS_ALLOW_MINERU_FALLBACK",
+                    _get("cnas_allow_mineru_fallback", True),
+                ),
+                True,
+            ),
+            cnas_parse_cache_enabled=_coerce_bool(
+                _get(
+                    "CNAS_PARSE_CACHE_ENABLED",
+                    _get("cnas_parse_cache_enabled", True),
+                ),
+                True,
+            ),
         )
 
     def ensure_directories(self) -> "AppConfig":
@@ -283,6 +316,7 @@ class AppConfig:
             self.local_pdf_dir,
             self.local_md_dir,
             self.local_json_dir,
+            self.cnas_intermediate_dir or self.local_json_dir / "cnas",
             self.final_reports_dir,
             self.reports_dir,
         ]:
@@ -343,6 +377,10 @@ class AppConfig:
             LOCAL_PDF_DIR=str_path(self.local_pdf_dir),
             LOCAL_MD_DIR=str_path(self.local_md_dir),
             LOCAL_JSON_DIR=str_path(self.local_json_dir),
+            CNAS_INTERMEDIATE_DIR=str_path(self.cnas_intermediate_dir or self.local_json_dir / "cnas"),
+            CNAS_PARSER_BACKEND=self.cnas_parser_backend,
+            CNAS_ALLOW_MINERU_FALLBACK=self.cnas_allow_mineru_fallback,
+            CNAS_PARSE_CACHE_ENABLED=self.cnas_parse_cache_enabled,
             FINAL_REPORTS_DIR=str_path(self.final_reports_dir),
             PARAMETER_PLANNER_MODE=self.parameter_planner_mode,
             PARAMETER_PLANNER_CONFIDENCE_THRESHOLD=self.parameter_planner_confidence_threshold,

@@ -18,12 +18,14 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict, Counter
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup
 
 from langchain_app.services.parsing import pdf_to_md_first_step
+from langchain_app.services.cnas_pdfplumber_extractor import extract_cnas_rows
 from langchain_app.utils.config import AppConfig
 
 # ── CNAS 能力表标准列 ──────────────────────────────────
@@ -37,6 +39,19 @@ CNAS_COLUMNS = [
     "说明",
     "生效日期",
 ]
+
+
+@dataclass
+class CnasParseResult:
+    """Detailed CNAS parse result used by the UI and cache layer."""
+
+    records: List[Tuple[str, str, Dict[str, Any]]]
+    backend: str
+    quality: Dict[str, Any] = field(default_factory=dict)
+    raw_records: List[Dict[str, Any]] = field(default_factory=list)
+    cache_hit: bool = False
+    intermediate_path: Optional[Path] = None
+    fallback_reason: str = ""
 
 NOISE_WORDS = (
     "中国合格评定认可",
@@ -618,6 +633,405 @@ def _build_record_text(rec: dict) -> str:
 # ── 主入口 ──────────────────────────────────────────────
 
 
+def _extract_file_code(specification: str) -> str:
+    match = re.search(
+        r"(JJF|JJG|GJB|GB/T|GB|ISO|IEC)\s*[-—]?\s*(\d+(?:\.\d+)?)"
+        r"(?:\s*[-—]\s*(\d{4}))?",
+        specification or "",
+        re.I,
+    )
+    if not match:
+        return ""
+    code = f"{match.group(1).upper()} {match.group(2)}"
+    if match.group(3):
+        code += f"-{match.group(3)}"
+    return code
+
+
+def _join_split_cjk(text: str) -> str:
+    """Join whitespace inserted inside Chinese words by PDF character grouping."""
+    previous = None
+    value = str(text or "")
+    while value != previous:
+        previous = value
+        value = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", value)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _normalize_scientific_exponents(text: str) -> str:
+    value = str(text or "")
+    return re.sub(
+        r"(?<=10)([+-]\d+)",
+        lambda match: match.group(1).translate(SUPERSCRIPTS),
+        value,
+    )
+
+
+def _normalize_specification(text: str) -> str:
+    value = _join_split_cjk(_clean_latex(text))
+    value = re.sub(
+        r"([\u4e00-\u9fff）)])\s*(JJF|JJG|GJB|GB/T|GB|ISO|IEC)",
+        r"\1 \2",
+        value,
+        flags=re.I,
+    )
+    value = re.sub(
+        r"\b(JJF|JJG|GJB|GB/T|GB|ISO|IEC)\s*(\d)",
+        r"\1 \2",
+        value,
+        flags=re.I,
+    )
+    return value.strip()
+
+
+def _normalize_effective_date(text: str) -> str:
+    value = _clean_latex(text)
+    value = re.sub(r"(?<=\d)\s*-\s*(?=\d)", "-", value)
+    return re.sub(r"\s+", "", value)
+
+
+def _normalize_uncertainty(text: str) -> str:
+    value = _normalize_scientific_exponents(_clean_latex(text))
+    has_relative = bool(re.search(r"\brel\b", value, re.I))
+    has_x = bool(re.search(r"\bx\b", value, re.I))
+    value = re.sub(r"\brel\b", "", value, flags=re.I)
+    value = re.sub(r"\bx\b", "", value, flags=re.I)
+    value = re.sub(r"\s+", "", value)
+    if has_x:
+        value = value.replace("%U+", "%Ux+").replace("U+", "Ux+")
+    if has_relative and re.match(r"^U=", value, re.I):
+        value = re.sub(r"^U=", "Urel=", value, flags=re.I)
+    return value
+
+
+def _parse_rows_with_mineru(
+    pdf_path: Path,
+    config: AppConfig,
+    *,
+    hooks=None,
+    stop_event=None,
+    lang: str = "ch",
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Keep the existing MinerU/HTML parser as an explicit fallback."""
+    md_path = pdf_to_md_first_step(
+        pdf_path,
+        config,
+        hooks=hooks,
+        stop_event=stop_event,
+        lang=lang,
+    )
+    if md_path is None:
+        raise RuntimeError(f"PDF 解析失败: {pdf_path.name}")
+    md_text = md_path.read_text(encoding="utf-8", errors="ignore")
+    tables = _extract_html_tables(md_text)
+    if not tables:
+        raise RuntimeError(
+            f"未在 MinerU 解析结果中找到 HTML 表格，请确认 {pdf_path.name} 是 CNAS 能力范围 PDF。"
+        )
+
+    all_records: List[Dict[str, Any]] = []
+    raw_row_count = 0
+    for table_index, table in enumerate(tables, start=1):
+        grid = _html_table_to_grid(table)
+        if not grid:
+            continue
+        rows8 = _normalize_to_8cols(grid)
+        records = _rows_to_records(rows8)
+        for row_index, record in enumerate(records, start=1):
+            record["__source_table"] = table_index
+            record["__source_row"] = row_index
+            record["__parser_warnings"] = []
+        raw_row_count += len(grid)
+        all_records.extend(records)
+    if not all_records:
+        raise RuntimeError("MinerU 解析表格后未提取到任何有效记录。")
+    return all_records, {
+        "parser_backend": "mineru",
+        "accepted_tables": len(tables),
+        "raw_rows": raw_row_count,
+        "candidate_records": len(all_records),
+        "warnings": [],
+        "errors": [],
+    }
+
+
+def _build_source_records(
+    raw_records: List[Dict[str, Any]],
+    *,
+    parser_backend: str,
+) -> Tuple[List[Tuple[str, str, Dict[str, Any]]], Dict[str, Any]]:
+    fixed_first = _fix_records(raw_records)
+    expanded = _expand_blob_records(fixed_first)
+    fixed_records = _fix_records(expanded)
+
+    source_records: List[Tuple[str, str, Dict[str, Any]]] = []
+    seen_keys: Dict[str, Dict[str, Any]] = {}
+    duplicate_count = 0
+    missing = {
+        "instrument": 0,
+        "measurand": 0,
+        "specification": 0,
+        "range": 0,
+        "uncertainty": 0,
+        "effective_date": 0,
+    }
+    markers = {marker: 0 for marker in ("*", "＊", "△", "▽", "▼")}
+    watermark_suspected = 0
+
+    for record in fixed_records:
+        instrument = _join_split_cjk(record.get("测量仪器名称", "") or "")
+        measurand = _join_split_cjk(record.get("被测量", "") or "")
+        if _is_blank(instrument):
+            missing["instrument"] += 1
+            continue
+
+        specification = _normalize_specification(record.get("校准规范", "") or "")
+        measure_range = _normalize_scientific_exponents(
+            _norm_range(record.get("测量范围", "") or "")
+        )
+        uncertainty = _normalize_uncertainty(
+            record.get("扩展不确定度 (k=2)", "") or ""
+        )
+        effective_date = _normalize_effective_date(record.get("生效日期", "") or "")
+        note = _join_split_cjk(record.get("说明", "") or "")
+
+        missing["measurand"] += int(not measurand)
+        missing["specification"] += int(not specification)
+        missing["range"] += int(not measure_range)
+        missing["uncertainty"] += int(not uncertainty)
+        missing["effective_date"] += int(not effective_date)
+        for marker in markers:
+            markers[marker] += instrument.count(marker)
+        combined = " ".join(
+            (instrument, measurand, specification, measure_range, uncertainty, note)
+        )
+        if any(word in combined for word in NOISE_WORDS):
+            watermark_suspected += 1
+
+        business_key = (
+            f"{instrument}|{measurand}|{specification}|{measure_range}|"
+            f"{uncertainty}|{effective_date}"
+        )
+        if business_key in seen_keys:
+            duplicate_count += 1
+            continue
+        seen_keys[business_key] = record
+
+        metadata: Dict[str, Any] = {
+            "仪器名称": instrument,
+            "校准依据": specification,
+            "file_code": _extract_file_code(specification) or specification,
+            "被测量": measurand,
+            "测量范围": measure_range,
+            "不确定度": uncertainty,
+            "parser_backend": parser_backend,
+        }
+        if note:
+            metadata["说明"] = note
+        if effective_date:
+            metadata["生效日期"] = effective_date
+        for source_key, metadata_key in (
+            ("__source_page", "source_page"),
+            ("__source_table", "source_table"),
+            ("__source_row", "source_row"),
+        ):
+            value = record.get(source_key)
+            if value not in (None, ""):
+                metadata[metadata_key] = value
+        marker_values = [marker for marker in markers if marker in instrument]
+        if marker_values:
+            metadata["instrument_markers"] = "".join(marker_values)
+
+        canonical_record = dict(record)
+        canonical_record.update(
+            {
+                "测量仪器名称": instrument,
+                "被测量": measurand,
+                "校准规范": specification,
+                "测量范围": measure_range,
+                "扩展不确定度 (k=2)": uncertainty,
+                "说明": note,
+                "生效日期": effective_date,
+            }
+        )
+        text = _build_record_text(canonical_record)
+        source_records.append((business_key, text, metadata))
+
+    warnings: List[str] = []
+    for field_name, count in missing.items():
+        if count:
+            warnings.append(f"{field_name} 缺失 {count} 条")
+    if duplicate_count:
+        warnings.append(f"合并了 {duplicate_count} 条完全相同 business_key 的记录")
+    if watermark_suspected:
+        warnings.append(f"有 {watermark_suspected} 条记录仍包含疑似认可水印文字")
+
+    return source_records, {
+        "record_count": len(source_records),
+        "duplicate_business_keys": duplicate_count,
+        "missing_fields": missing,
+        "restrictive_markers": markers,
+        "watermark_suspected": watermark_suspected,
+        "warnings": warnings,
+        "errors": [] if source_records else ["没有生成可同步的 CNAS 能力记录"],
+    }
+
+
+def _merge_quality(
+    extraction_quality: Dict[str, Any],
+    record_quality: Dict[str, Any],
+) -> Dict[str, Any]:
+    quality = dict(extraction_quality)
+    quality.update(
+        {key: value for key, value in record_quality.items() if key not in {"warnings", "errors"}}
+    )
+    quality["warnings"] = list(extraction_quality.get("warnings", [])) + list(
+        record_quality.get("warnings", [])
+    )
+    quality["errors"] = list(extraction_quality.get("errors", [])) + list(
+        record_quality.get("errors", [])
+    )
+    quality["is_acceptable"] = not quality["errors"]
+    return quality
+
+
+def parse_cnas_pdf_detailed(
+    pdf_path: Path,
+    config: AppConfig,
+    *,
+    hooks=None,
+    stop_event=None,
+    lang: str = "ch",
+    force_reparse: bool = False,
+    use_cache: Optional[bool] = None,
+    persist_intermediate: bool = False,
+) -> CnasParseResult:
+    """Parse a CNAS PDF and optionally reuse/publish the v2 artifact cache."""
+    from langchain_app.services.cnas_intermediate import (
+        build_cnas_cache_identity,
+        load_fresh_cnas_cache,
+        save_cnas_records,
+    )
+
+    pdf_path = Path(pdf_path)
+    requested_backend = str(
+        getattr(config, "cnas_parser_backend", "auto") or "auto"
+    ).strip().lower()
+    if requested_backend not in {"auto", "pdfplumber", "mineru"}:
+        raise ValueError(f"不支持的 CNAS 解析后端: {requested_backend}")
+    fallback_allowed = bool(getattr(config, "cnas_allow_mineru_fallback", True))
+    cache_enabled = (
+        bool(getattr(config, "cnas_parse_cache_enabled", True))
+        if use_cache is None
+        else bool(use_cache)
+    )
+
+    if cache_enabled and persist_intermediate and not force_reparse:
+        cached = load_fresh_cnas_cache(
+            pdf_path,
+            config,
+            requested_backend=requested_backend,
+            lang=lang,
+        )
+        if cached is not None:
+            cache_path, cached_file = cached
+            if hooks and hasattr(hooks, "emit_info"):
+                hooks.emit_info(f"CNAS 结构化缓存命中: {cache_path.name}")
+            return CnasParseResult(
+                records=cached_file.records,
+                backend=str(cached_file.provenance.get("actual_backend") or requested_backend),
+                quality=cached_file.quality,
+                raw_records=cached_file.raw_records,
+                cache_hit=True,
+                intermediate_path=cache_path,
+                fallback_reason=str(cached_file.provenance.get("fallback_reason") or ""),
+            )
+
+    fallback_reason = ""
+    raw_records: List[Dict[str, Any]]
+    extraction_quality: Dict[str, Any]
+    actual_backend: str
+
+    if requested_backend in {"auto", "pdfplumber"}:
+        try:
+            extracted = extract_cnas_rows(
+                pdf_path,
+                hooks=hooks,
+                stop_event=stop_event,
+            )
+            raw_records = extracted.rows
+            extraction_quality = extracted.quality
+            records, record_quality = _build_source_records(
+                raw_records, parser_backend="pdfplumber"
+            )
+            quality = _merge_quality(extraction_quality, record_quality)
+            actual_backend = "pdfplumber"
+            if not quality["is_acceptable"]:
+                raise RuntimeError("; ".join(quality["errors"]))
+        except Exception as exc:
+            if requested_backend == "pdfplumber" or not fallback_allowed:
+                raise RuntimeError(f"pdfplumber CNAS 解析失败: {exc}") from exc
+            fallback_reason = str(exc)
+            if hooks and hasattr(hooks, "emit_warning"):
+                hooks.emit_warning(f"pdfplumber 质量门未通过，回退 MinerU: {exc}")
+            raw_records, extraction_quality = _parse_rows_with_mineru(
+                pdf_path,
+                config,
+                hooks=hooks,
+                stop_event=stop_event,
+                lang=lang,
+            )
+            records, record_quality = _build_source_records(
+                raw_records, parser_backend="mineru"
+            )
+            quality = _merge_quality(extraction_quality, record_quality)
+            actual_backend = "mineru"
+    else:
+        raw_records, extraction_quality = _parse_rows_with_mineru(
+            pdf_path,
+            config,
+            hooks=hooks,
+            stop_event=stop_event,
+            lang=lang,
+        )
+        records, record_quality = _build_source_records(
+            raw_records, parser_backend="mineru"
+        )
+        quality = _merge_quality(extraction_quality, record_quality)
+        actual_backend = "mineru"
+
+    if not quality.get("is_acceptable"):
+        raise RuntimeError("CNAS 解析质量门未通过: " + "; ".join(quality.get("errors", [])))
+
+    result = CnasParseResult(
+        records=records,
+        backend=actual_backend,
+        quality=quality,
+        raw_records=raw_records,
+        fallback_reason=fallback_reason,
+    )
+    if persist_intermediate:
+        identity = build_cnas_cache_identity(
+            pdf_path,
+            config,
+            requested_backend=requested_backend,
+            lang=lang,
+        )
+        result.intermediate_path = save_cnas_records(
+            records,
+            pdf_path=pdf_path,
+            config=config,
+            requested_backend=requested_backend,
+            actual_backend=actual_backend,
+            fallback_reason=fallback_reason,
+            quality=quality,
+            raw_records=raw_records,
+            cache_identity=identity,
+            lang=lang,
+        )
+    return result
+
+
 def parse_cnas_pdf(
     pdf_path: Path,
     config: AppConfig,
@@ -626,96 +1040,14 @@ def parse_cnas_pdf(
     stop_event=None,
     lang: str = "ch",
 ) -> List[Tuple[str, str, Dict[str, Any]]]:
-    """
-    解析 CNAS PDF 文件，返回知识库同步所需的 source_records。
-
-    Args:
-        pdf_path: CNAS PDF 文件路径
-        config: 应用配置
-        hooks: PipelineHooks（可选）
-        stop_event: 停止事件（可选）
-        lang: 语言
-
-    Returns:
-        List[Tuple[str, str, Dict[str, Any]]]:
-            [(business_key, text, metadata), ...]
-            可直接传给 sync_api.run_sync(source_records=records, source_type="cnas")
-    """
-    # 1. PDF → Markdown
-    md_path = pdf_to_md_first_step(pdf_path, config, hooks=hooks, stop_event=stop_event, lang=lang)
-    if md_path is None:
-        raise RuntimeError(f"PDF 解析失败: {pdf_path.name}")
-
-    md_text = md_path.read_text(encoding="utf-8", errors="ignore")
-
-    # 2. 提取 HTML 表格
-    tables = _extract_html_tables(md_text)
-    if not tables:
-        raise RuntimeError(f"未在解析结果中找到 HTML 表格，请确认 {pdf_path.name} 是 CNAS 能力范围 PDF。")
-
-    # 3. 解析所有表格
-    all_records: List[Dict[str, str]] = []
-    for t in tables:
-        grid = _html_table_to_grid(t)
-        if not grid:
-            continue
-        rows8 = _normalize_to_8cols(grid)
-        records = _rows_to_records(rows8)
-        all_records.extend(records)
-
-    if not all_records:
-        raise RuntimeError("解析表格后未提取到任何有效记录。")
-
-    # 4. 修复/继承/拆分
-    fixed1 = _fix_records(all_records)
-    expanded = _expand_blob_records(fixed1)
-    fixed2 = _fix_records(expanded)
-
-    # 5. 转为 sync 格式
-    source_records: List[Tuple[str, str, Dict[str, Any]]] = []
-    seen_keys: set = set()
-
-    for rec in fixed2:
-        inst = rec.get("测量仪器名称", "").strip()
-        meas = rec.get("被测量", "").strip()
-        if _is_blank(inst):
-            continue
-
-        # 生成唯一 business_key
-        spec = rec.get("校准规范", "").strip()
-        rng = _norm_range(rec.get("测量范围", "") or "")
-        u = _clean_latex(rec.get("扩展不确定度 (k=2)", "") or "")
-        date = (rec.get("生效日期") or "").strip()
-
-        # 去重
-        dedup_key = f"{inst}|{meas}|{spec}|{rng}|{u}|{date}"
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
-
-        # 构建 metadata（与现有 CNAS 知识库 schema 对齐）
-        metadata: Dict[str, Any] = {
-            "仪器名称": inst,
-            "校准依据": spec or "",
-            "被测量": meas or "",
-            "测量范围": rng or "",
-            "不确定度": u or "",
-        }
-        note = (rec.get("说明") or "").strip()
-        if note:
-            metadata["说明"] = note
-        if date:
-            metadata["生效日期"] = date
-
-        # 构建 text（用于向量嵌入的纯文本）
-        text = _build_record_text(rec)
-
-        # business_key
-        business_key = dedup_key
-
-        source_records.append((business_key, text, metadata))
-
-    return source_records
+    """Return the stable ``source_records`` contract used by ``run_sync``."""
+    return parse_cnas_pdf_detailed(
+        pdf_path,
+        config,
+        hooks=hooks,
+        stop_event=stop_event,
+        lang=lang,
+    ).records
 
 
 def preview_cnas_records(
@@ -733,7 +1065,11 @@ def preview_cnas_records(
         dict: {total, records_preview: [...], fields_detected: [...]}
     """
     records = parse_cnas_pdf(pdf_path, config, hooks=hooks, stop_event=stop_event, lang=lang)
+    return build_cnas_preview(records)
 
+
+def build_cnas_preview(records: List[Tuple[str, str, Dict[str, Any]]]) -> Dict[str, Any]:
+    """根据解析结果构建预览统计（不解析 PDF）。"""
     # 统计检测到的仪器列表
     instruments = set()
     for _, _, meta in records:
