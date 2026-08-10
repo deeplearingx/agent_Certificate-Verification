@@ -85,6 +85,7 @@ def _parser_dependency_paths() -> tuple[Path, ...]:
     return (
         root_dir / "md_parser_no_llm.py",
         root_dir / "langchain_app" / "services" / "md_parser_pipeline.py",
+        root_dir / "langchain_app" / "services" / "certificate_cover_meta.py",
         root_dir / "langchain_app" / "services" / "field_normalizer.py",
         root_dir / "langchain_app" / "checks" / "parameter" / "foundation" / "contracts.py",
         root_dir / "langchain_app" / "checks" / "parameter" / "knowledge" / "rules.py",
