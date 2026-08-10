@@ -69,7 +69,7 @@ def _daily_error_selection_result():
     )
 
 
-def test_period_accuracy_fallback_period_range_requires_review_when_u_is_not_comparable():
+def test_period_accuracy_fallback_period_range_skips_uncertainty_by_policy_when_numeric_checks_pass():
     selection_result = SimpleNamespace(
         cert_point=SimpleNamespace(semantic_target="period_accuracy", semantic_subtype=""),
         audit=SimpleNamespace(
@@ -122,9 +122,9 @@ def test_period_accuracy_fallback_period_range_requires_review_when_u_is_not_com
 
     assert evaluation["range_result"]["status"] == "PASS"
     assert evaluation["error_result"]["status"] == "PASS"
-    assert evaluation["u_result"]["status"] == "REVIEW"
-    assert evaluation["u_result"]["comparison_mode"] == "review_skip"
-    assert "not directly comparable" in evaluation["u_result"]["reason"]
+    assert evaluation["u_result"]["status"] == "PASS"
+    assert evaluation["u_result"]["comparison_mode"] == "skip_compare_by_policy"
+    assert "fallback_cross_target accepted by policy" in evaluation["u_result"]["reason"]
 
 
 def test_period_accuracy_fallback_uncertainty_reason_still_classifies_as_semantic_ambiguity():

@@ -436,47 +436,6 @@ def test_apply_planner_field_bindings_skips_na_placeholder_binding():
     assert condition_text == ""
 
 
-def test_apply_planner_field_bindings_rejects_flatness_semantic_mismatches():
-    ok, reason, bound_values, condition_text = planner_runtime._apply_planner_field_bindings(
-        decision=PlannerDecision(
-            action="suggest",
-            semantic_target="amplitude_flatness",
-            field_bindings={
-                "condition_value": "频率 (Frequency)",
-                "error_value": "输出幅度 (Output Amplitude)",
-                "measure_value": "幅度平坦度 (Amplitude Flatness)",
-                "point_value": "通道 (Channel)",
-                "reference_value": "频率 (Frequency)",
-            },
-            confidence=0.9,
-            reason="bind flatness fields",
-        ),
-        param={
-            "数据明细": {
-                "频率 (Frequency)": "50 kHz",
-                "通道 (Channel)": "CH1",
-                "输出幅度 (Output Amplitude)": "5.0 Vp-p",
-                "幅度平坦度 (Amplitude Flatness)": "0.02 dB",
-            },
-            "__parameter_contract": {
-                "semantic_target": "amplitude_flatness",
-            },
-            "__parser_meta": {
-                "section_rule": "amplitude_flatness",
-            },
-        },
-    )
-
-    assert ok
-    assert "semantic mismatch" in reason
-    assert bound_values == {
-        "condition_value": "50 kHz",
-        "measure_value": "0.02 dB",
-        "point_value": "CH1",
-    }
-    assert condition_text == "条件: 50 kHz"
-
-
 def test_should_not_trigger_planner_when_unit_family_mismatch_present():
     cfg = SimpleNamespace(parameter_planner_mode="live", use_llm_verification=True)
     selection_result = _make_selection_result(

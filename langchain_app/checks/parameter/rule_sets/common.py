@@ -17,7 +17,6 @@ from ..profiles.base import ProfileMatch
 
 
 COMMON_VERIFICATION_STAGES: Tuple[str, ...] = (
-    "apply_cnas_scope_exclusion_mark",
     "parse_parameter_contract",
     "select_same_basis_kb_candidate",
     "verify_measurement_range",

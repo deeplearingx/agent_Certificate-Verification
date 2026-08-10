@@ -2,6 +2,9 @@ import re
 import sys
 import types
 import unittest
+from types import SimpleNamespace
+
+
 if "pydantic" not in sys.modules:
     pydantic_stub = types.ModuleType("pydantic")
     pydantic_stub.BaseModel = object
@@ -40,6 +43,29 @@ class ParameterRuntimeBindingsTest(unittest.TestCase):
         match = re.search(r"files=(\d+)", stamp)
         self.assertIsNotNone(match)
         self.assertGreater(int(match.group(1)), 1)
+
+    def test_input_sensitivity_business_rule_is_available_in_langchain_main_chain(self):
+        selection_result = SimpleNamespace(
+            cert_point=SimpleNamespace(semantic_target="input_sensitivity")
+        )
+
+        decision = parameter_module._resolve_input_sensitivity_business_override(
+            param_name="3 输入灵敏度检查(Input Sensitivity Check)",
+            selection_result=selection_result,
+            measure_val="频率 100 kHz 灵敏度 6.5 mV",
+            cert_u="N/A",
+            error_val="6.5 mV",
+            limit_val="",
+        )
+
+        self.assertEqual(
+            decision,
+            (
+                "PASS",
+                "按业务规则：输入灵敏度类参数仅检查文本是否存在乱码；当前文本正常，跳过依据核验并判定PASS",
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

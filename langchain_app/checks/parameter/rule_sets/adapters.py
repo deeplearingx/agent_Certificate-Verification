@@ -11,6 +11,7 @@ comparisons or combine their final statuses.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -193,6 +194,22 @@ class InstrumentParameterAdapter:
 
 DEFAULT_PARAMETER_ADAPTER = InstrumentParameterAdapter(profile_id="")
 
+# The parameter-verification branch contains adapters for a different subset
+# of certificate layouts (counter and oscilloscope grouped tables).  The local
+# mainline parser/selector remains the source of truth for the default scan;
+# activating those adapters globally would silently change KB selection for
+# existing PDFs.  They can be enabled for a known compatible PDF batch with
+# ``PARAMETER_ENABLE_BRANCH_ADAPTERS=1``.
+def _branch_adapters_enabled() -> bool:
+    """Read the opt-in at call time so Streamlit/AppConfig can load ``.env``."""
+
+    return os.getenv("PARAMETER_ENABLE_BRANCH_ADAPTERS", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
 
 INSTRUMENT_PARAMETER_ADAPTERS: Tuple[InstrumentParameterAdapter, ...] = (
     InstrumentParameterAdapter(
@@ -223,6 +240,9 @@ def resolve_instrument_parameter_adapter(
     criterion: str = "",
 ) -> InstrumentParameterAdapter:
     """Return the single adapter registered for the resolved profile."""
+
+    if not _branch_adapters_enabled():
+        return DEFAULT_PARAMETER_ADAPTER
 
     for adapter in INSTRUMENT_PARAMETER_ADAPTERS:
         if adapter.matches(rule_context, criterion):

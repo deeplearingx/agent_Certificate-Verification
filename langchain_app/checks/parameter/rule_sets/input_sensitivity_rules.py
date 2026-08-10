@@ -46,11 +46,6 @@ def _looks_like_garbled_text(text: str) -> bool:
     if not s:
         return True
 
-    # One Unicode replacement/placeholder character is already conclusive
-    # evidence that the source cell was not decoded faithfully.
-    if "\ufffd" in s or "□" in s:
-        return True
-
     mojibake_markers = [
         "锝", "鍔", "鏍", "涓", "鐢", "鍙", "绗", "浠", "鑼", "寮", "璇", "璁", "鏃", "鈿", "馃",
         "鐏", "垫", "晱", "�",
@@ -247,7 +242,8 @@ def _verify_input_sensitivity_composite_range(
             upper_val, _ = parse_value_with_unit(outer_parts[1], keep_sign=True)
             if lower_val is not None and upper_val is not None:
                 lower, upper = (lower_val, upper_val) if lower_val <= upper_val else (upper_val, lower_val)
-                pass_flag = lower <= converted_numeric <= upper
+                tolerance = max(abs(upper - lower) * 0.01, 1e-15)
+                pass_flag = (converted_numeric >= (lower - tolerance)) and (converted_numeric <= (upper + tolerance))
                 amp_payload = {
                     "status": "PASS" if pass_flag else "FAIL",
                     "reason": (

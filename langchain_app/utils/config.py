@@ -11,8 +11,6 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
-from dotenv import load_dotenv
-
 
 ROOT_DIR = Path(__file__).resolve().parent.parent.parent
 

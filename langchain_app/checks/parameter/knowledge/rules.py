@@ -9,9 +9,7 @@ from collections import OrderedDict
 
 FREQUENCY_UNIT_PATTERN = r"(?<![A-Za-z])(?:hz|khz|mhz|ghz)\b"
 TIME_UNIT_PATTERN = r"(?<![A-Za-z])(?:s/d|s/m|min|h|s|ms|us|µs|μs|ns|ps)\b"
-VOLT_POWER_UNIT_PATTERN = (
-    r"(?:\b(?:v|mv|uv|dbm|db|dbc|dbc/hz|vpp|vp-p|mvpp|mvp-p|vrms|deg)\b|%|°)"
-)
+VOLT_POWER_UNIT_PATTERN = r"(?:\b(?:v|mv|uv|dbm|db|dbc|dbc/hz|vpp|vrms|deg)\b|%|°)"
 MOTION_UNIT_PATTERN = r"(?:m/s(?:2|3)?|m/s²|m/s³|m/s2|m/s3)"
 LENGTH_UNIT_PATTERN = r"(?<![A-Za-z])(?:mm|cm|m)(?![A-Za-z/])"
 
@@ -144,6 +142,7 @@ PERIOD_ACCURACY_SECTION_ALIASES = _unique_aliases(
         "falling edge delay time",
         "time interval between two single pulses",
         "pulse repetition period",
+        "duty cycle",
         "计时准确度",
         "周期准确度",
         "周期测量误差",
@@ -157,6 +156,7 @@ PERIOD_ACCURACY_SECTION_ALIASES = _unique_aliases(
         "上升沿延迟时间",
         "下降沿延迟时间",
         "两个单脉冲间的时间间隔",
+        "占空比",
     ),
     PERIOD_ACCURACY_ERROR_HEADER_ALIASES,
 )
@@ -175,6 +175,7 @@ PERIOD_ACCURACY_PARSER_SECTION_ALIASES = _unique_aliases(
         "continuous pulse width",
         "rising edge delay time",
         "falling edge delay time",
+        "duty cycle",
         "时间间隔",
         "周期",
         "时间测量准确度",
@@ -186,6 +187,7 @@ PERIOD_ACCURACY_PARSER_SECTION_ALIASES = _unique_aliases(
         "连续脉冲宽度",
         "上升沿延迟时间",
         "下降沿延迟时间",
+        "占空比",
     ),
     PERIOD_ACCURACY_ERROR_HEADER_ALIASES,
 )
@@ -309,10 +311,8 @@ SEMANTIC_CATALOG = OrderedDict(
                 "unit_family": "frequency",
                 "condition_axis": None,
                 "allowed_units": {"frequency"},
-                # CNAS 能力项选择只需要带宽指示值。证书允许误差是可选的
-                # 证书内部验收字段，缺失时不得阻止 CNAS 范围和 U 比较。
-                "required_fields": ("measure_value",),
-                "column_requirements": (("measure_value",),),
+                "required_fields": ("measure_value", "limit_value"),
+                "column_requirements": (("measure_value", "limit_value"),),
                 "section_aliases": (
                     "frequency bandwidth",
                     "frequecy bandwidth",
@@ -371,8 +371,8 @@ SEMANTIC_CATALOG = OrderedDict(
                 "unit_family": "ratio",
                 "condition_axis": None,
                 "allowed_units": {"ratio", "unknown"},
-                "required_fields": ("measure_value",),
-                "column_requirements": (("measure_value",), ("reference_value",)),
+                "required_fields": ("measure_value", "limit_value"),
+                "column_requirements": (("measure_value", "limit_value"),),
                 "section_aliases": ("overshoot", "过冲"),
                 "kb_measured_aliases": ("overshoot", "过冲"),
             },
@@ -742,6 +742,8 @@ SEMANTIC_CATALOG = OrderedDict(
                     "square wave amplitude",
                     "triangle wave amplitude",
                     "ramp wave amplitude",
+                    "amplitude flatness",
+                    "flatness",
                     "dc offset accuracy",
                     "dc offset",
                     "offset accuracy",
@@ -767,6 +769,8 @@ SEMANTIC_CATALOG = OrderedDict(
                     "方波输出幅度",
                     "三角波输出幅度",
                     "斜波输出幅度",
+                    "幅度平坦度",
+                    "平坦度",
                     "直流偏置准确度",
                     "直流偏置",
                     "偏置准确度",
@@ -1013,31 +1017,6 @@ SEMANTIC_CATALOG = OrderedDict(
                 ),
             },
         ),
-        (
-            "oscilloscope_unmatched",
-            {
-                # Dedicated terminal semantic for GJB 7691 rows whose CNAS
-                # matching axis is missing or whose measurand is explicitly
-                # uncovered.  Empty aliases ensure no generic certificate or
-                # KB row can enter this sink accidentally; only the gated
-                # oscilloscope adapter may assign it.
-                "task_intent": "manual_review",
-                "primary_quantity": "unknown",
-                "unit_family": "unknown",
-                "condition_axis": None,
-                "allowed_units": {
-                    "frequency",
-                    "time",
-                    "voltage_power",
-                    "ratio",
-                    "unknown",
-                },
-                "required_fields": (),
-                "column_requirements": (),
-                "section_aliases": (),
-                "kb_measured_aliases": (),
-            },
-        ),
     ]
 )
 
@@ -1121,8 +1100,6 @@ PARAMETER_NAME_RULES = {
     "position_consistency": list(_catalog_param_aliases("position_consistency")),
     "dynamic_range": list(_catalog_param_aliases("dynamic_range")),
     "spectral_purity": list(_catalog_param_aliases("spectral_purity")),
-    "amplitude_flatness": list(_catalog_param_aliases("amplitude_flatness")),
-    "duty_cycle": list(_catalog_param_aliases("duty_cycle")),
     "power_accuracy": list(_catalog_param_aliases("power_accuracy")),
     "frequency_accuracy": list(_catalog_param_aliases("frequency_accuracy")),
 }
@@ -1157,18 +1134,6 @@ KB_MEASURED_RULES = {
     "position_consistency": list(SEMANTIC_CATALOG["position_consistency"]["kb_measured_aliases"]),
     "dynamic_range": list(SEMANTIC_CATALOG["dynamic_range"]["kb_measured_aliases"]),
     "spectral_purity": list(SEMANTIC_CATALOG["spectral_purity"]["kb_measured_aliases"]),
-    "rise_time": list(SEMANTIC_CATALOG["rise_time"]["kb_measured_aliases"]),
-    "overshoot": list(SEMANTIC_CATALOG["overshoot"]["kb_measured_aliases"]),
-    "amplitude_flatness": list(SEMANTIC_CATALOG["amplitude_flatness"]["kb_measured_aliases"]),
-    "duty_cycle": list(SEMANTIC_CATALOG["duty_cycle"]["kb_measured_aliases"]),
-    # CNAS 在 JJG 840 函数发生器能力中使用过于宽泛的“幅度”。
-    # 单独保留为函数发生器电压幅度别名，不能并入通用 power_accuracy，
-    # 否则其他仪器中的调制幅度、幅度平坦度等也可能被误判为输出电压幅度。
-    "function_generator_voltage_amplitude": [
-        "voltage_amplitude",
-        "voltage amplitude",
-        "幅度",
-    ],
     "power_accuracy": list(SEMANTIC_CATALOG["power_accuracy"]["kb_measured_aliases"]),
 }
 
@@ -1188,8 +1153,6 @@ STRUCTURED_PREFILTER_TARGETS = {
     # 两者都放进候选池后，再由时间轴排序挑选更贴近点位的条目，避免像 JJG238
     # 这种含双段时间范围的能力被过早过滤掉。
     ("accuracy_check", "period"): {"period_accuracy", "period_range"},
-    ("flatness_check", "amplitude_flatness"): {"amplitude_flatness"},
-    ("accuracy_check", "duty_cycle"): {"duty_cycle"},
     ("accuracy_check", "power"): {"power_accuracy"},
     ("accuracy_check", "vswr"): {"vswr_accuracy"},
     ("accuracy_check", "impedance"): {"impedance_accuracy"},

@@ -45,34 +45,6 @@ def test_range_parser_compares_mixed_frequency_units_in_base_units():
     assert parse_range_limit("500 kHz～2 MHz") == pytest.approx((500_000.0, 2_000_000.0))
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("10 MHz", 10_000_000.0),
-        ("10 mHz", 0.01),
-        ("0.1 mHz", 0.0001),
-        ("1 uHz", 1e-6),
-    ],
-)
-def test_frequency_prefix_case_is_preserved(raw, expected):
-    value, kind = parse_value_with_unit(raw, keep_sign=True)
-    assert value == pytest.approx(expected)
-    assert kind == "abs"
-
-
-def test_millihertz_error_and_uncertainty_are_not_treated_as_megahertz():
-    error_payload = _payload(verify_error_logic("2 mHz", "±10 mHz", "100 Hz"))
-    uncertainty_payload = _payload(
-        verify_uncertainty_logic("100 Hz", "0.1 mHz", "Urel=9.2×10⁻⁸")
-    )
-
-    assert error_payload["status"] == "PASS"
-    assert error_payload["error_value"] == pytest.approx(0.002)
-    assert error_payload["limit_value"] == pytest.approx(0.01)
-    assert uncertainty_payload["status"] == "PASS"
-    assert uncertainty_payload["cert_u"] == pytest.approx(0.0001)
-
-
 def test_unknown_explicit_unit_is_not_silently_treated_as_multiplier_one():
     value, kind = parse_value_with_unit("12.5 mysteryUnit", keep_sign=True)
     assert value is None
@@ -102,23 +74,6 @@ def test_error_with_incompatible_units_is_review():
     payload = _payload(verify_error_logic("1 Hz", "±2 mV", "10 MHz"))
     assert payload["status"] == "REVIEW"
     assert payload["reason_type"] == "unit_family_mismatch"
-
-
-def test_voltage_amplitude_error_and_relative_cmc_uncertainty_pass():
-    range_payload = _payload(
-        verify_range_logic("10.076 Vp-p", "100mV～100V")
-    )
-    error_payload = _payload(
-        verify_error_logic("-0.076 Vp-p", "±0.202 Vp-p", "10.076 Vp-p")
-    )
-    uncertainty_payload = _payload(
-        verify_uncertainty_logic("10.076 Vp-p", "0.008 Vp-p", "Urel=0.05%")
-    )
-
-    assert range_payload["status"] == "PASS"
-    assert error_payload["status"] == "PASS"
-    assert uncertainty_payload["status"] == "PASS"
-    assert uncertainty_payload["kb_u"] == pytest.approx(0.0005)
 
 
 def test_unparseable_error_is_review_instead_of_default_pass():

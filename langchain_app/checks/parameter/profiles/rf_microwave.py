@@ -12,7 +12,7 @@ RF_MICROWAVE_PROFILES = (
         profile_id="rf_microwave.signal_source",
         display_name="射频/微波信号源与相关仪器",
         family="rf_microwave",
-        instrument_aliases=("射频", "微波", "信号源", "矢量信号", "频谱", "网络分析"),
+        instrument_aliases=("射频", "微波", "信号源", "信号发生器", "矢量信号", "频谱", "网络分析"),
         semantic_targets=(
             "frequency_accuracy",
             "power_accuracy",
