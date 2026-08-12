@@ -48,6 +48,15 @@ def _is_windows_platform() -> bool:
     return sys.platform.startswith("win")
 
 
+def resolve_mineru_backend(backend: str) -> str:
+    """Resolve the backend that MinerU will actually receive on this platform."""
+    normalized = str(backend or "").strip().lower()
+    if not _is_windows_platform() or normalized != "hybrid-auto-engine":
+        return backend
+    override = str(os.getenv("MINERU_WINDOWS_HYBRID_BACKEND", "") or "").strip()
+    return override or "hybrid-transformers"
+
+
 def resolve_windows_ai_cache_root() -> Path | None:
     if not _is_windows_platform():
         return None

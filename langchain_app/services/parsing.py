@@ -28,7 +28,11 @@ from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signatu
 from langchain_app.services.mineru_caption_repair import (
     table_caption_boundary_repair_config,
 )
-from langchain_app.utils.runtime_cache import apply_default_windows_ai_cache_env, get_mineru_tmp_dir
+from langchain_app.utils.runtime_cache import (
+    apply_default_windows_ai_cache_env,
+    get_mineru_tmp_dir,
+    resolve_mineru_backend,
+)
 from langchain_app.utils.config import AppConfig
 
 
@@ -103,14 +107,14 @@ def _pdf_md_parser_version() -> str:
     return digest.hexdigest()[:16]
 
 
-def _pdf_md_parser_config(lang: str) -> dict:
+def _pdf_md_parser_config(lang: str, *, backend: str) -> dict:
     """
     收集会影响 Markdown 解析结果的配置。
 
     环境变量没有配置时，使用项目当前默认值。
     """
     return {
-        "backend": _PDF_MD_BACKEND,
+        "backend": backend,
         "method": _PDF_MD_METHOD,
         "lang": str(lang or "ch"),
         "lmdeploy_backend": str(
@@ -219,6 +223,7 @@ def _build_pdf_md_cache_metadata(
     pdf_path: Path,
     *,
     lang: str,
+    backend: str,
 ) -> dict:
     """
     根据当前 PDF、代码版本和解析配置，
@@ -234,7 +239,7 @@ def _build_pdf_md_cache_metadata(
         "source_sha256": _sha256_file(pdf_path),
         "source_size": int(source_stat.st_size),
         "parser_version": _pdf_md_parser_version(),
-        "parser_config": _pdf_md_parser_config(lang),
+        "parser_config": _pdf_md_parser_config(lang, backend=backend),
     }
 
 
@@ -757,6 +762,7 @@ def _rerun_hybrid_per_page(
     pdf_path: Path,
     output_dir: Path,
     lang: str,
+    backend: str,
     debug_output_dir: Optional[Path] = None,
     hooks=None,
 ) -> Path:
@@ -779,7 +785,7 @@ def _rerun_hybrid_per_page(
             path_list=[pdf_path],
             output_dir=str(page_output_dir),
             lang=lang,
-            backend="hybrid-auto-engine",
+            backend=backend,
             method="auto",
             lmdeploy_backend="pytorch",
             start_page_id=page_index,
@@ -828,6 +834,7 @@ def pdf_to_md_first_step(
         return None
 
     stem = pdf_path.stem
+    effective_backend = resolve_mineru_backend(_PDF_MD_BACKEND)
 
     # 确保 Markdown 输出目录存在。
     config.local_md_dir.mkdir(
@@ -846,6 +853,7 @@ def pdf_to_md_first_step(
         _build_pdf_md_cache_metadata(
             pdf_path,
             lang=lang,
+            backend=effective_backend,
         )
     )
     debug_output_dir = (
@@ -930,13 +938,13 @@ def pdf_to_md_first_step(
             import pdf_md  # type: ignore
 
             try:
-                _apply_default_mineru_runtime_env("hybrid-auto-engine")
+                _apply_default_mineru_runtime_env(effective_backend)
                 parse_log = _run_pdf_md_parse_with_capture(
                     pdf_md,
                     path_list=[pdf_path],
                     output_dir=str(tmp_out_dir),
                     lang=lang,
-                    backend=_PDF_MD_BACKEND,
+                    backend=effective_backend,
                     method=_PDF_MD_METHOD,
                     lmdeploy_backend=(
                         _PDF_MD_LMDEPLOY_BACKEND
@@ -980,6 +988,9 @@ def pdf_to_md_first_step(
                     ),
                     hooks=hooks,
                 )
+                actual_backend = "pipeline"
+            else:
+                actual_backend = effective_backend
             if _mineru_internal_engine_error_count(parse_log) > 0:
                 if hooks:
                     hooks.emit_info(
@@ -990,9 +1001,11 @@ def pdf_to_md_first_step(
                     pdf_path=pdf_path,
                     output_dir=tmp_out_dir,
                     lang=lang,
+                    backend=effective_backend,
                     debug_output_dir=debug_output_dir,
                     hooks=hooks,
                 )
+                actual_backend = effective_backend
             else:
                 md_path = _collect_single_md_file(tmp_out_dir)
             if stop_event is not None and stop_event.is_set():
@@ -1011,6 +1024,7 @@ def pdf_to_md_first_step(
                 config.local_md_dir / f"{stem}.md",
             )
             if fallback_path is not None:
+                expected_cache_metadata["parser_config"]["backend"] = "pymupdf-text"
                 _write_pdf_md_cache_metadata(
                     fallback_path,
                     expected_cache_metadata,
@@ -1043,6 +1057,7 @@ def pdf_to_md_first_step(
 
         # 只有 Markdown成功生成并复制后，
         # 才写入与它匹配的 metadata。
+        expected_cache_metadata["parser_config"]["backend"] = actual_backend
         _write_pdf_md_cache_metadata(
             dst_md_path,
             expected_cache_metadata,
