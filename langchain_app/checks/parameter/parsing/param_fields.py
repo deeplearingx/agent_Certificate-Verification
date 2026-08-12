@@ -176,6 +176,14 @@ def _extract_param_condition_text(param: Dict[str, Any]) -> str:
 
 def _extract_param_measure_value(param: Dict[str, Any]) -> str:
     contract = _get_parameter_contract(param)
+    # Tables headed ``标称值 / 标准值 / 误差`` describe the standard reading
+    # against a nominal set point.  Keep that pair distinct so the source
+    # consistency guard can verify ``standard - nominal = error``.
+    row_shape = _coerce_text(contract.get("row_shape"))
+    contract_nominal = contract_source_value(contract, "nominal_value")
+    contract_reference = contract_source_value(contract, "reference_value")
+    if row_shape in {"nominal_reference_error_u", "item_nominal_reference_error_u"} and contract_nominal and contract_reference:
+        return contract_reference
     contract_measure = contract_source_value(contract, "measure_value")
     if contract_measure:
         return contract_measure
@@ -366,6 +374,11 @@ def _point_value_can_serve_as_measure(
 
 def _extract_param_reference_value(param: Dict[str, Any]) -> str:
     contract = _get_parameter_contract(param)
+    row_shape = _coerce_text(contract.get("row_shape"))
+    contract_nominal = contract_source_value(contract, "nominal_value")
+    contract_reference = contract_source_value(contract, "reference_value")
+    if row_shape in {"nominal_reference_error_u", "item_nominal_reference_error_u"} and contract_nominal and contract_reference:
+        return contract_nominal
     contract_reference = contract_source_value(contract, "reference_value")
     if contract_reference:
         return contract_reference

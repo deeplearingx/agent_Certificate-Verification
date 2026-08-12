@@ -10,6 +10,8 @@ import sys
 import os
 import subprocess
 
+from langchain_app.utils.runtime_cache import apply_default_windows_ai_cache_env
+
 # 添加项目根目录到路径
 project_root = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, project_root)
@@ -52,6 +54,8 @@ def run_quick_test():
 def run_app():
     """运行应用"""
     try:
+        apply_default_windows_ai_cache_env()
+
         print()
         print("=" * 60)
         print("启动 Streamlit 应用")
@@ -101,6 +105,8 @@ def run_migration_test():
 
 def main():
     """主函数"""
+    apply_default_windows_ai_cache_env()
+
     print("LangChain 重构版 - 智能文档核验系统")
     print()
 

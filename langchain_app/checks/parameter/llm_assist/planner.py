@@ -161,6 +161,8 @@ class PlannerRequestResult(BaseModel):
     error_code: str = ""
     error_message: str = ""
     error_stage: str = ""
+    attempt_count: int = 0
+    retried_structured_parse: bool = False
 
     if ConfigDict is not None:
         model_config = ConfigDict(extra="forbid")
@@ -786,47 +788,55 @@ def request_planner_decision(
         raw_field_summary=raw_field_summary,
         candidate_summaries=candidate_summaries,
     )
-    try:
-        decision = llm_client.invoke_structured(
-            user_prompt=prompt,
-            output_model=output_model,
-            system_prompt=(
-                "你只输出受约束的参数语义规划。"
-                "不得输出 PASS/FAIL。"
-            ),
-        )
-        if decision is None:
-            return PlannerRequestResult(
-                decision=None,
-                request_ok=False,
-                error_code="EmptyResponseError",
-                error_message="planner returned empty structured response",
-                error_stage="structured_parse",
+    # 只对“模型已返回、但结构化解析失败”补一次相同约束的重试。网络、鉴权等
+    # 外部错误不重试，避免隐性放大调用；重试也只负责得到合法的规划决策，不能
+    # 绕过后续候选、单位、量程与不确定度校验。
+    for attempt in range(1, 3):
+        retrying = attempt == 2
+        attempt_prompt = prompt
+        if retrying:
+            attempt_prompt += (
+                "\n上一次响应无法按 schema 解析。请仅重新输出一个完全符合 schema 的结构化决策；"
+                "不得增加解释性文本，不得输出 PASS/FAIL。"
             )
-        coerced = _coerce_planner_decision(
-            decision,
-            candidate_summaries=candidate_summaries,
-        )
-        if coerced is None:
-            return PlannerRequestResult(
-                decision=None,
-                request_ok=False,
-                error_code="StructuredParseError",
-                error_message="planner returned unsupported structured payload",
-                error_stage="structured_parse",
+        try:
+            decision = llm_client.invoke_structured(
+                user_prompt=attempt_prompt,
+                output_model=output_model,
+                system_prompt=(
+                    "你只输出受约束的参数语义规划。"
+                    "不得输出 PASS/FAIL。"
+                ),
             )
-        return PlannerRequestResult(decision=coerced, request_ok=True)
-    except Exception as exc:
-        from langchain_app.core.llm_client import describe_llm_exception
+            if decision is None:
+                raise ValueError("planner returned empty structured response")
+            coerced = _coerce_planner_decision(
+                decision,
+                candidate_summaries=candidate_summaries,
+            )
+            if coerced is None:
+                raise ValueError("planner returned unsupported structured payload")
+            return PlannerRequestResult(
+                decision=coerced,
+                request_ok=True,
+                attempt_count=attempt,
+                retried_structured_parse=retrying,
+            )
+        except Exception as exc:
+            from langchain_app.core.llm_client import describe_llm_exception
 
-        details = describe_llm_exception(exc)
-        return PlannerRequestResult(
-            decision=None,
-            request_ok=False,
-            error_code=details["error_code"],
-            error_message=details["error_message"],
-            error_stage=details["error_stage"],
-        )
+            details = describe_llm_exception(exc)
+            if details["error_stage"] == "structured_parse" and not retrying:
+                continue
+            return PlannerRequestResult(
+                decision=None,
+                request_ok=False,
+                error_code=details["error_code"],
+                error_message=details["error_message"],
+                error_stage=details["error_stage"],
+                attempt_count=attempt,
+                retried_structured_parse=retrying,
+            )
 
 
 def validate_planner_decision(

@@ -17,6 +17,14 @@ from ...judgment.validator import verify_range_logic
 from .base import RangeEvalContext, NO_AMBIGUITY
 from .reference_oscillator import ReferenceOscillatorRangeHandler
 from .input_sensitivity import InputSensitivityRangeHandler
+from .capability_scope import (
+    DynamicRangeCapabilityScopeHandler,
+    JitterCapabilityScopeHandler,
+    ModulationQualityCapabilityScopeHandler,
+    PowerAccuracyCapabilityScopeHandler,
+    TransmissionDelayCapabilityScopeHandler,
+    TransmissionDelayConsistencyCapabilityScopeHandler,
+)
 from .scope_function import (
     FrequencyBandwidthRangeHandler,
     RiseTimeRangeHandler,
@@ -30,6 +38,12 @@ from .scope_function import (
 SEMANTIC_RANGE_HANDLERS: Tuple[Any, ...] = (
     ReferenceOscillatorRangeHandler(),
     InputSensitivityRangeHandler(),
+    DynamicRangeCapabilityScopeHandler(),
+    ModulationQualityCapabilityScopeHandler(),
+    PowerAccuracyCapabilityScopeHandler(),
+    TransmissionDelayCapabilityScopeHandler(),
+    TransmissionDelayConsistencyCapabilityScopeHandler(),
+    JitterCapabilityScopeHandler(),
     FrequencyBandwidthRangeHandler(),
     RiseTimeRangeHandler(),
     OvershootRangeHandler(),

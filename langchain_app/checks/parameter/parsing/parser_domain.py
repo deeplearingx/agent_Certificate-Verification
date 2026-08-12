@@ -374,6 +374,20 @@ def _parse_value_to_base_unit(value_str: str, unit_type: str) -> Optional[float]
                 'gw': 1_000_000_000.0,
             },
         },
+        # dBm is logarithmic, so it is deliberately not converted to W here.
+        # Capability-scope matching only compares like-for-like dBm values;
+        # retaining the dBm scale preserves the correct ordering and avoids
+        # silently treating dBm as a linear watt unit.
+        'dbm': {
+            'pattern': r'([-+]?\d+(?:\.\d+)?)\s*(dBm)',
+            'multipliers': {'dBm': 1.0, 'dbm': 1.0},
+        },
+        # dB is a dimensionless logarithmic ratio.  Keep it distinct from
+        # dBm/dBW/dBc so scope matching never authorizes a cross-unit match.
+        'ratio_db': {
+            'pattern': r'([-+]?\d+(?:\.\d+)?)\s*(dB)(?![A-Za-z])',
+            'multipliers': {'dB': 1.0, 'db': 1.0},
+        },
         'time': {
             'pattern': r'([\d.]+)\s*(ns|μs|us|ms|s|min|h|d|天|小时|分钟)',
             'multipliers': {
@@ -477,6 +491,18 @@ def _parse_range_to_base_units(range_str: str, unit_type: str) -> Optional[Tuple
                 'gw': 1_000_000_000.0,
             },
         },
+        # See _parse_value_to_base_unit: dBm values remain on their shared
+        # logarithmic scale for same-unit capability-scope comparisons.
+        'dbm': {
+            'pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(dBm)\s*[~～]\s*([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(dBm)',
+            'single_pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(dBm)',
+            'multipliers': {'dBm': 1.0, 'dbm': 1.0},
+        },
+        'ratio_db': {
+            'pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(dB)(?![A-Za-z])\s*[~～]\s*([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(dB)(?![A-Za-z])',
+            'single_pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(dB)(?![A-Za-z])',
+            'multipliers': {'dB': 1.0, 'db': 1.0},
+        },
         'time': {
             'pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(ps|ns|μs|us|ms|s/d|s/m|s|min|h|d|天|小时|分钟)\s*[~～]\s*([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(ps|ns|μs|us|ms|s/d|s/m|s|min|h|d|天|小时|分钟)',
             'single_pattern': r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*(ps|ns|μs|us|ms|s/d|s/m|s|min|h|d|天|小时|分钟)',
@@ -536,6 +562,34 @@ def _parse_range_to_base_units(range_str: str, unit_type: str) -> Optional[Tuple
                 if multiplier is None:
                     return None
 
+                lower_val = lower_num * multiplier
+                upper_val = upper_num * multiplier
+                return (min(lower_val, upper_val), max(lower_val, upper_val))
+            except (ValueError, KeyError):
+                return None
+
+    # CNAS capability ranges frequently put a shared logarithmic unit only
+    # after the right endpoint, e.g. ``(-130～-20)dBm`` or ``3～10dB``.
+    # Do not fall through to ``single_pattern`` in that case: it would reduce
+    # the range to the right endpoint and incorrectly exclude valid points.
+    if unit_type in {'dbm', 'ratio_db'}:
+        unit_token = 'dBm' if unit_type == 'dbm' else r'dB(?![A-Za-z])'
+        shared_suffix_pattern = (
+            r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*[~～]\s*'
+            r'([<>]?)\s*([-+]?\d+(?:\.\d+)?)\s*'
+            rf'({unit_token})'
+        )
+        match = re.search(shared_suffix_pattern, clean_str)
+        if not match:
+            match = re.search(shared_suffix_pattern, clean_str, re.IGNORECASE)
+        if match:
+            try:
+                lower_num = float(match.group(2))
+                upper_num = float(match.group(4))
+                suffix_unit = match.group(5)
+                multiplier = _get_multiplier(suffix_unit, config['multipliers'])
+                if multiplier is None:
+                    return None
                 lower_val = lower_num * multiplier
                 upper_val = upper_num * multiplier
                 return (min(lower_val, upper_val), max(lower_val, upper_val))

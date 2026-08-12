@@ -5,6 +5,7 @@ CNAS 校准数据库检索服务
 """
 
 from pathlib import Path
+import re
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
@@ -180,6 +181,24 @@ def create_cnas_retrieval_service(config, embedding_function=None) -> CnasRetrie
 
 # ==================== 业务方法 ====================
 
+def _criterion_file_code(criterion: str) -> str:
+    """Return the importer-compatible exact CNAS basis key.
+
+    CNAS metadata stores specialist standards such as ``JJF(电子)0029`` as
+    ``JJF电子0029``.  A plain vector query can return an unrelated top-1 record,
+    so criterion scope checks must filter by this canonical key first.
+    """
+    match = re.search(
+        r"\b(JJ[GF]|GJB)\s*(?:[（(]\s*([^（）)]+?)\s*[）)])?\s*(\d+)",
+        str(criterion or ""),
+        re.IGNORECASE,
+    )
+    if not match:
+        return ""
+    qualifier = re.sub(r"\s+", "", match.group(2) or "")
+    return f"{match.group(1).upper()}{qualifier}{match.group(3)}"
+
+
 def search_calibration_by_criterion(
     criterion: str,
     config,
@@ -197,4 +216,6 @@ def search_calibration_by_criterion(
         RetrievalResponse: 检索结果（含诊断码）
     """
     service = create_cnas_retrieval_service(config)
-    return service.search_calibration_data(criterion, k)
+    file_code = _criterion_file_code(criterion)
+    filter_condition = {"file_code": file_code} if file_code else None
+    return service.search_calibration_data(criterion, k, filter_condition)

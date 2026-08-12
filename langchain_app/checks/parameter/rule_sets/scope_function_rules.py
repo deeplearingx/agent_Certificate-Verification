@@ -36,6 +36,20 @@ def one_sided_mode(spec_text: str) -> str:
     return ""
 
 
+def one_sided_operator(spec_text: str) -> str:
+    """Return the explicit strict/inclusive operator from a one-sided limit."""
+    text = str(spec_text or "")
+    if re.search(r"[≥⩾]|>=|不小于|不低于", text):
+        return ">="
+    if re.search(r"[≤⩽]|<=|不大于|不高于", text):
+        return "<="
+    if re.search(r">|大于", text):
+        return ">"
+    if re.search(r"<|小于", text):
+        return "<"
+    return ""
+
+
 def _strip_bound_operator(spec_text: str) -> str:
     text = _LOWER_BOUND_RE.sub(" ", str(spec_text or ""))
     text = _UPPER_BOUND_RE.sub(" ", text)
@@ -75,8 +89,17 @@ def verify_oscilloscope_one_sided(measure_text: str, spec_text: str) -> Dict[str
     if measured is None or bound is None:
         return {"status": "REVIEW", "reason": "单边限或指示值无法解析，需人工复核", "calc_type": "range"}
 
-    pass_flag = measured >= bound if mode == "lower" else measured <= bound
-    op = "≥" if mode == "lower" else "≤"
+    operator = one_sided_operator(spec_text)
+    pass_flag = {
+        ">": measured > bound,
+        ">=": measured >= bound,
+        "<": measured < bound,
+        "<=": measured <= bound,
+    }.get(operator, measured >= bound if mode == "lower" else measured <= bound)
+    op = {">": ">", ">=": "≥", "<": "<", "<=": "≤"}.get(
+        operator,
+        "≥" if mode == "lower" else "≤",
+    )
     return {
         "status": "PASS" if pass_flag else "FAIL",
         "reason": f"指示值({measure_text}) 对单边限({op}{_strip_bound_operator(spec_text)}) 判定{'通过' if pass_flag else '不通过'}",

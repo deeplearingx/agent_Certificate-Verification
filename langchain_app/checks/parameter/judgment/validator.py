@@ -470,7 +470,15 @@ def _canonical_display_unit(unit: str) -> str:
     return unit
 
 
-def _format_uncertainty_display(raw_u: str, value: Optional[float], *, measure_val: str = "", kind: str = "unknown", converted: bool = False) -> str:
+def _format_uncertainty_display(
+    raw_u: str,
+    value: Optional[float],
+    *,
+    measure_val: str = "",
+    kind: str = "unknown",
+    converted: bool = False,
+    converted_label: str = "折算值",
+) -> str:
     raw_text = _coerce_text(raw_u)
     if raw_text and any(sep in raw_text for sep in ("~", "～")):
         return raw_text
@@ -481,8 +489,8 @@ def _format_uncertainty_display(raw_u: str, value: Optional[float], *, measure_v
     if converted:
         m_val, _ = parse_value_with_unit(measure_val, keep_sign=True)
         if m_val is not None and m_val != 0:
-            return f"{abs(value) * abs(m_val):.6g} (折算值)"
-        return f"{value:.6g} (折算值)"
+            return f"{abs(value) * abs(m_val):.6g} ({converted_label})"
+        return f"{value:.6g} ({converted_label})"
     return f"{value:.6g}"
 
 
@@ -828,8 +836,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
         if discrete_points and _is_discrete_frequency_point_list(str(range_str)):
             matched_point = None
             for candidate in discrete_points:
-                candidate_tol = max(abs(candidate) * 1e-9, 1e-12)
-                if abs(m_val - candidate) <= candidate_tol:
+                if abs(m_val - candidate) <= 0.0:
                     matched_point = candidate
                     break
 
@@ -846,7 +853,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
             range_lower_upper = parse_range_limit(range_str)
             if range_lower_upper is not None:
                 lower, upper = range_lower_upper
-                tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+                tolerance = 0.0
                 pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
@@ -862,7 +869,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
             abs_val = abs(m_val)
             if kind == "range":
                 lower, upper = symmetric_limit[1], symmetric_limit[2]
-                tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+                tolerance = 0.0
                 pass_flag = (abs_val >= (lower - tolerance)) and (abs_val <= (upper + tolerance))
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
@@ -873,7 +880,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
                 return json.dumps({"status": status, "reason": reason, "calc_type": "range"}, ensure_ascii=False)
             if kind == "limit":
                 thr = symmetric_limit[1]
-                tolerance = max(abs(thr) * 1e-9, 1e-12)
+                tolerance = 0.0
                 pass_flag = abs_val <= (thr + tolerance)
                 status = "PASS" if pass_flag else "FAIL"
                 reason = (
@@ -886,7 +893,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
         range_lower_upper = parse_range_limit(range_str)
         if range_lower_upper is not None:
             lower, upper = range_lower_upper
-            tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+            tolerance = 0.0
             mixed_units = _has_mixed_units(str(range_str))
             display_range = str(range_str).strip() if mixed_units else f"[{_fmt_with_unit(lower, range_unit)}, {_fmt_with_unit(upper, range_unit)}]"
 
@@ -901,7 +908,7 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
             if single_limit is not None:
                 op, thr = single_limit
                 pass_flag = False
-                tolerance = max(abs(thr) * 1e-9, 1e-12)
+                tolerance = 0.0
                 if op == "<":
                     pass_flag = m_val < (thr + tolerance)
                 elif op == "<=":
@@ -994,7 +1001,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                             ensure_ascii=False,
                         )
                     err_ratio = abs(err_abs) / abs(measure_abs)
-                tolerance = max(abs(limit_ratio) * 0.001, 1e-15)
+                tolerance = 0.0
                 ok = err_ratio <= (limit_ratio + tolerance)
                 return json.dumps(
                     {
@@ -1010,7 +1017,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                     },
                     ensure_ascii=False,
                 )
-            tolerance = max(abs(thr) * 0.001, 1e-15)
+            tolerance = 0.0
             if op == "<":
                 ok = err_value < (thr + tolerance)
             elif op == "<=":
@@ -1062,7 +1069,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                         ensure_ascii=False,
                     )
                 err_ratio = abs(err_abs) / abs(measure_abs)
-            tolerance = max(abs(limit_ratio) * 0.001, 1e-15)
+            tolerance = 0.0
             ok = err_ratio <= (limit_ratio + tolerance)
             return json.dumps(
                 {
@@ -1085,7 +1092,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
             err_abs = abs(err_value)
             if kind == "range":
                 lower, upper = symmetric_limit[1], symmetric_limit[2]
-                tolerance = max(abs(upper - lower) * 0.001, 1e-15)
+                tolerance = 0.0
                 ok = (err_abs >= (lower - tolerance)) and (err_abs <= (upper + tolerance))
                 return json.dumps(
                     {
@@ -1103,7 +1110,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
                 )
             if kind == "limit":
                 thr = symmetric_limit[1]
-                tolerance = max(abs(thr) * 0.001, 1e-15)
+                tolerance = 0.0
                 ok = abs(err_value) <= (thr + tolerance)
                 return json.dumps(
                     {
@@ -1125,7 +1132,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
             lower, upper = range_limit
             if lower > upper:
                 lower, upper = upper, lower
-            tolerance = max(abs(upper - lower) * 0.001, 1e-15)
+            tolerance = 0.0
             ok = (err_value >= (lower - tolerance)) and (err_value <= (upper + tolerance))
             return json.dumps(
                 {
@@ -1152,7 +1159,7 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
 
         err_abs = abs(err_value)
         limit_abs = abs(limit_value)
-        tolerance = max(limit_abs * 0.001, 1e-15)
+        tolerance = 0.0
         if err_abs <= (limit_abs + tolerance):
             return json.dumps(
                 {
@@ -1182,7 +1189,13 @@ def verify_error_logic(error_val: Any, limit_val: str, measure_val: Any = None) 
         )
 
 
-def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
+def verify_uncertainty_logic(
+    measure_val: Any,
+    cert_u: str,
+    kb_u: str,
+    *,
+    relative_reference_label: str = "测量值",
+) -> str:
     """
     不确定度核验逻辑（与原始 core/uncertainty_verifier.py 完全一致）
     """
@@ -1241,7 +1254,7 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
                 return json.dumps(
                     {
                         "status": "REVIEW",
-                        "reason": "相对不确定度需要测量值换算为绝对值，但测量值缺失或为0，需人工核验",
+                        "reason": f"相对不确定度需要按{relative_reference_label}换算为绝对值，但{relative_reference_label}缺失或为0，需人工核验",
                         "cert_u": cert_upper if cert_is_interval else cert_lower,
                         "kb_u": kb_upper if kb_is_interval else kb_lower,
                         "cert_u_display": _format_uncertainty_display(
@@ -1258,7 +1271,7 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
                             kind=kb_kind,
                             converted=kb_kind == "relative" and not kb_is_interval,
                         ),
-                        "conversion_summary": "测量值缺失，无法将相对不确定度换算为绝对值",
+                        "conversion_summary": f"{relative_reference_label}缺失，无法将相对不确定度换算为绝对值",
                         "comparison_mode": "interval_bounds" if interval_mode else "normalized_abs",
                         "cert_kind": cert_kind,
                         "kb_kind": kb_kind,
@@ -1275,7 +1288,10 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
                 kb_upper_cmp = kb_upper * base_for_rel
 
         compare_scale = max(abs(kb_upper_cmp), abs(kb_lower_cmp), abs(cert_upper_cmp), abs(cert_lower_cmp))
-        tolerance = max(compare_scale * 0.001, 1e-15)
+        # 不确定度常见于 10^-12～10^-15 量级。0.1% 的业务容差会在区间
+        # 两端量级差异较大时掩盖真实的“低于能力下限”；这里仅保留浮点
+        # 表示级别的容差，边界相等仍可稳定判定为通过。
+        tolerance = 0.0
         cert_display = _format_uncertainty_display(
             cert_u,
             cert_upper if cert_is_interval else cert_lower,
@@ -1289,26 +1305,26 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
             measure_val=measure_val,
             kind=kb_kind,
             converted=kb_kind == "relative" and not both_relative and not kb_is_interval,
+            converted_label=f"按{relative_reference_label}折算",
         )
         conversion_summary = f"证书={cert_display}; KB={kb_display}"
 
         if interval_mode:
-            if cert_lower_cmp >= (kb_upper_cmp - tolerance):
+            # 项目需求将 KB CMC 解释为机构可报能力的下限，而非最大允许
+            # 不确定度。证书 U 不能低报：其区间只要不整体低于 KB 区间，
+            # 即可视为满足；整体低于才是不满足。
+            if cert_upper_cmp < (kb_lower_cmp - tolerance):
                 reason_text = (
                     f"证书区间[{to_plain_decimal(cert_lower_cmp)}, {to_plain_decimal(cert_upper_cmp)}] "
-                    f"≥ KB区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}]，按上下界比较"
-                )
-                status = "PASS"
-            elif cert_upper_cmp < (kb_lower_cmp + tolerance):
-                reason_text = (
-                    f"证书区间[{to_plain_decimal(cert_lower_cmp)}, {to_plain_decimal(cert_upper_cmp)}] "
-                    f"< KB区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}]，按上下界比较"
+                    f"整体低于 KB CMC区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}]，"
+                    "低于能力库声明的可报能力下限"
                 )
                 status = "FAIL"
             else:
                 reason_text = (
                     f"证书区间[{to_plain_decimal(cert_lower_cmp)}, {to_plain_decimal(cert_upper_cmp)}] "
-                    f"与 KB区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}] 存在重叠，按区间规则判定为 PASS"
+                    f"与 KB CMC区间[{to_plain_decimal(kb_lower_cmp)}, {to_plain_decimal(kb_upper_cmp)}]重叠或不低于，"
+                    "满足可报能力下限要求"
                 )
                 status = "PASS"
             return json.dumps(
@@ -1334,15 +1350,15 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
         kb_u_abs = abs(kb_lower_cmp)
 
         if cert_kind == "relative" or kb_kind == "relative":
-            converted_note = "，已将相对不确定度按测量值换算为绝对不确定度后比较"
+            converted_note = f"，已将相对不确定度按{relative_reference_label}换算为绝对不确定度后比较"
         else:
             converted_note = ""
 
         if cert_u_abs >= (kb_u_abs - tolerance):
             if both_relative:
-                reason_text = f"证书不确定度({cert_u}) ≥ 知识库要求({kb_u})，均为相对不确定度，直接比较系数"
+                reason_text = f"证书不确定度({cert_u}) ≥ 知识库CMC({kb_u})，均为相对不确定度，直接比较系数"
             else:
-                reason_text = f"证书不确定度({cert_u}) ≥ 知识库要求({kb_u}){converted_note}"
+                reason_text = f"证书不确定度({cert_u}) ≥ 知识库CMC({kb_u}){converted_note}"
             return json.dumps(
                 {
                     "status": "PASS",
@@ -1362,9 +1378,9 @@ def verify_uncertainty_logic(measure_val: Any, cert_u: str, kb_u: str) -> str:
             )
         else:
             if both_relative:
-                reason_text = f"证书不确定度({cert_u}) < 知识库要求({kb_u})，均为相对不确定度，直接比较系数"
+                reason_text = f"证书不确定度({cert_u}) < 知识库CMC({kb_u})，均为相对不确定度，低于可报能力下限"
             else:
-                reason_text = f"证书不确定度({cert_u}) < 知识库要求({kb_u}){converted_note}"
+                reason_text = f"证书不确定度({cert_u}) < 知识库CMC({kb_u})，低于可报能力下限{converted_note}"
             return json.dumps(
                 {
                     "status": "FAIL",

@@ -1,0 +1,59 @@
+"""CNAS scope precheck must not hide KB availability failures as out-of-scope."""
+
+from langchain_app.checks.parameter.parameter import _resolve_cnas_scope
+from langchain_app.checks.parameter.reporting.batch import _is_cnas_out_of_scope_row
+from langchain_app.retrieval.types import (
+    Diagnostic,
+    DiagnosticCode,
+    RetrievalHit,
+    RetrievalResponse,
+)
+
+
+def _response(code: DiagnosticCode, *basis_codes: str) -> RetrievalResponse:
+    return RetrievalResponse(
+        query="JJF 1471-2014",
+        hits=[
+            RetrievalHit(page_content="capability", metadata={"file_code": basis_code})
+            for basis_code in basis_codes
+        ],
+        diagnostic=Diagnostic(code=code, message=code.value),
+    )
+
+
+def test_cnas_scope_marks_same_basis_hit_as_in_scope():
+    state, note = _resolve_cnas_scope(
+        _response(DiagnosticCode.OK, "JJF 1471-2014"),
+        "JJF1471",
+    )
+
+    assert state == "in_scope"
+    assert note == ""
+
+
+def test_cnas_scope_marks_normal_empty_result_as_out_of_scope():
+    state, note = _resolve_cnas_scope(_response(DiagnosticCode.OK), "JJF1471")
+
+    assert state == "out_of_scope"
+    assert "未找到同一规程号" in note
+
+
+def test_cnas_empty_collection_is_unknown_and_must_continue_to_kb_review():
+    state, note = _resolve_cnas_scope(
+        _response(DiagnosticCode.EMPTY_COLLECTION),
+        "JJF1471",
+    )
+
+    assert state == "unknown"
+    assert "EMPTY_COLLECTION" in note
+
+
+def test_legacy_cached_row_triangle_mark_is_still_out_of_scope():
+    """Old JSON without __cnas_scope must still honor a raw ▽ certificate mark."""
+    param = {
+        "项目名称": "频率测量",
+        "数据明细": {"U(k=2)": "0.00006 ▽ MHz"},
+        "__normalized_fields": {"cert_u": "0.00006 ▽ MHz"},
+    }
+
+    assert _is_cnas_out_of_scope_row(param) is True

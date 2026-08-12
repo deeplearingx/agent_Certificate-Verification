@@ -41,6 +41,10 @@ CANONICAL_UNIT_MAP = {
     "mv": "mV",
     "uv": "uV",
     "v": "V",
+    "vpp": "Vpp",
+    "vp-p": "Vp-p",
+    "mvpp": "mVpp",
+    "mvp-p": "mVp-p",
     "ma": "mA",
     "ua": "uA",
     "a": "A",
@@ -79,6 +83,12 @@ CANONICAL_UNIT_MAP = {
     "uf": "uF",
     "nf": "nF",
     "pf": "pF",
+    "次": "次",
+    "个": "个",
+    "count": "count",
+    "counts": "count",
+    "pulse": "count",
+    "pulses": "count",
     "deg": "deg",
     "°": "°",
     "%": "%",
@@ -88,11 +98,16 @@ EXACT_UNIT_MULTIPLIERS = {
     "THz": 1e12,
     "GHz": 1e9,
     "MHz": 1e6,
+    "mHz": 1e-3,
     "kHz": 1e3,
     "Hz": 1.0,
     "kV": 1e3,
     "V": 1.0,
+    "Vpp": 1.0,
+    "Vp-p": 1.0,
     "mV": 1e-3,
+    "mVpp": 1e-3,
+    "mVp-p": 1e-3,
     "uV": 1e-6,
     "A": 1.0,
     "mA": 1e-3,
@@ -142,8 +157,10 @@ EXACT_UNIT_MULTIPLIERS = {
 
 VALUE_TOKEN_PATTERN = re.compile(
     r"([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*"
-    r"(dBc/Hz|dBc|dBmV|dBm|dB|%|°|deg|THz|GHz|MHz|kHz|Hz|"
-    r"kV|mV|uV|μV|µV|V|mA|uA|μA|µA|A|"
+    # mHz 必须以大小写敏感方式置于 MHz 前；全局 IGNORECASE 下直接增加
+    # mHz 会把 MHz 也误识别为毫赫兹。
+    r"(dBc/Hz|dBc|dBmV|dBm|dB|%|°|deg|THz|GHz|(?-i:mHz)|MHz|kHz|Hz|"
+    r"kV|mVpp|mVp-p|mV|uV|μV|µV|Vpp|Vp-p|V|mA|uA|μA|µA|A|"
     r"GW|MW|kW|mW|uW|μW|µW|W|MΩ|kΩ|Ω|Mohm|kohm|ohm|F|uF|μF|µF|nF|pF|"
     r"m/s(?:\^?[23]|[²³虏鲁])?|pm|nm|um|μm|µm|mm|cm|ms|min|us|μs|µs|ns|ps|h|s/d|s/m|s|"
     r"m(?:\^?[23]|[²³虏鲁])?)?",
@@ -238,6 +255,8 @@ def _normalize_unit_text(unit: str) -> str:
     }
     if u in case_sensitive:
         return u
+    if u == "mHz":
+        return "mHz"
 
     lowered = u.lower()
     return CANONICAL_UNIT_MAP.get(lowered, u)
@@ -264,8 +283,8 @@ def _unit_multiplier_from_text(unit: str) -> float:
 
 
 UNIT_DIMENSIONS = {
-    "THz": "frequency", "GHz": "frequency", "MHz": "frequency", "kHz": "frequency", "Hz": "frequency",
-    "kV": "voltage", "V": "voltage", "mV": "voltage", "uV": "voltage", "dBmV": "voltage_log",
+    "THz": "frequency", "GHz": "frequency", "MHz": "frequency", "mHz": "frequency", "kHz": "frequency", "Hz": "frequency",
+    "kV": "voltage", "V": "voltage", "Vpp": "voltage", "Vp-p": "voltage", "mV": "voltage", "mVpp": "voltage", "mVp-p": "voltage", "uV": "voltage", "dBmV": "voltage_log",
     "A": "current", "mA": "current", "uA": "current",
     "W": "power", "kW": "power", "MW": "power", "GW": "power", "mW": "power", "uW": "power", "dBm": "power_log",
     "Ω": "resistance", "kΩ": "resistance", "MΩ": "resistance",
@@ -275,6 +294,7 @@ UNIT_DIMENSIONS = {
     "m": "length", "cm": "length", "mm": "length", "um": "length", "nm": "length", "pm": "length",
     "m2": "area", "m3": "volume", "m/s": "speed", "m/s2": "acceleration", "m/s3": "jerk",
     "dB": "log_ratio", "dBc": "log_ratio", "dBc/Hz": "log_spectral_density",
+    "次": "count", "个": "count", "count": "count",
     "deg": "angle", "°": "angle",
     "%": "ratio",
 }
@@ -420,9 +440,10 @@ def _extract_preferred_measure_token(measure_val: str) -> Optional[str]:
 ##识别KB的解析器
 def norm_code(s: str) -> str:
     s = (s or "").strip()
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)", s, re.IGNORECASE)
+    m = re.search(r"\b(JJ[GF]|GJB)\s*(?:[（(]\s*([^）)]+?)\s*[）)])?\s*(\d+)", s, re.IGNORECASE)
     if m:
-        return f"{m.group(1).upper()}{m.group(2)}"  # 无空格
+        qualifier = re.sub(r"\s+", "", m.group(2) or "")
+        return f"{m.group(1).upper()}{qualifier}{m.group(3)}"  # 无空格
     return re.sub(r"\s+", "", s).upper()
 
 
@@ -438,10 +459,11 @@ def extract_basis_code(criterion: str) -> Optional[str]:
         return None
 
     s = str(criterion)
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)(?:\s*-\s*\d{4})?\b", s, re.IGNORECASE)
+    m = re.search(r"\b(JJ[GF]|GJB)\s*(?:[（(]\s*([^）)]+?)\s*[）)])?\s*(\d+)(?:\s*-\s*\d{4})?\b", s, re.IGNORECASE)
     if not m:
         return None
-    return f"{m.group(1).upper()} {m.group(2)}"
+    qualifier = re.sub(r"\s+", "", m.group(2) or "")
+    return f"{m.group(1).upper()}{qualifier} {m.group(3)}"
 
 
 
@@ -504,6 +526,15 @@ def parse_value_with_unit(val_str, base_val=None, keep_sign: bool = False):
     if val_str is None:
         return None, "missing"
     s = str(val_str).strip()
+    # Certificates exported from Chinese laboratory systems occasionally use a
+    # decimal comma (for example ``2,4 ns``).  Normalize the unambiguous
+    # one/two-digit fractional form before numeric extraction, while leaving
+    # three-digit thousands groups such as ``1,000 Hz`` untouched.
+    s = re.sub(
+        r"(?<![\d,])([+-]?\d+),(\d{1,2})(?=\s*(?:[A-Za-zΩμµ°]|$))",
+        r"\1.\2",
+        s,
+    )
     # ✅ 修正 OCR 常见大小写错误，避免 MV/UV 被当成倍率前缀 M/U
     s = re.sub(r"\bMV\b", "mV", s)
     s = re.sub(r"\bUV\b", "uV", s)
@@ -757,5 +788,3 @@ def parse_symmetric_limit(limit_str: str):
     if val is None:
         return None
     return ("limit", abs(val))
-
-

@@ -1,0 +1,97 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="900" viewBox="0 0 1600 900" role="img" aria-labelledby="title desc">
+  <title id="title">校准证书智能核验系统总体技术架构</title>
+  <desc id="desc">16比9横版架构图，展示用户接入、服务编排、五类核验、报告输出以及解析、知识库、确定性规则、LLM辅助和过程存储。</desc>
+  <defs>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="140%"><feDropShadow dx="0" dy="5" stdDeviation="8" flood-color="#18233A" flood-opacity=".08"/></filter>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#7C8AA3"/></marker>
+    <marker id="arrowBlue" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto"><path d="M0 0 10 5 0 10Z" fill="#2F6BFF"/></marker>
+    <symbol id="user" viewBox="0 0 48 48"><circle cx="24" cy="15" r="9" fill="none" stroke="currentColor" stroke-width="3"/><path d="M8 43c1-11 7-17 16-17s15 6 16 17" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="window" viewBox="0 0 48 48"><rect x="5" y="7" width="38" height="34" rx="4" fill="none" stroke="currentColor" stroke-width="3"/><path d="M5 17h38" stroke="currentColor" stroke-width="3"/><circle cx="12" cy="12" r="1.7" fill="currentColor"/><circle cx="18" cy="12" r="1.7" fill="currentColor"/></symbol>
+    <symbol id="server" viewBox="0 0 48 48"><rect x="6" y="6" width="36" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="3"/><rect x="6" y="27" width="36" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="13" cy="13.5" r="2" fill="currentColor"/><circle cx="13" cy="34.5" r="2" fill="currentColor"/><path d="M20 14h14M20 35h14" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="workflow" viewBox="0 0 48 48"><circle cx="10" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="38" cy="12" r="5" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="24" cy="38" r="5" fill="none" stroke="currentColor" stroke-width="3"/><path d="M15 12h18M13 16l8 17M35 16l-8 17" fill="none" stroke="currentColor" stroke-width="3"/></symbol>
+    <symbol id="doc" viewBox="0 0 48 48"><path d="M10 4h20l9 9v31H10Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/><path d="M30 4v10h9M17 23h15M17 30h15M17 37h10" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="report" viewBox="0 0 48 48"><path d="M10 4h20l9 9v31H10Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/><path d="M30 4v10h9M17 29l5 5 10-12" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="shield" viewBox="0 0 48 48"><path d="M24 4 40 10v12c0 11-6 18-16 22C14 40 8 33 8 22V10Z" fill="none" stroke="currentColor" stroke-width="3"/><path d="m16 24 5 5 11-12" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="thermo" viewBox="0 0 48 48"><path d="M19 28V10a7 7 0 0 1 14 0v18a10 10 0 1 1-14 0Z" fill="none" stroke="currentColor" stroke-width="3"/><path d="M26 15v18" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="pin" viewBox="0 0 48 48"><path d="M24 44S39 31 39 18a15 15 0 1 0-30 0c0 13 15 26 15 26Z" fill="none" stroke="currentColor" stroke-width="3"/><circle cx="24" cy="18" r="5" fill="none" stroke="currentColor" stroke-width="3"/></symbol>
+    <symbol id="clock" viewBox="0 0 48 48"><circle cx="24" cy="24" r="19" fill="none" stroke="currentColor" stroke-width="3"/><path d="M24 12v13l9 5" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></symbol>
+    <symbol id="gauge" viewBox="0 0 48 48"><path d="M8 37a18 18 0 1 1 32 0" fill="none" stroke="currentColor" stroke-width="3"/><path d="m24 28 10-10" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><circle cx="24" cy="28" r="3" fill="currentColor"/></symbol>
+    <symbol id="database" viewBox="0 0 48 48"><ellipse cx="24" cy="10" rx="16" ry="6" fill="none" stroke="currentColor" stroke-width="3"/><path d="M8 10v28c0 3 7 6 16 6s16-3 16-6V10M8 24c0 3 7 6 16 6s16-3 16-6" fill="none" stroke="currentColor" stroke-width="3"/></symbol>
+    <symbol id="scale" viewBox="0 0 48 48"><path d="M24 6v36M12 42h24M8 14h32" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><path d="m12 14-7 14h14Zm24 0-7 14h14Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/></symbol>
+    <symbol id="brain" viewBox="0 0 48 48"><path d="M20 7a9 9 0 0 0-9 9 8 8 0 0 0-2 14 9 9 0 0 0 11 11M28 7a9 9 0 0 1 9 9 8 8 0 0 1 2 14 9 9 0 0 1-11 11M24 5v38" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/><path d="M13 20h7M28 18h7M13 32h7M28 31h7" stroke="currentColor" stroke-width="3"/></symbol>
+    <symbol id="folder" viewBox="0 0 48 48"><path d="M5 13h15l4 5h19v22H5Z" fill="none" stroke="currentColor" stroke-width="3" stroke-linejoin="round"/></symbol>
+  </defs>
+  <rect width="1600" height="900" fill="#F6F8FC"/>
+  <text x="72" y="68" font-family="Microsoft YaHei,Arial" font-size="34" font-weight="700" fill="#172033">校准证书智能核验系统｜总体技术架构</text>
+  <text x="72" y="106" font-family="Microsoft YaHei,Arial" font-size="18" fill="#637085">C4 Container View · 受控流程编排 · 确定性规则主判定 · LLM 有界辅助</text>
+  <rect x="1300" y="48" width="228" height="42" rx="21" fill="#EAF0FF"/><text x="1414" y="75" text-anchor="middle" font-family="Arial" font-size="15" font-weight="700" fill="#2F6BFF">SYSTEM ARCHITECTURE</text>
+
+  <rect x="55" y="150" width="1490" height="690" rx="24" fill="#FFFFFF" stroke="#CBD4E2" stroke-width="2" stroke-dasharray="9 8"/>
+  <text x="82" y="181" font-family="Arial" font-size="14" font-weight="700" letter-spacing="2" fill="#7C8AA3">SYSTEM BOUNDARY</text>
+
+  <g filter="url(#shadow)">
+    <rect x="82" y="260" width="150" height="180" rx="18" fill="#FFFFFF" stroke="#CBD4E2" stroke-width="2"/>
+    <circle cx="157" cy="318" r="34" fill="#EEF2F8"/><use href="#user" x="133" y="294" width="48" height="48" color="#42526A"/>
+    <text x="157" y="380" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="21" font-weight="700" fill="#172033">核验人员</text>
+    <text x="157" y="411" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#637085">上传 PDF · 查看报告</text>
+  </g>
+
+  <path d="M232 350H288" stroke="#7C8AA3" stroke-width="3" marker-end="url(#arrow)"/><text x="260" y="335" text-anchor="middle" font-family="Arial" font-size="13" fill="#637085">HTTPS</text>
+
+  <g filter="url(#shadow)">
+    <rect x="300" y="250" width="190" height="200" rx="18" fill="#EEF3FF" stroke="#A9BFFF" stroke-width="2"/>
+    <circle cx="395" cy="310" r="36" fill="#FFFFFF"/><use href="#window" x="371" y="286" width="48" height="48" color="#2F6BFF"/>
+    <text x="395" y="375" text-anchor="middle" font-family="Arial" font-size="22" font-weight="700" fill="#172033">Streamlit</text>
+    <text x="395" y="406" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#637085">交互界面</text>
+  </g>
+  <path d="M490 350H536" stroke="#7C8AA3" stroke-width="3" marker-end="url(#arrow)"/><text x="513" y="335" text-anchor="middle" font-family="Arial" font-size="13" fill="#637085">REST</text>
+
+  <g filter="url(#shadow)">
+    <rect x="548" y="250" width="190" height="200" rx="18" fill="#EEF3FF" stroke="#A9BFFF" stroke-width="2"/>
+    <circle cx="643" cy="310" r="36" fill="#FFFFFF"/><use href="#server" x="619" y="286" width="48" height="48" color="#2F6BFF"/>
+    <text x="643" y="375" text-anchor="middle" font-family="Arial" font-size="22" font-weight="700" fill="#172033">FastAPI</text>
+    <text x="643" y="406" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#637085">任务服务 · 状态轮询</text>
+  </g>
+  <path d="M738 350H784" stroke="#7C8AA3" stroke-width="3" marker-end="url(#arrow)"/><text x="761" y="335" text-anchor="middle" font-family="Arial" font-size="13" fill="#637085">invoke</text>
+
+  <g filter="url(#shadow)">
+    <rect x="796" y="230" width="220" height="240" rx="18" fill="#EAF0FF" stroke="#81A2FF" stroke-width="2.5"/>
+    <circle cx="906" cy="300" r="40" fill="#FFFFFF"/><use href="#workflow" x="880" y="274" width="52" height="52" color="#2F6BFF"/>
+    <text x="906" y="374" text-anchor="middle" font-family="Arial" font-size="23" font-weight="700" fill="#172033">Pipeline + LangGraph</text>
+    <text x="906" y="405" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#637085">固定节点 · 条件路由</text>
+    <rect x="838" y="425" width="136" height="26" rx="13" fill="#DCE6FF"/><text x="906" y="443" text-anchor="middle" font-family="Arial" font-size="13" font-weight="700" fill="#2F6BFF">VerificationState</text>
+  </g>
+  <path d="M1016 350H1052" stroke="#2F6BFF" stroke-width="3.5" marker-end="url(#arrowBlue)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="1064" y="205" width="300" height="290" rx="20" fill="#F8FAFD" stroke="#9FB0C8" stroke-width="2"/>
+    <text x="1214" y="244" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="22" font-weight="700" fill="#172033">五类业务核验</text>
+    <g transform="translate(1092 270)"><circle cx="34" cy="34" r="30" fill="#E7F7F4"/><use href="#shield" x="16" y="16" width="36" height="36" color="#0E9F8A"/><text x="34" y="82" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#172033">完整性</text></g>
+    <g transform="translate(1180 270)"><circle cx="34" cy="34" r="30" fill="#E7F7F4"/><use href="#thermo" x="16" y="16" width="36" height="36" color="#0E9F8A"/><text x="34" y="82" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#172033">环境</text></g>
+    <g transform="translate(1268 270)"><circle cx="34" cy="34" r="30" fill="#E7F7F4"/><use href="#pin" x="16" y="16" width="36" height="36" color="#0E9F8A"/><text x="34" y="82" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#172033">地点</text></g>
+    <g transform="translate(1136 385)"><circle cx="34" cy="34" r="30" fill="#E7F7F4"/><use href="#clock" x="16" y="16" width="36" height="36" color="#0E9F8A"/><text x="34" y="82" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" fill="#172033">周期</text></g>
+    <g transform="translate(1224 385)"><circle cx="34" cy="34" r="30" fill="#EAF0FF"/><use href="#gauge" x="16" y="16" width="36" height="36" color="#2F6BFF"/><text x="34" y="82" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="15" font-weight="700" fill="#172033">参数</text></g>
+  </g>
+  <path d="M1364 350H1400" stroke="#7C8AA3" stroke-width="3" marker-end="url(#arrow)"/>
+
+  <g filter="url(#shadow)">
+    <rect x="1412" y="260" width="110" height="180" rx="18" fill="#E7F7F4" stroke="#86D2C5" stroke-width="2"/>
+    <circle cx="1467" cy="315" r="32" fill="#FFFFFF"/><use href="#report" x="1445" y="293" width="44" height="44" color="#0E9F8A"/>
+    <text x="1467" y="380" text-anchor="middle" font-family="Microsoft YaHei,Arial" font-size="19" font-weight="700" fill="#172033">报告</text>
+    <text x="1467" y="407" text-anchor="middle" font-family="Arial" font-size="13" fill="#637085">P / F / R</text>
+  </g>
+
+  <text x="82" y="548" font-family="Microsoft YaHei,Arial" font-size="18" font-weight="700" fill="#172033">支撑能力</text>
+  <path d="M82 562H1518" stroke="#D8DEE9" stroke-width="1.5"/>
+  <g transform="translate(142 602)" filter="url(#shadow)"><rect width="230" height="150" rx="17" fill="#FFFFFF" stroke="#CBD4E2" stroke-width="2"/><circle cx="54" cy="58" r="30" fill="#EEF3FF"/><use href="#doc" x="34" y="38" width="40" height="40" color="#2F6BFF"/><text x="102" y="52" font-family="Microsoft YaHei,Arial" font-size="19" font-weight="700" fill="#172033">解析引擎</text><text x="102" y="80" font-family="Arial" font-size="14" fill="#637085">MinerU · PyMuPDF</text><text x="28" y="124" font-family="Microsoft YaHei,Arial" font-size="14" fill="#637085">PDF → Markdown → JSON</text></g>
+  <g transform="translate(410 602)" filter="url(#shadow)"><rect width="230" height="150" rx="17" fill="#FFFFFF" stroke="#86D2C5" stroke-width="2"/><circle cx="54" cy="58" r="30" fill="#E7F7F4"/><use href="#database" x="34" y="38" width="40" height="40" color="#0E9F8A"/><text x="102" y="52" font-family="Microsoft YaHei,Arial" font-size="19" font-weight="700" fill="#172033">向量知识库</text><text x="102" y="80" font-family="Arial" font-size="14" fill="#637085">Chroma · Embedding</text><text x="28" y="124" font-family="Microsoft YaHei,Arial" font-size="14" fill="#637085">提供候选证据，不直接判定</text></g>
+  <g transform="translate(678 602)" filter="url(#shadow)"><rect width="230" height="150" rx="17" fill="#FFFFFF" stroke="#81A2FF" stroke-width="2"/><circle cx="54" cy="58" r="30" fill="#EAF0FF"/><use href="#scale" x="34" y="38" width="40" height="40" color="#2F6BFF"/><text x="102" y="52" font-family="Microsoft YaHei,Arial" font-size="19" font-weight="700" fill="#172033">确定性规则</text><text x="102" y="80" font-family="Arial" font-size="14" fill="#637085">Profile · Rule Set</text><text x="28" y="124" font-family="Microsoft YaHei,Arial" font-size="14" fill="#637085">范围 · 误差 · 不确定度主判定</text></g>
+  <g transform="translate(946 602)" filter="url(#shadow)"><rect width="230" height="150" rx="17" fill="#FFFFFF" stroke="#C5B7FF" stroke-width="2" stroke-dasharray="7 5"/><circle cx="54" cy="58" r="30" fill="#F0ECFF"/><use href="#brain" x="34" y="38" width="40" height="40" color="#7A5AF8"/><text x="102" y="52" font-family="Microsoft YaHei,Arial" font-size="19" font-weight="700" fill="#172033">LLM 辅助</text><text x="102" y="80" font-family="Arial" font-size="14" fill="#637085">Planner · Auditor</text><text x="28" y="124" font-family="Microsoft YaHei,Arial" font-size="14" fill="#637085">仅在低置信或歧义时触发</text></g>
+  <g transform="translate(1214 602)" filter="url(#shadow)"><rect width="230" height="150" rx="17" fill="#FFFFFF" stroke="#CBD4E2" stroke-width="2"/><circle cx="54" cy="58" r="30" fill="#EEF2F8"/><use href="#folder" x="34" y="38" width="40" height="40" color="#42526A"/><text x="102" y="52" font-family="Microsoft YaHei,Arial" font-size="19" font-weight="700" fill="#172033">过程与追踪</text><text x="102" y="80" font-family="Arial" font-size="14" fill="#637085">MD · JSON · Trace</text><text x="28" y="124" font-family="Microsoft YaHei,Arial" font-size="14" fill="#637085">中间产物与最终 Markdown</text></g>
+  <path d="M257 602V516H392V454" fill="none" stroke="#AAB6C7" stroke-width="2" stroke-dasharray="6 5"/>
+  <path d="M525 602V535H1160V497" fill="none" stroke="#0E9F8A" stroke-width="2.5" stroke-dasharray="6 5"/>
+  <path d="M793 602V520H1214V497" fill="none" stroke="#2F6BFF" stroke-width="2.5"/>
+  <path d="M1061 602V548H1260V497" fill="none" stroke="#7A5AF8" stroke-width="2.5" stroke-dasharray="6 5"/>
+  <path d="M1329 602V545H1467V440" fill="none" stroke="#AAB6C7" stroke-width="2"/>
+  <g transform="translate(81 793)"><rect width="1360" height="28" rx="14" fill="#F0F3F8"/><circle cx="18" cy="14" r="5" fill="#2F6BFF"/><text x="32" y="19" font-family="Microsoft YaHei,Arial" font-size="13" fill="#637085">实线：主调用与判定链</text><circle cx="224" cy="14" r="5" fill="#0E9F8A"/><text x="238" y="19" font-family="Microsoft YaHei,Arial" font-size="13" fill="#637085">绿色：候选证据</text><path d="M390 14h34" stroke="#7A5AF8" stroke-width="2" stroke-dasharray="5 4"/><text x="436" y="19" font-family="Microsoft YaHei,Arial" font-size="13" fill="#637085">虚线：受控辅助</text><text x="1335" y="19" text-anchor="end" font-family="Microsoft YaHei,Arial" font-size="13" font-weight="700" fill="#172033">证据不足 → REVIEW → 人工复核</text></g>
+</svg>

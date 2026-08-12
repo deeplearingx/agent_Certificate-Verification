@@ -83,6 +83,49 @@ from ..llm_assist.runtime import (
 STANDARD_PARAMETER_PARSE_SOURCES = frozenset({"html_table", "html_table_inline"})
 
 
+def _contains_cnas_scope_marker(value: Any) -> bool:
+    """Return whether a cached row still contains the certificate's ``▽`` mark.
+
+    The parser writes ``__cnas_scope`` for new JSON files.  Older cached JSON
+    files may not have that field, but the raw uncertainty/details text still
+    contains ``▽``.  Checking nested row fields here keeps the business rule
+    stable across cache versions and prevents an old cache from turning an
+    out-of-scope point into a false FAIL.
+    """
+    if isinstance(value, str):
+        return "▽" in value
+    if isinstance(value, dict):
+        return any(_contains_cnas_scope_marker(item) for item in value.values())
+    if isinstance(value, (list, tuple, set)):
+        return any(_contains_cnas_scope_marker(item) for item in value)
+    return False
+
+
+def _is_cnas_out_of_scope_row(param: Dict[str, Any]) -> bool:
+    """Resolve the per-row CNAS scope mark, including legacy cached JSON."""
+    if not isinstance(param, dict):
+        return False
+    if _coerce_text(param.get("__cnas_scope")).lower() == "out_of_scope":
+        return True
+    parser_meta = _get_parser_meta(param)
+    if _coerce_text(parser_meta.get("cnas_scope_mark")) == "▽":
+        return True
+    # Only inspect row-local fields; the document-level parser metadata may
+    # contain unrelated notes and must not mark every row as out of scope.
+    for key in (
+        "测量值",
+        "项目名称",
+        "点位",
+        "数据明细",
+        "详细数据",
+        "__normalized_fields",
+        "__parameter_contract",
+    ):
+        if _contains_cnas_scope_marker(param.get(key)):
+            return True
+    return False
+
+
 def _get_document_parser_meta(cert_root: Dict[str, Any]) -> Dict[str, Any]:
     if not isinstance(cert_root, dict):
         return {}
@@ -325,6 +368,23 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
         if "PASS" in statuses:
             final_status = "PASS"
             final_rationale = "至少一个依据判定为 PASS，因此最终按 PASS 归并"
+        elif "FAIL" in statuses and all(
+            row.status == "FAIL"
+            or (
+                row.status == "REVIEW"
+                and (
+                    "kb_missing" in _row_anomaly_flags(row)
+                    or _row_review_reason_type(row) == "kb_coverage_gap"
+                )
+            )
+            for row in ordered_rows
+        ):
+            # A KB coverage gap in another listed basis is not contrary
+            # evidence once a same-point, same-basis candidate has completed
+            # a deterministic comparison. Source-field and semantic REVIEWs
+            # still block FAIL because they can undermine comparability.
+            final_status = "FAIL"
+            final_rationale = "至少一个可比依据判定为 FAIL，其余依据仅为KB覆盖缺口，因此最终按 FAIL 归并"
         elif "REVIEW" in statuses:
             final_status = "REVIEW"
             final_rationale = "没有 PASS，但存在 REVIEW，因此最终按 REVIEW 归并"
@@ -928,6 +988,17 @@ def run_agentic_batch(
                 source_anomaly,
                 semantic_ambiguity,
             )
+            # A per-item ▽ mark is an explicit user-approved exception: the
+            # result is outside CNAS scope, so a KB/U comparison must not
+            # turn that item into FAIL.  Keep the raw evidence but report the
+            # business outcome as PASS.
+            if _is_cnas_out_of_scope_row(param):
+                status = "PASS"
+                source_anomaly = {"detected": False, "reason": ""}
+                semantic_ambiguity = {"detected": False, "reason": ""}
+                range_result = {"status": "PASS", "reason": "非CNAS认可范围，按业务规则跳过KB范围判定"}
+                error_result = {"status": "PASS", "reason": "非CNAS认可范围，按业务规则跳过KB误差判定"}
+                u_result = {"status": "PASS", "reason": "非CNAS认可范围，按业务规则跳过KB不确定度判定"}
             selected_target_relation = _coerce_text(
                 getattr(getattr(selection_result, "audit", None), "selected_target_relation", "")
             )
@@ -964,6 +1035,28 @@ def run_agentic_batch(
                 kb_u=kb_u,
                 status=status,
                 reason=explanation,
+            )
+        elif _is_cnas_out_of_scope_row(param):
+            # The triangle is a certificate-level scope marker, not a KB
+            # selection result.  Apply the approved PASS override even when
+            # no compatible KB item was selected (for example, an old cache
+            # whose row was not routed to a capability candidate).
+            row_dict = _build_table_row_dict(
+                point_value=point_value,
+                param_name=param_name,
+                condition_text=condition_text,
+                kb_code="无",
+                kb_item="N/A",
+                match_value=_coerce_text(measure_val or reference_val, "N/A") or "N/A",
+                range_text="N/A",
+                cert_error=_coerce_text(error_val, "N/A") or "N/A",
+                limit_text=_extract_param_limit_value(param) or "N/A",
+                cert_u=cert_u or "N/A",
+                kb_u="N/A",
+                status="PASS",
+                reason=_format_explanation_block(
+                    ["`业务规则` 证书测量点带 ▽，按非CNAS认可范围规则跳过KB判定并判定PASS"]
+                ),
             )
         else:
             review_reason = "KB无对应参数，需人工核验"
@@ -1118,5 +1211,3 @@ def run_agentic_batch(
         report.add_section(_row_to_markdown_line(idx, rows[-1]))
 
     return BatchExecutionResult(markdown=report.render(), rows=rows, planner_traces=planner_traces)
-
-

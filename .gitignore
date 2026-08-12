@@ -18,6 +18,7 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+.pytest_*/
 .mypy_cache/
 .ruff_cache/
 .coverage
@@ -57,6 +58,7 @@ d*/
 *.tmp
 *.pdf
 *.zip
+*.rar
 *.bin
 *.pt
 *.onnx
@@ -110,6 +112,7 @@ backups/
 # 其 PDF/缓存/临时产物由全局规则忽略（*.pdf、__pycache__/）。
 CNAS解析/.tmp_work/
 CNAS解析/**/*.pdf
+CNAS解析
 pdf_md_json/__pycache__/
 
 # 历史/无关实验目录（不纳入新仓库）
@@ -163,3 +166,6 @@ pdf_md_json/__pycache__/
 /测试新PDF.py
 /检索仪器名称.py
 /*向量数据库搭建.py
+
+AGENTS.md
+dev_docs

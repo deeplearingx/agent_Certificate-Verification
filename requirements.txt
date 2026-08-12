@@ -53,9 +53,16 @@ PyMuPDF>=1.23.0
 # 与项目冻结环境保持一致；pdftext 0.7.x 的 PageChars API 与该解析链路不兼容。
 mineru[pipeline,vlm]==3.0.5
 mineru-vl-utils==0.1.22
+# lmdeploy 0.11.1 的 GPU 运行时要求 torch <=2.8。
+# 显式锁定，避免环境名称不变但依赖升级后 MinerU 解析复杂证书失败。
+lmdeploy==0.11.1
 pdftext==0.6.3
 pypdfium2==4.30.0
-torchvision==0.27.1+cu126
+torchvision==0.23.0+cu126
+# lmdeploy's PyTorch backend requires Triton.  On Windows, install the
+# Windows-compatible distribution, while Linux environments keep their
+# native Triton dependency resolution.
+triton-windows==3.4.0.post21; platform_system == "Windows"
 accelerate>=0.30.0
 shapely>=2.0.0
 ftfy>=6.0
@@ -66,10 +73,12 @@ scikit-image>=0.22.0
 # Embedding / RAG / Vector DB
 # --------------------------------------------------
 sentence-transformers>=2.2.0
-# MinerU 的 Unimernet/transformers 内部接口目前不兼容 transformers 5.x。
-transformers>=4.45,<5.0
-# 当前项目固定使用 CUDA 12.6，并与上面的 Torchvision 精确配套。
-torch==2.12.1+cu126
+# MinerU 3.0.5 要求 transformers >=4.57.3；固定其最低兼容版本。
+# lmdeploy 0.11.1 会给出版本提示，但经 GPU MinerU 解析实测可用。
+transformers==4.57.3
+# 当前项目固定使用 CUDA 12.6，并与上面的 Torchvision 精确配套；2.8 是
+# lmdeploy 0.11.1 支持的最高 Torch 版本。
+torch==2.8.0+cu126
 chromadb>=0.4.0
 
 
@@ -91,9 +100,9 @@ pytest-cov>=4.0.0
 
 # 可选依赖
 # --------------------------------------------------
-# 旧解析实验或表格抽取脚本可能需要以下依赖；当前 langchain_app 主线默认不要求。
+# CNAS capability PDFs use pdfplumber as the deterministic primary extractor.
 # camelot-py>=0.10.1
-# pdfplumber>=0.10.0
+pdfplumber>=0.10.0,<0.12.0
 # pdfminer.six>=20221105
 # sympy>=1.11.0
 #

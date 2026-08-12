@@ -39,10 +39,15 @@ def extract_basis_code(criterion: str) -> Optional[str]:
     if not criterion:
         return None
     s = str(criterion)
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)(?:\s*-\s*\d{4})?\b", s, re.IGNORECASE)
+    m = re.search(
+        r"\b(JJ[GF]|GJB)\s*(?:[（(]\s*([^（）)]+?)\s*[）)])?\s*(\d+)(?:\s*-\s*\d{4})?\b",
+        s,
+        re.IGNORECASE,
+    )
     if not m:
         return None
-    return f"{m.group(1).upper()}{m.group(2)}"
+    qualifier = re.sub(r"\s+", "", m.group(2) or "")
+    return f"{m.group(1).upper()}{qualifier}{m.group(3)}"
 
 def parse_calibration_txt(txt_path: str) -> List[Dict[str, Any]]:
     raw = Path(txt_path).read_text(encoding="utf-8")

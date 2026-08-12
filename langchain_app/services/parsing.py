@@ -23,8 +23,16 @@ from datetime import datetime, timezone
 from langchain_app.checks.parameter.foundation.contracts import parameter_contract_schema_version
 from langchain_app.core.embedding_loader import configure_torch_cuda_allocator
 from langchain_app.services.field_normalizer import normalize_certificate_json_file
+from langchain_app.services.certificate_cover_meta import extract_certificate_cover_meta
 from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signature
-from langchain_app.utils.runtime_cache import apply_default_windows_ai_cache_env, get_mineru_tmp_dir
+from langchain_app.services.mineru_caption_repair import (
+    table_caption_boundary_repair_config,
+)
+from langchain_app.utils.runtime_cache import (
+    apply_default_windows_ai_cache_env,
+    get_mineru_tmp_dir,
+    resolve_mineru_backend,
+)
 from langchain_app.utils.config import AppConfig
 
 
@@ -40,6 +48,8 @@ _PDF_MD_CACHE_SCHEMA_VERSION = 1
 _PDF_MD_BACKEND = "hybrid-auto-engine"
 _PDF_MD_METHOD = "auto"
 _PDF_MD_LMDEPLOY_BACKEND = "pytorch"
+_MINERU_KEEP_DEBUG_ARTIFACTS_ENV = "MINERU_KEEP_DEBUG_ARTIFACTS"
+_REUSE_STALE_SOURCE_CACHE_ENV = "DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH"
 
 
 def _sha256_file(path: Path) -> str:
@@ -69,8 +79,9 @@ def _pdf_md_parser_version() -> str:
 
     1. langchain_app/services/parsing.py
     2. 项目根目录 pdf_md.py
+    3. langchain_app/services/mineru_caption_repair.py
 
-    只要这两个文件中的任意一个发生变化，
+    只要这些文件中的任意一个发生变化，
     parser_version 就会变化，从而使旧 Markdown 缓存失效。
     """
     root_dir = Path(__file__).resolve().parents[2]
@@ -79,6 +90,7 @@ def _pdf_md_parser_version() -> str:
     source_files = (
         Path(__file__).resolve(),
         root_dir / "pdf_md.py",
+        root_dir / "langchain_app" / "services" / "mineru_caption_repair.py",
     )
 
     for source_path in source_files:
@@ -95,14 +107,14 @@ def _pdf_md_parser_version() -> str:
     return digest.hexdigest()[:16]
 
 
-def _pdf_md_parser_config(lang: str) -> dict:
+def _pdf_md_parser_config(lang: str, *, backend: str) -> dict:
     """
     收集会影响 Markdown 解析结果的配置。
 
     环境变量没有配置时，使用项目当前默认值。
     """
     return {
-        "backend": _PDF_MD_BACKEND,
+        "backend": backend,
         "method": _PDF_MD_METHOD,
         "lang": str(lang or "ch"),
         "lmdeploy_backend": str(
@@ -131,7 +143,65 @@ def _pdf_md_parser_config(lang: str) -> dict:
         ),
         "formula_enable": True,
         "table_enable": True,
+        "table_caption_boundary_repair": (
+            table_caption_boundary_repair_config()
+        ),
+        "keep_debug_artifacts": _mineru_debug_artifacts_enabled(),
     }
+
+
+def _mineru_debug_artifacts_enabled() -> bool:
+    return str(
+        os.getenv(
+            _MINERU_KEEP_DEBUG_ARTIFACTS_ENV,
+            "",
+        )
+        or ""
+    ).strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _mineru_debug_artifact_root(config: AppConfig) -> Path:
+    return config.local_md_dir / ".debug"
+
+
+def _safe_mineru_tmp_dir(config: Optional[AppConfig] = None) -> Optional[Path]:
+    """Pick a writable temporary root instead of looping on locked cache dirs."""
+    candidates: list[Path] = []
+    configured = get_mineru_tmp_dir()
+    if configured is not None:
+        candidates.append(Path(configured))
+    if config is not None:
+        candidates.append(Path(config.root_dir) / ".runtime" / "mineru_output")
+    candidates.append(Path(tempfile.gettempdir()) / "document-verification-mineru")
+
+    for candidate in candidates:
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            return candidate
+        except (OSError, PermissionError):
+            continue
+    return None
+
+
+def _mineru_debug_artifacts_are_complete(
+    config: AppConfig,
+    stem: str,
+) -> bool:
+    if not _mineru_debug_artifacts_enabled():
+        return True
+    artifact_dir = _mineru_debug_artifact_root(config) / stem
+    return (
+        (artifact_dir / "middle.json").is_file()
+        and (artifact_dir / "model.json").is_file()
+    )
 
 
 def _pdf_md_cache_meta_path(
@@ -153,6 +223,7 @@ def _build_pdf_md_cache_metadata(
     pdf_path: Path,
     *,
     lang: str,
+    backend: str,
 ) -> dict:
     """
     根据当前 PDF、代码版本和解析配置，
@@ -168,7 +239,7 @@ def _build_pdf_md_cache_metadata(
         "source_sha256": _sha256_file(pdf_path),
         "source_size": int(source_stat.st_size),
         "parser_version": _pdf_md_parser_version(),
-        "parser_config": _pdf_md_parser_config(lang),
+        "parser_config": _pdf_md_parser_config(lang, backend=backend),
     }
 
 
@@ -222,6 +293,112 @@ def _pdf_md_cache_is_fresh(
             return False
 
     return True
+
+
+def _pdf_md_cache_source_matches(
+    md_path: Path,
+    expected_metadata: dict,
+) -> bool:
+    """Return whether an old MD cache still belongs to this exact PDF.
+
+    Parser-version drift normally invalidates a cache.  The opt-in source-match
+    reuse path is deliberately narrower: it only accepts a non-empty Markdown
+    file whose sidecar has the same SHA-256 and byte size as the uploaded PDF.
+    This is useful when the local MinerU model bundle is unavailable, while
+    avoiding the previous UUID-prefixed upload paths that could accidentally
+    reuse a different certificate's output.
+    """
+    if not md_path.exists() or md_path.stat().st_size <= 0:
+        return False
+    try:
+        cached_metadata = json.loads(
+            _pdf_md_cache_meta_path(md_path).read_text(encoding="utf-8")
+        )
+    except Exception:
+        cached_metadata = None
+
+    if isinstance(cached_metadata, dict):
+        if (
+            cached_metadata.get("source_sha256") == expected_metadata.get("source_sha256")
+            and cached_metadata.get("source_size") == expected_metadata.get("source_size")
+        ):
+            return True
+
+    # Older project runs stored the same provenance in local_json rather than
+    # creating a Markdown sidecar.  Accept that record only in the explicit
+    # source-match opt-in path, and require both PDF and Markdown hashes so a
+    # same-named stale file cannot be reused accidentally.
+    provenance_path = md_path.parent.parent / "local_json" / f"{md_path.stem}.json"
+    try:
+        provenance = json.loads(provenance_path.read_text(encoding="utf-8"))
+        source_pdf = provenance.get("__parse_provenance", {}).get("source_pdf", {})
+        source_md = provenance.get("__parse_provenance", {}).get("source_md", {})
+        return (
+            source_pdf.get("sha256") == expected_metadata.get("source_sha256")
+            and int(source_pdf.get("size") or -1) == int(expected_metadata.get("source_size") or -2)
+            and source_md.get("sha256") == _sha256_file(md_path)
+            and int(source_md.get("size") or -1) == int(md_path.stat().st_size)
+        )
+    except Exception:
+        return False
+
+
+def _reuse_stale_source_cache_enabled() -> bool:
+    return str(os.getenv(_REUSE_STALE_SOURCE_CACHE_ENV, "") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def is_pdf_text_fallback(md_path: Path) -> bool:
+    """Whether a Markdown file was generated by the text-only PDF fallback."""
+    try:
+        first_chunk = md_path.read_text(encoding="utf-8", errors="ignore")[:1200]
+    except Exception:
+        return False
+    return "PDF_PARSE_FALLBACK: pymupdf-text" in first_chunk
+
+
+def _write_pymupdf_text_fallback(pdf_path: Path, dst_md_path: Path) -> Optional[Path]:
+    """Create a deterministic text Markdown when MinerU cannot run.
+
+    The fallback is intentionally conservative: it never invents table cells
+    or measurements.  It preserves page boundaries and raw extracted text so
+    the downstream parser/LLM can route rows for REVIEW instead of leaving the
+    Streamlit task running forever.
+    """
+    try:
+        import fitz  # pymupdf
+
+        document = fitz.open(pdf_path)
+        pages: list[str] = []
+        for page_index in range(document.page_count):
+            text = document.load_page(page_index).get_text("text") or ""
+            pages.append(
+                f"## Page {page_index + 1}\n\n{text.strip()}"
+                if text.strip()
+                else f"## Page {page_index + 1}\n\n[No text layer extracted]"
+            )
+        document.close()
+    except Exception:
+        return None
+
+    if not pages or all("[No text layer extracted]" in page for page in pages):
+        return None
+
+    dst_md_path.parent.mkdir(parents=True, exist_ok=True)
+    content = (
+        "<!-- PDF_PARSE_FALLBACK: pymupdf-text -->\n"
+        "> **解析降级提示**：MinerU 模型/后端不可用，已保留 PDF 文本层；"
+        "表格版式和图片内容未重建，相关参数不得仅凭降级文本自动判定。\n\n"
+        f"# {pdf_path.stem}\n\n"
+        + "\n\n".join(pages)
+        + "\n"
+    )
+    dst_md_path.write_text(content, encoding="utf-8")
+    return dst_md_path
 
 
 def _write_pdf_md_cache_metadata(
@@ -404,7 +581,7 @@ def _extract_pdf_header_text_with_mineru_probe(
     lang: str = "ch",
 ) -> str:
     apply_default_windows_ai_cache_env()
-    mineru_tmp_dir = get_mineru_tmp_dir()
+    mineru_tmp_dir = _safe_mineru_tmp_dir(config)
     if mineru_tmp_dir is not None:
         mineru_tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -427,6 +604,7 @@ def _extract_pdf_header_text_with_mineru_probe(
                 lmdeploy_backend="pytorch",
                 start_page_id=0,
                 end_page_id=0,
+                hooks=hooks,
             )
             md_path = _collect_single_md_file(tmp_out_dir)
             if md_path is None:
@@ -463,6 +641,85 @@ def _mineru_internal_engine_error_count(log_text: str) -> int:
     return sum(lowered.count(pattern) for pattern in _MINERU_INTERNAL_ENGINE_ERROR_PATTERNS)
 
 
+_MINERU_WINDOW_RE = re.compile(
+    r"window\s+(\d+)\s*/\s*(\d+)\s*:\s*pages\s+(\d+)-(\d+)/(\d+)",
+    re.IGNORECASE,
+)
+_MINERU_STEP_PROGRESS_START = 6
+_MINERU_STEP_PROGRESS_END = 9
+
+
+class _MineruProgressFeed:
+    """Translate MinerU window logs into optional UI progress callbacks."""
+
+    def __init__(self, hooks=None):
+        self._hooks = hooks
+        self._buffer = ""
+
+    def feed(self, text: str) -> None:
+        if self._hooks is None:
+            return
+        self._buffer += str(text or "")
+        while "\n" in self._buffer:
+            line, self._buffer = self._buffer.split("\n", 1)
+            self._handle_line(line.strip())
+        if len(self._buffer) > 16384:
+            self._buffer = self._buffer[-16384:]
+
+    def flush(self) -> None:
+        if self._buffer and self._hooks is not None:
+            self._handle_line(self._buffer.strip())
+        self._buffer = ""
+
+    def _handle_line(self, line: str) -> None:
+        match = _MINERU_WINDOW_RE.search(line)
+        if not match:
+            return
+        current, total = int(match.group(1)), int(match.group(2))
+        if total <= 0:
+            return
+        page_start, page_end, page_total = map(int, match.groups()[2:])
+        ratio = min(current / total, 1.0)
+        progress = int(
+            _MINERU_STEP_PROGRESS_START
+            + (_MINERU_STEP_PROGRESS_END - _MINERU_STEP_PROGRESS_START) * ratio
+        )
+        self._emit("emit_progress", progress)
+        self._emit("emit_status", f"Processing [0/7]: PDF -> MD (MinerU {current}/{total} window)")
+        self._emit(
+            "emit_info",
+            f"MinerU 正在解析 PDF：窗口 {current}/{total}（第 {page_start}-{page_end}/{page_total} 页）",
+        )
+
+    def _emit(self, name: str, value) -> None:
+        handler = getattr(self._hooks, name, None) if self._hooks is not None else None
+        if handler is None:
+            return
+        try:
+            handler(value)
+        except Exception:
+            # Progress reporting must never change parser behavior.
+            pass
+
+
+class _MineruCapturingStream(io.TextIOBase):
+    def __init__(self, sink: io.StringIO, feed: _MineruProgressFeed):
+        self._sink = sink
+        self._feed = feed
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        self._sink.write(text)
+        self._feed.feed(text)
+        return len(text)
+
+    def flush(self) -> None:
+        self._sink.flush()
+        self._feed.flush()
+
+
 def _run_pdf_md_parse_with_capture(
     pdf_md_module,
     *,
@@ -471,11 +728,15 @@ def _run_pdf_md_parse_with_capture(
     lang: str,
     backend: str,
     method: str,
+    hooks=None,
     **kwargs,
 ) -> str:
     stdout_buffer = io.StringIO()
     stderr_buffer = io.StringIO()
-    with contextlib.redirect_stdout(stdout_buffer), contextlib.redirect_stderr(stderr_buffer):
+    feed = _MineruProgressFeed(hooks=hooks)
+    stdout_stream = _MineruCapturingStream(stdout_buffer, feed)
+    stderr_stream = _MineruCapturingStream(stderr_buffer, feed)
+    with contextlib.redirect_stdout(stdout_stream), contextlib.redirect_stderr(stderr_stream):
         pdf_md_module.parse_doc_md_only(
             path_list=path_list,
             output_dir=output_dir,
@@ -484,6 +745,7 @@ def _run_pdf_md_parse_with_capture(
             method=method,
             **kwargs,
         )
+    feed.flush()
     return stdout_buffer.getvalue() + "\n" + stderr_buffer.getvalue()
 
 
@@ -500,6 +762,8 @@ def _rerun_hybrid_per_page(
     pdf_path: Path,
     output_dir: Path,
     lang: str,
+    backend: str,
+    debug_output_dir: Optional[Path] = None,
     hooks=None,
 ) -> Path:
     page_count = _count_pdf_pages(pdf_path)
@@ -521,11 +785,20 @@ def _rerun_hybrid_per_page(
             path_list=[pdf_path],
             output_dir=str(page_output_dir),
             lang=lang,
-            backend="hybrid-auto-engine",
+            backend=backend,
             method="auto",
             lmdeploy_backend="pytorch",
             start_page_id=page_index,
             end_page_id=page_index,
+            hooks=hooks,
+            debug_output_dir=(
+                str(
+                    debug_output_dir
+                    / f"page_{page_index + 1:03d}"
+                )
+                if debug_output_dir is not None
+                else None
+            ),
         )
         if _mineru_internal_engine_error_count(captured) > 0:
             retry_error_details.append(f"page {page_index + 1}")
@@ -561,6 +834,7 @@ def pdf_to_md_first_step(
         return None
 
     stem = pdf_path.stem
+    effective_backend = resolve_mineru_backend(_PDF_MD_BACKEND)
 
     # 确保 Markdown 输出目录存在。
     config.local_md_dir.mkdir(
@@ -579,7 +853,13 @@ def pdf_to_md_first_step(
         _build_pdf_md_cache_metadata(
             pdf_path,
             lang=lang,
+            backend=effective_backend,
         )
+    )
+    debug_output_dir = (
+        _mineru_debug_artifact_root(config)
+        if _mineru_debug_artifacts_enabled()
+        else None
     )
 
     # 只有 Markdown及其 sidecar metadata
@@ -587,6 +867,9 @@ def pdf_to_md_first_step(
     if _pdf_md_cache_is_fresh(
         cached_md,
         expected_cache_metadata,
+    ) and _mineru_debug_artifacts_are_complete(
+        config,
+        stem,
     ):
         if hooks:
             hooks.emit_status(
@@ -599,6 +882,25 @@ def pdf_to_md_first_step(
                 f"{cached_md.name}"
             )
 
+        return cached_md
+
+    # An exact source match is still safe to reuse when an operator explicitly
+    # opts in.  This is primarily for deployments whose local MinerU model
+    # bundle is incomplete; the default remains strict parser-version cache
+    # invalidation so parser fixes are not silently skipped.
+    if (
+        _reuse_stale_source_cache_enabled()
+        and _pdf_md_cache_source_matches(cached_md, expected_cache_metadata)
+        and _mineru_debug_artifacts_are_complete(config, stem)
+    ):
+        if hooks:
+            hooks.emit_status("Processing [0/7]: PDF -> MD (source-matched cache)")
+            hooks.emit_progress(10)
+            hooks.emit_warning(
+                "MinerU 解析未执行：复用与当前 PDF SHA/大小完全一致的旧 MD；"
+                "请复核解析器版本差异"
+            )
+            hooks.emit_info(f"Source-matched cache reuse: {cached_md.name}")
         return cached_md
 
     # 存在旧 Markdown但缓存身份不匹配。
@@ -619,7 +921,7 @@ def pdf_to_md_first_step(
             hooks.emit_progress(3)
 
     apply_default_windows_ai_cache_env()
-    mineru_tmp_dir = get_mineru_tmp_dir()
+    mineru_tmp_dir = _safe_mineru_tmp_dir(config)
     if mineru_tmp_dir is not None:
         mineru_tmp_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=str(mineru_tmp_dir) if mineru_tmp_dir is not None else None) as tmp_out:
@@ -636,17 +938,23 @@ def pdf_to_md_first_step(
             import pdf_md  # type: ignore
 
             try:
-                _apply_default_mineru_runtime_env("hybrid-auto-engine")
+                _apply_default_mineru_runtime_env(effective_backend)
                 parse_log = _run_pdf_md_parse_with_capture(
                     pdf_md,
                     path_list=[pdf_path],
                     output_dir=str(tmp_out_dir),
                     lang=lang,
-                    backend=_PDF_MD_BACKEND,
+                    backend=effective_backend,
                     method=_PDF_MD_METHOD,
                     lmdeploy_backend=(
                         _PDF_MD_LMDEPLOY_BACKEND
                     ),
+                    debug_output_dir=(
+                        str(debug_output_dir)
+                        if debug_output_dir is not None
+                        else None
+                    ),
+                    hooks=hooks,
                 )
             except Exception as exc:
                 if not _should_retry_pipeline_after_hybrid_error(exc):
@@ -673,7 +981,16 @@ def pdf_to_md_first_step(
                     lang=lang,
                     backend="pipeline",
                     method="auto",
+                    debug_output_dir=(
+                        str(debug_output_dir)
+                        if debug_output_dir is not None
+                        else None
+                    ),
+                    hooks=hooks,
                 )
+                actual_backend = "pipeline"
+            else:
+                actual_backend = effective_backend
             if _mineru_internal_engine_error_count(parse_log) > 0:
                 if hooks:
                     hooks.emit_info(
@@ -684,8 +1001,11 @@ def pdf_to_md_first_step(
                     pdf_path=pdf_path,
                     output_dir=tmp_out_dir,
                     lang=lang,
+                    backend=effective_backend,
+                    debug_output_dir=debug_output_dir,
                     hooks=hooks,
                 )
+                actual_backend = effective_backend
             else:
                 md_path = _collect_single_md_file(tmp_out_dir)
             if stop_event is not None and stop_event.is_set():
@@ -695,6 +1015,28 @@ def pdf_to_md_first_step(
                     hooks.emit_error("PDF -> MD failed: no markdown output found")
                 return None
         except Exception as exc:
+            # Keep the API finite and useful when MinerU is unavailable (for
+            # example, a missing local ONNX file or a blocked model download).
+            # The marker makes the downgrade visible to the report layer; no
+            # measurement values are synthesized here.
+            fallback_path = _write_pymupdf_text_fallback(
+                pdf_path,
+                config.local_md_dir / f"{stem}.md",
+            )
+            if fallback_path is not None:
+                expected_cache_metadata["parser_config"]["backend"] = "pymupdf-text"
+                _write_pdf_md_cache_metadata(
+                    fallback_path,
+                    expected_cache_metadata,
+                )
+                if hooks:
+                    hooks.emit_warning(
+                        "MinerU 解析失败，已回退到 PyMuPDF 文本提取；"
+                        "表格/图片内容未重建，参数核验需人工复核"
+                    )
+                    hooks.emit_status("Processing [0/7]: PDF -> MD (PyMuPDF fallback)")
+                    hooks.emit_progress(10)
+                return fallback_path
             if hooks:
                 hooks.emit_error(f"PDF -> MD failed: {exc}")
             return None
@@ -715,6 +1057,7 @@ def pdf_to_md_first_step(
 
         # 只有 Markdown成功生成并复制后，
         # 才写入与它匹配的 metadata。
+        expected_cache_metadata["parser_config"]["backend"] = actual_backend
         _write_pdf_md_cache_metadata(
             dst_md_path,
             expected_cache_metadata,
@@ -873,6 +1216,7 @@ def parse_md_to_json(
     md_path: str,
     out_dir: Optional[Path] = None,
     *,
+    source_pdf_path: Optional[Path] = None,
     llm_client: Optional[object] = None,
     allow_llm_fallback: bool = False,
     hooks=None,
@@ -885,10 +1229,15 @@ def parse_md_to_json(
     try:
         import md_parser_no_llm
 
+        cover_meta = None
+        if source_pdf_path is not None and Path(source_pdf_path).is_file():
+            cover_meta = extract_certificate_cover_meta(Path(source_pdf_path)).to_dict()
+
         result = md_parser_no_llm.parse_md_to_json(
             md_path=str(md_path_obj),
             out_dir=output_dir,
             llm_client=llm_client if allow_llm_fallback else None,
+            cover_meta=cover_meta,
             progress_callback=getattr(hooks, "parser_progress_callback", None) if hooks is not None else None,
         )
         if not result:

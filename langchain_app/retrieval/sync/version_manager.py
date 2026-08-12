@@ -93,13 +93,99 @@ def resolve_active_collection(
     """供检索服务使用的便捷函数：解析实际应查询的 active 集合名。
 
     读取 _active_pointer.json，若存在则返回指针指向的集合，
-    否则返回 default_collection（首次使用时的槽位名）。
+    否则优先返回非空的兼容历史集合。
+
+    旧版知识库已经存在单集合（例如 ``temperature_data``）或蓝绿槽位
+    （例如 ``temperature_data_b``），但没有写入 active pointer。此前直接
+    返回 ``temperature_data_a`` 会让检索服务打开一个空的占位集合，并把
+    “KB 未命中”误报成 ``EMPTY_COLLECTION``。这里仅在 active 集合不存在
+    或为空时回退到同一逻辑集合的非空候选，不会跨逻辑 KB 猜测。
 
     用法:
         from langchain_app.retrieval.sync.version_manager import resolve_active_collection
         coll = resolve_active_collection(cfg.temperature_db_dir, "temperature_data_a")
     """
-    return read_active_pointer(db_dir, default_collection)
+    active = read_active_pointer(db_dir, default_collection)
+    if _collection_count(db_dir, active) > 0:
+        return active
+
+    for candidate in _compatible_collection_candidates(default_collection):
+        if candidate == active:
+            continue
+        if _collection_count(db_dir, candidate) > 0:
+            logger.warning(
+                "Active collection '%s' is missing/empty; using non-empty compatible "
+                "collection '%s' in %s",
+                active,
+                candidate,
+                db_dir,
+            )
+            return candidate
+
+    # 保持历史行为：没有任何可用集合时仍返回默认槽位，让上层产生
+    # 可诊断的 EMPTY_COLLECTION，而不是在版本解析阶段抛出异常。
+    return active or default_collection
+
+
+def _compatible_collection_candidates(default_collection: str) -> tuple[str, ...]:
+    """Return collection names belonging to the same logical KB.
+
+    The first name is always the caller's default.  For a blue/green default
+    (``*_a``/``*_b``), the unsuffixed legacy collection and the other slot are
+    safe fallbacks.  No arbitrary collection listing is used, preventing one
+    KB from silently being used for another.
+    """
+    default = str(default_collection or "").strip()
+    if not default:
+        return ()
+
+    names: list[str] = [default]
+    if default.endswith(("_a", "_b")):
+        logical = default[:-2]
+        other_slot = "_b" if default.endswith("_a") else "_a"
+        names.extend((f"{logical}{other_slot}", logical))
+    else:
+        names.extend((f"{default}_b", f"{default}_a"))
+
+    # Preserve order while removing duplicates.
+    return tuple(dict.fromkeys(names))
+
+
+def _collection_count(db_dir: str, collection_name: str) -> int:
+    """Read a persisted Chroma collection count without creating it.
+
+    ``VectorDatabase`` creates a collection when ``get_collection`` fails;
+    active-pointer resolution must not do that because an absent collection
+    should remain absent.  Any unavailable/invalid collection is treated as
+    empty so normal retrieval diagnostics can handle the final outcome.
+    """
+    if not collection_name:
+        return 0
+    db_path = Path(db_dir)
+    if not db_path.exists():
+        return 0
+    try:
+        import chromadb
+        from chromadb.config import Settings as ChromaSettings
+
+        client = chromadb.PersistentClient(
+            path=str(db_path.resolve()),
+            settings=ChromaSettings(anonymized_telemetry=False),
+        )
+        try:
+            collection = client.get_collection(collection_name)
+        except Exception:
+            return 0
+        count = collection.count()
+        return int(count or 0)
+    except Exception as exc:
+        logger.debug(
+            "Cannot inspect collection '%s' in %s while resolving active KB: %s",
+            collection_name,
+            db_dir,
+            exc,
+        )
+        return 0
 
 
 def clear_old_collection(

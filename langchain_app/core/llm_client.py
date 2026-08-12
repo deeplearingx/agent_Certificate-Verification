@@ -67,6 +67,9 @@ def describe_llm_exception(exc: BaseException, *, default_stage: str = "request_
     if isinstance(exc, ModuleNotFoundError) or "no module named" in lower:
         error_stage = "client_init"
         error_code = "DependencyMissing"
+    elif any(token in lower for token in ("insufficient balance", "insufficient quota", "quota exceeded", "error code: 402")):
+        error_stage = "request_invoke"
+        error_code = "InsufficientBalance"
     elif any(token in lower for token in ("authentication", "unauthorized", "invalid api key", "api key", "401", "permission denied", "forbidden")):
         error_code = "AuthenticationError"
     elif any(token in lower for token in ("timeout", "timed out", "max retries", "connection", "dns", "network", "proxy", "unreachable", "connecterror", "connectionerror")):
@@ -104,6 +107,16 @@ def _should_fallback_structured_output(exc: BaseException) -> bool:
         "response_format type is unavailable" in lower
         or "does not support this tool_choice" in lower
         or "tool_choice" in lower and "invalid_request_error" in lower
+        # Some OpenAI-compatible providers accept the structured-output
+        # request but return an empty/non-JSON payload.  Retry once through
+        # the explicit JSON prompt rather than treating that as a network or
+        # semantic failure.
+        or "jsondecodeerror" in lower
+        or "expecting value" in lower
+        or "unterminated string" in lower
+        or "invalid json" in lower
+        or "failed to parse" in lower
+        or "outputparserexception" in lower
     )
 
 

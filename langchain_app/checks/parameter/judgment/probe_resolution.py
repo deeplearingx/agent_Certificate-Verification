@@ -268,6 +268,30 @@ def _resolve_uncertainty_comparability(
                 "kb_repr": kb_repr,
             }
 
+    # Duty-cycle certificates conventionally print an absolute percentage
+    # point (for example ``0.12 %``), while CNAS/KB entries print ``Urel``.
+    # The KB coefficient must first be multiplied by the certificate's
+    # duty-cycle value before comparing it with the absolute percentage-point
+    # uncertainty.
+    if (
+        cert_target == "duty_cycle"
+        and _coerce_text(cert_u)
+        and _coerce_text(kb_u)
+        and _coerce_text(probe_value)
+        and _uncertainty_representation_kind(cert_u) == "relative"
+        and "urel" in _coerce_text(kb_u).lower()
+    ):
+        return {
+            "comparable": True,
+            "decision": "compare",
+            "reason": (
+                "占空比证书 U(%) 按绝对百分点表示；KB Urel(%) 需按测量值换算为绝对百分点后比较"
+            ),
+            "selected_target_relation": selected_target_relation,
+            "cert_mode": cert_mode,
+            "candidate_mode": candidate_mode,
+        }
+
     return {
         "comparable": True,
         "decision": "compare",
@@ -304,6 +328,11 @@ def _resolve_range_probe_value(
     if not selected_kb:
         return measure_probe
     if selected_kb.capability_target == "period_range":
+        return reference_probe or measure_probe
+    # For count accuracy, both table layouts are valid: one exposes an
+    # indicated count and the other only reference/nominal count.  The
+    # reference count is the calibration point in either case.
+    if selected_kb.capability_target == "count_accuracy":
         return reference_probe or measure_probe
     if param is not None:
         contract = _get_parameter_contract(param)

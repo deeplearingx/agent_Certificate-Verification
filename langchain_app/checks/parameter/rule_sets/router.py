@@ -32,14 +32,27 @@ def resolve_parameter_rule_context(
     criterion: str = "",
     pdf_category: str = "",
 ) -> ParameterRuleContext:
-    matches = tuple(
+    # Batch verification provides the PDF leaf directory as an explicit,
+    # user-maintained classification contract.  Prefer it over instrument text
+    # extracted from a damaged header or guessed by metadata fallback (for
+    # example, a quartz oscillator misread as ``Counter/Timer``).
+    category_matches = tuple(
         match_profiles(
-            instrument_name=instrument_name,
-            criterion=criterion,
             pdf_category=pdf_category,
-            include_generic=True,
+            include_generic=False,
         )
-    )
+    ) if pdf_category else ()
+    if category_matches:
+        matches = category_matches
+    else:
+        matches = tuple(
+            match_profiles(
+                instrument_name=instrument_name,
+                criterion=criterion,
+                pdf_category=pdf_category,
+                include_generic=True,
+            )
+        )
     profile = matches[0].profile if matches else get_profile("generic.default")
     builder = _FAMILY_BUILDERS.get(profile.family, build_generic_rule_set)
     rule_set = builder(profile)  # type: ignore[arg-type]

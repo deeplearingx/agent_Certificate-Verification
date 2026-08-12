@@ -17,18 +17,26 @@ OSCILLOSCOPE_FUNCTION_PROFILES = (
         pdf_category_aliases=("示波器",),
         semantic_targets=(
             "frequency_accuracy",
+            "frequency_range",
             "period_accuracy",
+            "power_accuracy",
             "dynamic_range",
             # 示波器单边限目标：频带宽度 ≥下限、上升时间 ≤上限、过冲 <上限。
             "frequency_bandwidth",
             "rise_time",
             "overshoot",
+            "impedance_accuracy",
+            "input_sensitivity",
+            "baseline_noise",
         ),
         special_policies={
-            "gap": "幅度、垂直偏转、直流偏置、输入阻抗、触发灵敏度等仍待建模；"
-                   "frequency_bandwidth/rise_time/overshoot 已接入语义识别和单边限判定。",
+            "generic_measurement": "幅度、输入阻抗、触发灵敏度已分别准入 power_accuracy、impedance_accuracy、input_sensitivity，"
+                                   "先走通用/复合判定。",
+            "gap": "垂直偏转、直流偏置等后续可按真实 KB 能力条目继续细化；"
+                   "frequency_bandwidth/rise_time/overshoot 已接入语义识别和单边限判定；"
+                   "baseline_noise 在无允差列时保留为噪声测量项复核。",
         },
-        verification_notes=("已纳入通用 frequency/period/dynamic_range + 示波器单边限 bandwidth/rise_time/overshoot。",),
+        verification_notes=("已纳入通用 frequency/period/dynamic_range + 示波器单边限 bandwidth/rise_time/overshoot，以及 baseline_noise 测量项。",),
         priority=60,
     ),
     InstrumentProfile(

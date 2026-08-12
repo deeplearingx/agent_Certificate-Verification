@@ -40,26 +40,19 @@ parse_pdf
 
 ```text
 document-verification-master/
-├── app.py                         # Streamlit 前端，调用 FastAPI 后端
 ├── api/                           # FastAPI 服务层
 ├── main_pipeline.py               # CLI 单文件核验入口
-├── run_fastapi_app.py             # FastAPI 启动包装
-├── run_langchain_app.py           # LangGraph 版本快速测试/启动脚本
 ├── pdf_md.py                      # PDF -> Markdown 兼容解析入口
 ├── md_parser_no_llm.py            # Markdown -> JSON 兼容解析入口
 ├── langchain_app/                 # 当前主线代码
-│   ├── app.py                     # 直接运行版 Streamlit UI
+│   ├── app.py                     # Streamlit UI（前后端一体）
 │   ├── core/                      # Pipeline、LLM、Embedding、向量库、报告生成
 │   ├── graph/                     # LangGraph 状态、节点、路由、主图
 │   ├── services/                  # PDF/MD/JSON 解析服务
 │   ├── retrieval/                 # RAG 检索服务
 │   ├── checks/                    # 完整性、环境、地点、周期、参数核验
-│   ├── tools/                     # LangChain 工具封装
 │   └── utils/                     # 配置、运行缓存、环境工具
-├── scripts_by_part/               # 按任务归档的历史脚本
-├── tests/                         # 当前主线测试
-│   ├── langchain_app/             # Graph 和架构烟测
-│   └── legacy/                    # 旧测试归档，默认不运行
+├── tests/                         # 当前主线测试（按模块分组）
 ├── vector_db/                     # Chroma 向量数据库
 ├── models/                        # 本地嵌入模型或模型缓存
 ├── local_pdf/                     # 输入 PDF 或上传缓存
@@ -82,35 +75,45 @@ document-verification-master/
 - `docs/模块需求归纳.md`
 - `docs/基础核验模块需求说明.md`
 - `docs/参数核验模块需求说明.md`
-- `langchain_app/doc/模块代码地图.md` — PDF 解析、RAG、核验、Graph、报告等模块的代码地图与核心入口
-- `langchain_app/doc/主目录文件归类说明.md`
-- `langchain_app/doc/参数核验分层架构说明.md` — 参数核验分层架构与扩展契约
-- `langchain_app/doc/参数核验文档种类分类表.md` — 待核验文档（仪器）种类分类表
-- `langchain_app/doc/参数核验分工与开发指南.md`（含 `.docx`）— 按仪器类别分工与开发指南
-- `langchain_app/doc/新仪器规则开发规范.md` — 新仪器规则开发的完整步骤与示例
+- `docs/开发指南/模块代码地图.md` — PDF 解析、RAG、核验、Graph、报告等模块的代码地图与核心入口
+- `docs/开发指南/主目录文件归类说明.md`
+- `docs/开发指南/参数核验分层架构说明.md` — 参数核验分层架构与扩展契约
+- `docs/开发指南/参数核验文档种类分类表.md` — 待核验文档（仪器）种类分类表
+- `docs/开发指南/参数核验分工与开发指南.md`（含 `.docx`）— 按仪器类别分工与开发指南
+- `docs/开发指南/新仪器规则开发规范.md` — 新仪器规则开发的完整步骤与示例
 
 ## 环境准备
 
-推荐使用项目已有的 conda `langchain` 环境，或自行创建 Python 环境。
+推荐使用 GPU 运行环境 `docverify-gpu`（`D:\\conda_envs\\docverify-gpu`）。它已针对 Windows + RTX 40 系列完成 MinerU/lmdeploy 解析验收；旧的 `langchain` 环境保留用于兼容旧任务。
 
-### 方式一：使用已有 conda 环境
+### 方式一：使用 GPU 环境（推荐）
+
+```powershell
+conda activate D:\conda_envs\docverify-gpu
+D:\conda_envs\docverify-gpu\python.exe -m pytest -q --tb=short
+```
+
+Windows 首次安装环境：
+
+```powershell
+conda create -p D:\conda_envs\docverify-gpu python=3.11 -y
+D:\conda_envs\docverify-gpu\python.exe -m pip install -r requirements.txt
+```
+
+如果某份 PDF 缺少 `local_md/<证书号>.md`，请通过项目的正式 MinerU 入口回填缓存：
+
+```powershell
+D:\conda_envs\docverify-gpu\python.exe scripts\backfill_pdf_md.py <PDF路径>
+```
+
+参数核验的目录级测试会把仍无法产出 Markdown 或参数表仅为图片的证书返回为 `REVIEW`；
+不会将解析缺失错误判为 `FAIL`。
+
+### 方式二：使用旧的兼容环境
 
 ```powershell
 conda activate langchain
-```
-
-如果当前终端的 `conda run` 遇到中文编码问题，可以直接使用该环境的 Python：
-
-```powershell
 D:\conda_envs\langchain\python.exe -m pytest -q --tb=short
-```
-
-### 方式二：新建环境
-
-```bash
-conda create -n langchain python=3.11
-conda activate langchain
-pip install -r requirements.txt
 ```
 
 ## 配置说明
@@ -144,6 +147,9 @@ MAX_WORKERS=5
 
 EMBED_MODEL_PATH=./models
 CNAS_DB_DIR=./vector_db/cnas_calibration
+CNAS_PARSER_BACKEND=auto              # auto | pdfplumber | mineru
+CNAS_ALLOW_MINERU_FALLBACK=1
+CNAS_PARSE_CACHE_ENABLED=1
 TEMPERATURE_DB_DIR=./vector_db/temperature
 GENERAL_CYCLE_DB_DIR=./vector_db/general_cycle
 HUAWEI_CYCLE_DB_DIR=./vector_db/huawei_cycle
@@ -171,16 +177,27 @@ REPORTS_DIR=./reports
 
 ## 知识库构建（首次部署必做）
 
-参数/依据/周期/地点等核验依赖本地向量知识库。建库与 CNAS 范围解析脚本随仓库一起提供：
+参数/依据/周期/地点等核验依赖本地向量知识库。原始数据位于 `data/` 目录：
 
 ```text
-scripts_by_part/03_vector_db_builders/   # 向量知识库搭建脚本
-  ├── CNSA数据库搭建.py                   # CNAS/CNSA 校准能力库
-  ├── 通用周期向量数据库搭建.py            # 通用建议校准周期库
-  ├── 华为周期向量数据库搭建.py            # 华为周期库
-  ├── 温度向量数据库搭建.py                # 环境温度要求库
+data/
+├── CNAS校准能力.xlsx              # CNAS 校准能力库
+├── 通用建议校准周期.xlsx           # 通用建议校准周期库
+├── 华为建议校准周期.xlsx           # 华为周期库
+├── 温度要求.xlsx                  # 环境温度要求库
+├── 校准地点.xlsx                  # 校准地点库
+```
+
+通过前端页面导入：
+
+```bash
+streamlit run langchain_app/app.py --server.port 8502
+```
+
+进入 **知识库同步管理** 页面，选择知识库类型并上传对应的 Excel 文件即可。
+也可通过 API 接口 `/api/v1/knowledge-base/sync` 上传同步。
   └── 校准地点向量数据库搭建.py            # 校准地点库
-CNAS解析/                                 # CNAS 认可范围 PDF/Markdown → 结构化文本
+（已删除，功能由 langchain_app/services/cnas_parser.py 替代）
   ├── md_to_cnas_txt.py
   └── html_table_to_txt_full.py
 ```
@@ -188,9 +205,9 @@ CNAS解析/                                 # CNAS 认可范围 PDF/Markdown →
 步骤：
 
 1. 准备本地嵌入模型到 `EMBED_MODEL_PATH`（默认 `./models`）。
-2. （如需）用 `CNAS解析/` 把 CNAS 认可范围 PDF 解析为结构化文本。
-3. 运行 `scripts_by_part/03_vector_db_builders/` 下对应脚本，生成 `vector_db/<collection>`。
-4. 确认 `.env` 中各 `*_DB_DIR` 指向生成的向量库目录。
+2. 通过前端页面 **知识库同步管理** 上传 `data/` 目录中的 Excel 文件入库。
+   或调用 API `POST /api/v1/knowledge-base/sync` 同步。
+3. 确认 `.env` 中各 `*_DB_DIR` 指向生成的向量库目录。
 
 ## 运行方式
 
@@ -206,13 +223,7 @@ python main_pipeline.py local_pdf/sample.pdf
 final_reports/Report_<pdf_stem>.md
 ```
 
-### 2. FastAPI 后端
-
-```bash
-python run_fastapi_app.py
-```
-
-或：
+### 2. FastAPI 后端（可选）
 
 ```bash
 uvicorn api.app:APP --host 0.0.0.0 --port 8000
@@ -226,40 +237,16 @@ uvicorn api.app:APP --host 0.0.0.0 --port 8000
 - `POST /api/v1/tasks/{task_id}/cancel`：取消任务。
 - `GET /api/v1/tasks/{task_id}/report`：获取报告。
 
-### 3. Streamlit 前端 + FastAPI 后端
-
-先启动 FastAPI：
-
-```bash
-python run_fastapi_app.py
-```
-
-再启动根目录 Streamlit 前端：
-
-```bash
-streamlit run app.py
-```
-
-根目录 `app.py` 是前端客户端，会向 FastAPI 后端提交任务并轮询结果。
-
-### 4. 直接运行 LangGraph Streamlit UI
+### 3. 直接运行 Streamlit UI（推荐）
 
 ```bash
 streamlit run langchain_app/app.py --server.port 8502
 ```
 
-也可以使用交互式启动脚本：
+`langchain_app/app.py` 是前后端一体的 Streamlit 应用，直接加载模型和核验流程，
+无需额外启动后端。
 
-```bash
-python run_langchain_app.py
-```
-
-选择：
-
-- `1`：快速测试。
-- `3`：启动 `langchain_app/app.py`。
-
-### 5. Docker 运行
+### 4. Docker 运行
 
 本地 compose：
 
@@ -278,7 +265,7 @@ docker compose -f docker-compose.prod.yml up --build
 默认测试已经通过 `pytest.ini` 收口：
 
 - 默认只运行当前主线测试。
-- `tests/legacy/` 默认不收集。
+- `tests/parameter/legacy/` 默认不收集。
 - `integration` 标记测试默认不运行，避免无 API Key 或外部服务不可用时失败。
 
 运行默认测试：
@@ -296,7 +283,7 @@ D:\conda_envs\langchain\python.exe -m pytest -q --tb=short
 只跑 Graph 和架构烟测：
 
 ```bash
-python -m pytest tests/langchain_app -q
+python -m pytest tests/core -q
 ```
 
 运行需要真实 API Key 的集成测试：
@@ -333,6 +320,21 @@ JSON 顶层应包含：
 {
   "__parameter_contract_schema_version": 2,
   "__md_parser_pipeline_signature": "string",
+  "__parse_provenance": {
+    "cache_schema_version": 1,
+    "source_pdf": {"name": "sample.pdf", "sha256": "string", "size": 0},
+    "source_md": {"name": "sample.md", "sha256": "string", "size": 0},
+    "parser": {
+      "version": "string",
+      "pipeline_signature": "string",
+      "parameter_contract_schema_version": 2
+    },
+    "parser_config": {
+      "llm_fallback_active": false,
+      "llm_model": ""
+    },
+    "generated_at": "ISO-8601 UTC"
+  },
   "properties": {
     "证书列表": {
       "items": {
@@ -359,7 +361,7 @@ JSON 顶层应包含：
 参数核验已经新增 profile 层，用于后续按仪器/规程拆分特殊规则：
 
 - `langchain_app/checks/parameter/profiles/`
-- `langchain_app/doc/参数核验分层架构说明.md`
+- `docs/开发指南/参数核验分层架构说明.md`
 
 ### RAG 返回字段
 
@@ -400,24 +402,18 @@ RAG 组返回结果应包含：
 
 当前主线代码只看 `langchain_app/`。
 
-历史脚本按任务归档在：
-
-- `scripts_by_part/02_parsing_legacy/`
-- `scripts_by_part/03_rag_kb_legacy/`
-- `scripts_by_part/04_verification_legacy/`
-
-旧版模块、旧 demo 和旧实验代码归档在：
+旧版模块和旧实验代码已归档清理，不再随仓库维护。
 
 - `无关/`
 
 旧测试归档在：
 
-- `tests/legacy/`
+- `tests/parameter/legacy/`
 
 原则：
 
 - 默认不从 `无关/` import。
-- 默认不运行 `tests/legacy/`。
+- 默认不运行 `tests/parameter/legacy/`。
 - 旧逻辑如需继续使用，先迁移到 `langchain_app/` 对应模块，再补当前主线测试。
 
 ## 开发建议
