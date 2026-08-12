@@ -110,7 +110,7 @@ def verify_with_llm(
     cfg = get_config(cfg)
     client = llm_client
     if client is None:
-        return "> **LLM核验跳过**：LLM 客户端未初始化"
+        return "> **REVIEW / LLM不可用**：LLM 客户端未初始化，语义合理性需人工复核。"
 
     system_prompt = (
         "你是一名资深计量校准核验专家。你的任务是对校准证书的关键信息字段进行逻辑核验。\n"
@@ -132,7 +132,10 @@ def verify_with_llm(
     try:
         return client.invoke_text(user_prompt, system_prompt)
     except Exception as exc:
-        return f"> **LLM核验失败**：{exc}"
+        message = str(exc)
+        if "Insufficient Balance" in message or "402" in message:
+            return "> **REVIEW / LLM不可用**：DeepSeek API 余额不足或服务拒绝请求，语义合理性需人工复核。"
+        return f"> **REVIEW / LLM不可用**：{message}。语义合理性需人工复核。"
 
 
 # ========== 核验证书完整性主函数 ==========

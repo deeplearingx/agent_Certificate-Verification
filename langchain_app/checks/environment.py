@@ -22,6 +22,7 @@ from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import TemperatureRetrievalService, create_temperature_retrieval_service
 from langchain_app.retrieval.types import DiagnosticCode
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
+from langchain_app.checks.basic_reference_match import basis_matches, entry_matches_note, pick_first
 
 
 # ========== 配置系统 ==========
@@ -29,6 +30,10 @@ from langchain_app.services.field_normalizer import load_and_normalize_certifica
 def get_config(cfg: Optional[AppConfig] = None):
     """获取配置对象"""
     return coerce_app_config(cfg)
+
+
+def _retrieval_source_label(collection: str) -> str:
+    return str(collection or "N/A")
 
 
 # ========== 工具函数 ==========
@@ -45,12 +50,15 @@ def extract_numbers_from_str(s: str):
 def _normalize_temperature_entry(metadata: Dict[str, Any]) -> Dict[str, str]:
     return {
         "INSTRUMENT_NAME": str(metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", "") or "").strip(),
+        "型号规格": str(metadata.get("型号规格", "") or metadata.get("型号", "") or metadata.get("MODEL_TYPE", "") or "").strip(),
+        "依据": str(metadata.get("依据", "") or "").strip(),
         "FILE_CODE": str(metadata.get("FILE_CODE", "") or metadata.get("文件编号", "") or "").strip(),
         "FILE_NAME": str(metadata.get("FILE_NAME", "") or metadata.get("文件名称", "") or "").strip(),
         "温度要求": str(metadata.get("温度要求", "") or "").strip(),
         "相对湿度要求": str(metadata.get("相对湿度要求", "") or metadata.get("湿度要求", "") or "").strip(),
         "最大温度变化范围": str(metadata.get("最大温度变化范围", "") or metadata.get("最大温差", "") or "").strip(),
         "认可组织": str(metadata.get("认可组织", "") or metadata.get("ACCREDITATION_BODY", "") or "").strip(),
+        "备注": str(metadata.get("备注", "") or metadata.get("NOTE", "") or metadata.get("remark", "") or "").strip(),
     }
 
 
@@ -65,6 +73,7 @@ def _has_meaningful_temperature_entry(entry: Dict[str, Any]) -> bool:
             "相对湿度要求",
             "最大温度变化范围",
             "认可组织",
+            "备注",
         )
     )
 
@@ -102,6 +111,35 @@ def _filter_entries_by_org(
         if org_filter and zipped:
             # 全部被 org 过滤掉了，回退到不过滤 org
             pass
+    return [e for e, d in zipped], [d for e, d in zipped]
+
+
+def _filter_entries_by_reference_note(
+    entries: List[Dict[str, Any]],
+    distances: List[Optional[float]],
+    *,
+    instrument_name: str,
+    model_name: str,
+    criterion: str,
+) -> tuple[List[Dict[str, Any]], List[Optional[float]]]:
+    """温湿度要求必须匹配同一校准依据；有备注时再按备注细化。"""
+    zipped = [
+        (entry, dist)
+        for entry, dist in zip(entries, distances)
+        if (
+            entry_matches_note(
+                entry,
+                instrument_name=instrument_name,
+                model_name=model_name,
+                criterion=criterion,
+            )
+            if str(entry.get("备注", "") or "").strip()
+            else basis_matches(
+                criterion,
+                pick_first(entry, "依据", "FILE_CODE", "FILE_NAME", "文件编号", "文件名称"),
+            )
+        )
+    ]
     return [e for e, d in zipped], [d for e, d in zipped]
 
 
@@ -276,6 +314,7 @@ def check_environment(
     data, props = load_and_normalize_certificate_json(json_file)
 
     instrument_name = props.get("仪器名称", "")
+    model_name = props.get("型号规格", "")
     temp_text = props.get("温度", "")
     humidity_text = props.get("相对湿度", "")
     criteria_list = props.get("校准依据", [])
@@ -326,7 +365,7 @@ def check_environment(
         if diag.code.is_system_error:
             report.add_section(f"## 依据 {code} 检索异常")
             report.add_section(f"> **ERROR:** 温度知识库检索异常 [{diag.code.value}] — {diag.message}")
-            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir}")
+            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {_retrieval_source_label(temp_response.collection)}")
             if diag.fallback_used:
                 report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
             report.add_section("")
@@ -341,7 +380,7 @@ def check_environment(
         # Phase 2: METADATA_INCOMPLETE → REVIEW，不送入确定性比较或 LLM
         if diag.code == DiagnosticCode.METADATA_INCOMPLETE:
             report.add_section(f"## 依据 {code} 向量数据库检索结果：")
-            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir} | **诊断码:** {diag.code.value}")
+            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {_retrieval_source_label(temp_response.collection)} | **诊断码:** {diag.code.value}")
             if diag.fallback_used:
                 report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
             report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 |")
@@ -365,10 +404,17 @@ def check_environment(
         db_entries, entry_distances = _filter_entries_by_org(
             db_entries, entry_distances, cfg
         )
+        db_entries, entry_distances = _filter_entries_by_reference_note(
+            db_entries,
+            entry_distances,
+            instrument_name=instrument_name,
+            model_name=model_name,
+            criterion=criterion,
+        )
 
         if not db_entries:
             report.add_section(f"## 依据 {code} 向量数据库检索结果：")
-            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir} | **诊断码:** {diag.code.value}")
+            report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {_retrieval_source_label(temp_response.collection)} | **诊断码:** {diag.code.value}")
             if diag.fallback_used:
                 report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
             report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 |")
@@ -386,14 +432,16 @@ def check_environment(
             else:
                 report.add_section(
                     f"## 依据 {code} 核验结果：\n"
-                    "> 温度环境知识库未返回有效记录；当前索引可能为空白占位数据，已停止自动环境判定。\n"
+                    "> 温度环境知识库未返回有效记录；当前索引可能为空白占位数据，"
+                    "或未返回与证书仪器/型号/依据规则一致的有效记录；"
+                    "已停止自动环境判定，需人工复核。\n"
                     + _render_environment_unavailable_table()
                     + "\n"
                 )
             continue
 
         report.add_section(f"## 依据 {code} 向量数据库检索结果：")
-        report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {temp_response.collection} @ {temp_response.db_dir} | **诊断码:** {diag.code.value}")
+        report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {_retrieval_source_label(temp_response.collection)} | **诊断码:** {diag.code.value}")
         if diag.fallback_used:
             report.add_section("> **降级:** 已使用词法降级（fallback_used=True）")
         report.add_section("| 仪器名称 | 文件编号 | 文件名称 | 温度要求 | 湿度要求 | 最大温差 | 认可组织 | 距离 |")

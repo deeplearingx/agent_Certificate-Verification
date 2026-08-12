@@ -9,7 +9,7 @@
   - 带*号 + 地址未命中 + 不具体 → FAIL
   - 不带*号 + 地址命中 → PASS
   - 不带*号 + 地址未命中 → REVIEW/kb_coverage_gap（不是 FAIL）
-  - 校准地点为空 → REVIEW/source_field_gap
+  - 校准地点为空 → FAIL/source_field_gap
   - CNAS 检索系统异常 → ERROR
   - CNAS 标记追溯信息在报告中展示
   - 地址检索诊断码在报告中展示
@@ -176,10 +176,10 @@ def test_location_nonstar_addr_miss_review(tmp_path, monkeypatch):
     assert "kb_coverage_gap" in report
 
 
-# ── 校准地点为空 → REVIEW/source_field_gap ─────────────
+# ── 校准地点为空 → FAIL/source_field_gap ─────────────
 
 def test_location_empty_location_review(tmp_path, monkeypatch):
-    """校准地点为空 → REVIEW/source_field_gap。"""
+    """校准地点为空 → FAIL/source_field_gap。"""
     json_path = _make_json(tmp_path, {
         "仪器名称": "测试仪器",
         "校准依据": ["JJG 1234-2020"],
@@ -188,7 +188,7 @@ def test_location_empty_location_review(tmp_path, monkeypatch):
     _patch_services(monkeypatch)
 
     report = location_module.check_location(json_path)
-    assert "REVIEW" in report or "待审" in report
+    assert "FAIL" in report or "不通过" in report
     assert "source_field_gap" in report or "缺失" in report
 
 

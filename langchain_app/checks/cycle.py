@@ -23,6 +23,14 @@ from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import CycleRetrievalService, create_cycle_retrieval_service
 from langchain_app.retrieval.types import DiagnosticCode
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
+from langchain_app.checks.basic_reference_match import (
+    basis_codes as _shared_basis_codes,
+    basis_matches as _shared_basis_matches,
+    clean_match_text as _shared_clean_match_text,
+    entry_matches_note as _shared_entry_matches_note,
+    instrument_matches as _shared_instrument_matches,
+    model_matches as _shared_model_matches,
+)
 
 try:
     from pydantic import BaseModel
@@ -171,6 +179,41 @@ def _compare_cycle_periods(
             else f"证书周期({cert_period}={cert_m}个月) 与 知识库建议({kb_period}={kb_m}个月) 不一致"
         ),
     }
+
+
+def _clean_cycle_match_text(value: Any) -> str:
+    return _shared_clean_match_text(value)
+
+
+def _basis_codes(value: Any) -> set[str]:
+    return _shared_basis_codes(value)
+
+
+def _basis_matches(cert_basis: str, kb_basis: str) -> bool:
+    return _shared_basis_matches(cert_basis, kb_basis)
+
+
+def _model_matches(cert_model: str, kb_model: str) -> bool:
+    return _shared_model_matches(cert_model, kb_model)
+
+
+def _instrument_matches(cert_instrument: str, kb_instrument: str) -> bool:
+    return _shared_instrument_matches(cert_instrument, kb_instrument)
+
+
+def _cycle_entry_matches_note(
+    entry: Dict[str, Any],
+    *,
+    instrument_name: str,
+    model_name: str,
+    criterion: str,
+) -> bool:
+    return _shared_entry_matches_note(
+        entry,
+        instrument_name=instrument_name,
+        model_name=model_name,
+        criterion=criterion,
+    )
 
 
 def _render_cycle_deterministic_table(results: List[Dict[str, Any]]) -> str:
@@ -403,8 +446,30 @@ def check_cycle_reasonableness(
         source_label: str,
     ) -> Dict[str, Any]:
         """尝试确定性比较 → 只有无法确定时才降级到 LLM。"""
+        matched_entries = [
+            entry for entry in db_entries
+            if _cycle_entry_matches_note(
+                entry,
+                instrument_name=instrument_name,
+                model_name=model_name,
+                criterion=criterion,
+            )
+        ]
+        if not matched_entries:
+            return {
+                "find": 0,
+                "reason": (
+                    f"{source_label}未检索到与证书仪器/型号/依据规则一致的周期记录，"
+                    "不应使用相似候选直接判定，需人工复核"
+                ),
+                "table": "",
+                "deterministic": True,
+                "cycle_match_gap": True,
+                "candidate_count": len(db_entries),
+            }
+
         deterministic_results = []
-        for entry in db_entries:
+        for entry in matched_entries:
             kb_period = entry.get("建议校准周期", "")
             result = _compare_cycle_periods(report_cycle, kb_period, source_label)
             if result is not None:
@@ -419,13 +484,15 @@ def check_cycle_reasonableness(
                 "reason": first["reason"],
                 "table": table_str,
                 "deterministic": True,
+                "matched_entries": matched_entries,
             }
 
         # 无法确定性比较 → 降级到 LLM
         llm_out = verify_cycle_with_llm(
-            client, client_name, instrument_name, criterion, report_cycle, db_entries
+            client, client_name, instrument_name, criterion, report_cycle, matched_entries
         )
         llm_out["deterministic"] = False
+        llm_out["matched_entries"] = matched_entries
         return llm_out
 
     for criterion in criterion_list:
@@ -449,8 +516,11 @@ def check_cycle_reasonableness(
                     metadata = hit.metadata
                     db_entries.append({
                         "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
+                        "型号规格": metadata.get("型号规格", "") or metadata.get("MODEL_TYPE", ""),
+                        "制造商": metadata.get("制造商", "") or metadata.get("MANUFACTURER", ""),
                         "依据": metadata.get("依据", "") or metadata.get("FILE_NAME", ""),
                         "建议校准周期": metadata.get("建议校准周期", ""),
+                        "备注": metadata.get("备注", ""),
                         "来源": "华为数据库",
                         "距离": hit.distance,
                     })
@@ -466,7 +536,7 @@ def check_cycle_reasonableness(
                     for k, v in _retrieval_snapshot.items():
                         result[k] = v
                     if result.get("find", 0) == 1:
-                        all_db_entries.extend(db_entries)
+                        all_db_entries.extend(result.get("matched_entries", db_entries))
 
         if result.get("find", 0) == 0:
             general_response = cycle_service.search_general_cycle(f"{instrument_name} {criterion}")
@@ -486,8 +556,10 @@ def check_cycle_reasonableness(
                     metadata = hit.metadata
                     db_entries.append({
                         "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
+                        "型号规格": metadata.get("型号规格", "") or metadata.get("MODEL_TYPE", ""),
                         "依据": metadata.get("依据", "") or metadata.get("FILE_NAME", ""),
                         "建议校准周期": metadata.get("建议校准周期", ""),
+                        "备注": metadata.get("备注", ""),
                         "来源": "通用数据库",
                         "距离": hit.distance,
                     })
@@ -503,7 +575,7 @@ def check_cycle_reasonableness(
                     for k, v in _retrieval_snapshot.items():
                         result[k] = v
                     if result.get("find", 0) == 1:
-                        all_db_entries.extend(db_entries)
+                        all_db_entries.extend(result.get("matched_entries", db_entries))
 
         if result.get("find", 0) == 0:
             # 文档规范 4.5：数据库异常不应误判为业务结果
@@ -599,8 +671,7 @@ def check_cycle_reasonableness(
         code = r.get("_retrieval_code", "N/A")
         fb = r.get("_retrieval_fallback", False)
         col = r.get("_retrieval_collection", "N/A")
-        db = r.get("_retrieval_db_dir", "N/A")
-        retrieval_diags.add(f"诊断码={code}, 降级={fb}, 来源={col} @ {db}")
+        retrieval_diags.add(f"诊断码={code}, 降级={fb}, 来源={col}")
     for info in retrieval_diags:
         report.add_section(f"> 周期库检索: {info}")
     report.add_section("")
