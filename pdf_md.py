@@ -31,6 +31,9 @@ from langchain_app.services.mineru_caption_repair import (
     merge_rebuilt_table_captions,
     repair_hybrid_table_caption_bboxes,
 )
+from langchain_app.services.mineru_table_cell_repair import (
+    repair_mineru_table_cells_from_pdf_text,
+)
 
 
 _KEEP_DEBUG_ARTIFACTS_ENV = "MINERU_KEEP_DEBUG_ARTIFACTS"
@@ -205,6 +208,35 @@ def _repair_hybrid_table_captions(
     return repairs
 
 
+def _repair_mineru_table_cells(
+    *,
+    pdf_bytes: bytes,
+    middle_json: dict,
+) -> tuple[list[dict], list[dict]]:
+    """Validate MinerU table HTML against the PDF text layer before Markdown output."""
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(
+        pdf_bytes,
+        middle_json,
+    )
+    logger.info(
+        "[TABLE-CELL-REPAIR] "
+        f"repairs={len(repairs)}, warnings={len(warnings)}"
+    )
+    if warnings:
+        warning_counts = {}
+        for warning in warnings:
+            code = str(warning.get("warning_code") or "TABLE_CELL_WARNING")
+            warning_counts[code] = warning_counts.get(code, 0) + 1
+        logger.warning(
+            "[TABLE-CELL-WARNING] "
+            + ", ".join(
+                f"{code}={count}"
+                for code, count in sorted(warning_counts.items())
+            )
+        )
+    return repairs, warnings
+
+
 def _apply_default_lmdeploy_kwargs(backend: str, kwargs: dict) -> dict:
     """Keep hybrid/vlm parsing on lmdeploy pytorch backend unless explicitly overridden.
 
@@ -364,6 +396,10 @@ def do_parse_md_only(
             middle_json = pipeline_result_to_middle_json(
                 model_list, images_list, pdf_doc, image_writer, _lang, _ocr_enable, formula_enable
             )
+            _repair_mineru_table_cells(
+                pdf_bytes=pdf_bytes_list[idx],
+                middle_json=middle_json,
+            )
             pdf_info = middle_json["pdf_info"]
 
             _write_md_only(
@@ -400,6 +436,10 @@ def do_parse_md_only(
 
                 middle_json, _infer_result = vlm_doc_analyze(
                     pdf_bytes, image_writer=image_writer, backend=backend, server_url=server_url, **kwargs
+                )
+                _repair_mineru_table_cells(
+                    pdf_bytes=pdf_bytes,
+                    middle_json=middle_json,
                 )
                 pdf_info = middle_json["pdf_info"]
 
@@ -450,6 +490,10 @@ def do_parse_md_only(
                     middle_json=middle_json,
                     model_list=model_list,
                     image_writer=image_writer,
+                )
+                _repair_mineru_table_cells(
+                    pdf_bytes=pdf_bytes,
+                    middle_json=middle_json,
                 )
                 pdf_info = middle_json["pdf_info"]
 

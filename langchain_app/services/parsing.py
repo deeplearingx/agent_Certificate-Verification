@@ -28,6 +28,9 @@ from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signatu
 from langchain_app.services.mineru_caption_repair import (
     table_caption_boundary_repair_config,
 )
+from langchain_app.services.mineru_table_cell_repair import (
+    table_cell_repair_config,
+)
 from langchain_app.utils.runtime_cache import (
     apply_default_windows_ai_cache_env,
     get_mineru_tmp_dir,
@@ -80,6 +83,7 @@ def _pdf_md_parser_version() -> str:
     1. langchain_app/services/parsing.py
     2. 项目根目录 pdf_md.py
     3. langchain_app/services/mineru_caption_repair.py
+    4. langchain_app/services/mineru_table_cell_repair.py
 
     只要这些文件中的任意一个发生变化，
     parser_version 就会变化，从而使旧 Markdown 缓存失效。
@@ -91,6 +95,7 @@ def _pdf_md_parser_version() -> str:
         Path(__file__).resolve(),
         root_dir / "pdf_md.py",
         root_dir / "langchain_app" / "services" / "mineru_caption_repair.py",
+        root_dir / "langchain_app" / "services" / "mineru_table_cell_repair.py",
     )
 
     for source_path in source_files:
@@ -146,6 +151,7 @@ def _pdf_md_parser_config(lang: str, *, backend: str) -> dict:
         "table_caption_boundary_repair": (
             table_caption_boundary_repair_config()
         ),
+        "table_cell_text_layer_repair": table_cell_repair_config(),
         "keep_debug_artifacts": _mineru_debug_artifacts_enabled(),
     }
 
