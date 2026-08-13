@@ -125,6 +125,16 @@ def _resolve_uncertainty_probe_value(
             error_val=error_val,
             reference_val=reference_val,
         )
+        if effective_subtype in {
+            "oscilloscope_vertical_scale",
+            "oscilloscope_timebase_scale",
+            "oscilloscope_calibration_level",
+        }:
+            condition_probe = _coerce_text(
+                contract_source_value(_get_parameter_contract(param), "condition_value")
+            )
+            if condition_probe:
+                return condition_probe
         role = subtype_probe_role(
             selected_kb.capability_target,
             effective_subtype,
@@ -343,6 +353,17 @@ def _resolve_range_probe_value(
             error_val=error_val,
             reference_val=reference_val,
         )
+        if effective_subtype in {
+            "oscilloscope_vertical_scale",
+            "oscilloscope_timebase_scale",
+            "oscilloscope_calibration_level",
+            "oscilloscope_input_impedance",
+        }:
+            condition_probe = _coerce_text(
+                contract_source_value(contract, "condition_value")
+            )
+            if condition_probe:
+                return condition_probe
         if (
             selected_kb.capability_target == "frequency_accuracy"
             and effective_subtype == "timebase_accuracy"

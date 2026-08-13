@@ -1394,6 +1394,35 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             ).strip()
         elif uncertainty is not None:
             u_text = str(uncertainty).strip()
+
+    # Instrument adapters may annotate an otherwise ambiguous CNAS label
+    # (for example, GJB 7691's ``电压`` row is a vertical-scale capability).
+    # Honor that explicit, profile-gated declaration before the generic label
+    # heuristics below.  The annotation remains inside ``source`` so the
+    # selector and evaluator can audit the original KB row; entries without an
+    # annotation continue through the unchanged generic inference path.
+    capability_override = entry.get("__instrument_capability_override")
+    if isinstance(capability_override, dict):
+        override_target = str(capability_override.get("capability_target") or "").strip()
+        override_primary = str(capability_override.get("primary_quantity") or "").strip()
+        override_result = str(capability_override.get("result_quantity") or "").strip()
+        override_family = str(capability_override.get("unit_family") or "unknown").strip()
+        override_subtype = str(capability_override.get("semantic_subtype") or "").strip()
+        override_axis = capability_override.get("condition_axis")
+        override_axis = str(override_axis).strip() if override_axis else None
+        if override_target and override_primary and override_result:
+            return KbCapability(
+                measured=measured,
+                capability_target=override_target,
+                primary_quantity=override_primary,
+                result_quantity=override_result,
+                condition_axis=override_axis,
+                uncertainty_kind=infer_uncertainty_kind(u_text),
+                semantic_subtype=override_subtype,
+                unit_family=override_family or "unknown",
+                contract_confidence=0.99,
+                source=entry,
+            )
     context_text = " ".join(
         part for part in [measured.lower(), measure_range_text, u_text.lower(), str(entry.get("raw", "") or "").lower()]
         if part

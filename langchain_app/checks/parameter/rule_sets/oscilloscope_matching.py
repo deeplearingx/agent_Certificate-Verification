@@ -647,6 +647,7 @@ def adapt_oscilloscope_kb_entries(kb_entries: List[Dict[str, Any]]) -> List[Dict
                 result_quantity="voltage_amplitude",
                 unit_family="voltage_power",
                 subtype="oscilloscope_vertical_scale",
+                condition_axis="vertical_scale",
             )
         elif measured in {"时基", "time base", "timebase"}:
             override = _capability_override(
@@ -672,6 +673,7 @@ def adapt_oscilloscope_kb_entries(kb_entries: List[Dict[str, Any]]) -> List[Dict
                 result_quantity="impedance",
                 unit_family="unknown",
                 subtype="oscilloscope_input_impedance",
+                condition_axis="nominal_impedance",
             )
         elif measured in {"校准信号频率", "calibration signal frequency"}:
             override = _capability_override(
@@ -689,6 +691,7 @@ def adapt_oscilloscope_kb_entries(kb_entries: List[Dict[str, Any]]) -> List[Dict
                 result_quantity="voltage_amplitude",
                 unit_family="voltage_power",
                 subtype="oscilloscope_calibration_level",
+                condition_axis="calibration_level",
             )
         if override:
             entry[_CAPABILITY_OVERRIDE_KEY] = override

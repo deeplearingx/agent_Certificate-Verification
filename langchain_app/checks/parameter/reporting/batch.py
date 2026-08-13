@@ -40,6 +40,10 @@ from ..rule_sets.reference_oscillator_rules import (
 from ..rule_sets.input_sensitivity_rules import (
     _resolve_input_sensitivity_business_override,
 )
+from ..rule_sets.adapters import (
+    DEFAULT_PARAMETER_ADAPTER,
+    resolve_instrument_parameter_adapter,
+)
 from ..knowledge.kb_adapter import (
     _candidate_matches_frequency_point,
     _fallback_select_kb_entry,
@@ -747,14 +751,36 @@ def run_agentic_batch(
         else SEMANTIC_TARGET_WHITELIST
     )
 
+    # Branch adapters are deliberately resolved once per certificate batch.
+    # They only rewrite parser evidence/field roles for an exact instrument
+    # profile; the shared KB-first selector, LLM planner, validators, and final
+    # status aggregation below remain authoritative.
+    instrument_adapter = resolve_instrument_parameter_adapter(
+        rule_context,
+        criterion,
+        instrument=instrument,
+    )
+    if instrument_adapter is not DEFAULT_PARAMETER_ADAPTER:
+        kb_items = instrument_adapter.adapt_kb_entries(list(kb_items))
+        batch_params = instrument_adapter.prepare_parameters(batch_params)
+        report.add_section(
+            f"> Parameter adapter: {instrument_adapter.profile_id} "
+            "(field/layout adaptation enabled; shared judgment retained)"
+        )
+        report.add_section("")
+
     for idx, param in enumerate(batch_params, 1):
+        param = instrument_adapter.adapt_parameter(param, rule_context)
         param_name = param.get("param_name", "unknown")
         point_text = str(param)
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
         condition_text = _extract_param_condition_text(param) or "N/A"
         measure_val = _extract_param_measure_value(param)
         reference_val = _extract_param_reference_value(param)
-        error_val = _extract_param_error_value(param)
+        error_val = instrument_adapter.resolve_error_probe(
+            param,
+            _extract_param_error_value(param),
+        )
         cert_u = _extract_param_cert_u(param)
         # 语义层不再依赖自由文本抢 token，结构化数值优先。
         selection_context = " ".join(
@@ -824,6 +850,22 @@ def run_agentic_batch(
         selection_result = planner_execution.selection_result
         selected_candidate = planner_execution.selected_candidate
         selected_kb = planner_execution.selected_kb
+        adapter_rejected_candidate = False
+        if selected_kb is not None:
+            candidate_target = _coerce_text(
+                getattr(selected_kb, "capability_target", "")
+            )
+            # Fallback candidates are intentionally untyped and are handled by
+            # the local fallback policy; do not let an optional adapter erase
+            # them.  Typed candidates, however, must obey the instrument
+            # adapter's physical-quantity guard.
+            if (
+                candidate_target != "fallback"
+                and not instrument_adapter.candidate_is_compatible(param, selected_kb)
+            ):
+                selected_candidate = None
+                selected_kb = None
+                adapter_rejected_candidate = True
         active_selection_context = planner_execution.selection_context or selection_context
         planner_note = planner_execution.note
         if planner_execution.trace:
@@ -858,14 +900,33 @@ def run_agentic_batch(
                 )
                 selected_candidate = None
 
-        input_sensitivity_override = _resolve_input_sensitivity_business_override(
-            param_name=param_name,
-            selection_result=selection_result,
-            measure_val=measure_val or condition_text or point_text,
-            cert_u=cert_u,
-            error_val=error_val,
-            limit_val=_extract_param_limit_value(param),
-        )
+        input_sensitivity_override = None
+        adapter_direct_decision: Optional[Dict[str, Any]] = None
+        # The certificate-level ▽ rule has higher priority than every profile
+        # adapter.  Do not let a text-quality shortcut turn an out-of-scope
+        # point into FAIL.
+        if not _is_cnas_out_of_scope_row(param):
+            input_sensitivity_override = _resolve_input_sensitivity_business_override(
+                param_name=param_name,
+                selection_result=selection_result,
+                measure_val=measure_val or condition_text or point_text,
+                cert_u=cert_u,
+                error_val=error_val,
+                limit_val=_extract_param_limit_value(param),
+            )
+            # Preserve the project's KB-first rule.  The counter adapter's
+            # direct data-quality rule is used only when no typed KB candidate
+            # survived selection; a valid KB result always goes through the
+            # common range/error/U validators first.
+            if input_sensitivity_override is None and selected_kb is None:
+                adapter_direct_decision = instrument_adapter.resolve_direct_decision(param)
+                if adapter_direct_decision is not None:
+                    input_sensitivity_override = (
+                        _coerce_text(adapter_direct_decision.get("status"), "REVIEW")
+                        or "REVIEW",
+                        _coerce_text(adapter_direct_decision.get("reason"), "")
+                        or "适配器数据质量规则未提供原因",
+                    )
 
         if input_sensitivity_override is not None:
             override_status, override_reason = input_sensitivity_override
@@ -899,6 +960,17 @@ def run_agentic_batch(
                 status=override_status,
                 reason=_format_explanation_block(notes),
             )
+            if adapter_direct_decision is not None:
+                row_dict.update(
+                    {
+                        "special_rule_id": _coerce_text(
+                            adapter_direct_decision.get("rule_id"), ""
+                        ),
+                        "comparison_skipped": list(
+                            adapter_direct_decision.get("comparison_skipped") or []
+                        ),
+                    }
+                )
         elif selected_kb:
             evaluation = _evaluate_selected_kb_results(
                 selection_result=selection_result,
@@ -1026,6 +1098,15 @@ def run_agentic_batch(
             ]
 
             match_value = _resolve_match_display_value(selected_kb, measure_val, range_probe_value) or "N/A"
+            match_value = instrument_adapter.resolve_report_match_value(
+                param,
+                match_value,
+            ) or "N/A"
+            cert_error_display = instrument_adapter.resolve_report_cert_error(
+                param,
+                error_result,
+                _coerce_text(error_val, "N/A") or "N/A",
+            ) or "N/A"
             explanation = _format_reason_summary(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
@@ -1035,7 +1116,7 @@ def run_agentic_batch(
                 kb_item=kb_measured,
                 match_value=match_value,
                 range_text=kb_range,
-                cert_error=_coerce_text(error_val, "N/A") or "N/A",
+                cert_error=cert_error_display,
                 limit_text=display_limit,
                 cert_u=cert_u or "N/A",
                 kb_u=kb_u,
@@ -1065,7 +1146,15 @@ def run_agentic_batch(
                 ),
             )
         else:
-            review_reason = "KB无对应参数，需人工核验"
+            review_reason = (
+                instrument_adapter.resolve_uncovered_reason(param)
+                or "KB无对应参数，需人工核验"
+            )
+            if adapter_rejected_candidate:
+                review_reason = (
+                    "适配器拒绝了跨物理量 KB 候选；"
+                    "未找到同目标、同条件的能力项，需人工核验"
+                )
             semantic_auditor_execution = _run_parameter_semantic_auditor(
                 llm_client=client,
                 llm_client_error=llm_client_error,
