@@ -80,7 +80,13 @@ from ..llm_assist.runtime import (
 )
 
 
-STANDARD_PARAMETER_PARSE_SOURCES = frozenset({"html_table", "html_table_inline"})
+STANDARD_PARAMETER_PARSE_SOURCES = frozenset(
+    {
+        "html_table",
+        "html_table_inline",
+        "pdf_text_geometry_table",
+    }
+)
 
 
 def _contains_cnas_scope_marker(value: Any) -> bool:
@@ -93,7 +99,7 @@ def _contains_cnas_scope_marker(value: Any) -> bool:
     out-of-scope point into a false FAIL.
     """
     if isinstance(value, str):
-        return "▽" in value
+        return any(mark in value for mark in ("▽", "▼", "∇", "▿"))
     if isinstance(value, dict):
         return any(_contains_cnas_scope_marker(item) for item in value.values())
     if isinstance(value, (list, tuple, set)):

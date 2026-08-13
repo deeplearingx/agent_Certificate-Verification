@@ -9,6 +9,7 @@ from typing import Any, Mapping
 
 
 CNAS_SCOPE_EXCLUSION_MARK = "▽"
+CNAS_SCOPE_MARK_FIELD = "CNAS范围标记"
 CNAS_SCOPE_EXCLUSION_RULE_ID = "common.cnas_scope_exclusion_mark"
 CNAS_SCOPE_EXCLUSION_REASON = "该项目不在 CNAS 认可范围内，属于专属核验规则"
 
@@ -45,6 +46,17 @@ def is_cnas_scope_excluded_parameter(param: Mapping[str, Any] | Any) -> bool:
 
     if not isinstance(param, Mapping):
         return False
+
+    if str(param.get("__cnas_scope") or "").strip().lower() == "out_of_scope":
+        return True
+
+    parser_meta = param.get("__parser_meta")
+    if isinstance(parser_meta, Mapping) and str(parser_meta.get("cnas_scope_mark") or "").strip() == CNAS_SCOPE_EXCLUSION_MARK:
+        return True
+
+    details = param.get("数据明细") or param.get("详细数据")
+    if isinstance(details, Mapping) and str(details.get(CNAS_SCOPE_MARK_FIELD) or "").strip() == CNAS_SCOPE_EXCLUSION_MARK:
+        return True
 
     for field in _DIRECT_NAME_FIELDS:
         if _has_trailing_scope_exclusion_mark(param.get(field)):

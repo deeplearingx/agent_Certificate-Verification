@@ -38,6 +38,13 @@ from langchain_app.checks.parameter.knowledge.rules import (
     PERIOD_ACCURACY_ERROR_HEADER_ALIASES,
     PERIOD_ACCURACY_SECTION_ALIASES,
 )
+from langchain_app.services.certificate_flat_table_repair import (
+    recover_flat_tables_from_pdf,
+)
+from langchain_app.services.cnas_scope_mark_repair import (
+    CANONICAL_SCOPE_MARK,
+    SCOPE_MARK_FIELD,
+)
 
 
 @dataclass(frozen=True)
@@ -67,6 +74,8 @@ def md_parser_pipeline_signature() -> str:
     for path in (
         root_dir / "md_parser_no_llm.py",
         Path(__file__).resolve(),
+        Path(__file__).resolve().with_name("certificate_flat_table_repair.py"),
+        Path(__file__).resolve().with_name("cnas_scope_mark_repair.py"),
     ):
         try:
             digest.update(path.read_bytes())
@@ -301,6 +310,8 @@ STANDARD_PARAMETER_PARSE_SOURCES = {
     # instead of HTML.  The deterministic flat-table parser below preserves
     # those rows (including missing cells) rather than dropping the section.
     "flat_text_table",
+    "flat_text_reference_oscillator",
+    "pdf_text_geometry_table",
 }
 ParserProgressCallback = Callable[[str, int, int, str], None]
 PARSER_FALLBACK_SECTION_RULES = frozenset(
@@ -2969,8 +2980,6 @@ _GROUP_DIMENSION_HEADER_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("waveform", ("波形", "waveform")),
     ("setting", ("设定值", "设置值", "setting", "set level", "power setting")),
 )
-
-
 def _header_contains_group_alias(header_text: str, alias: str) -> bool:
     text = _clean_header_text(header_text).lower()
     alias_text = str(alias or "").strip().lower()
@@ -3187,6 +3196,44 @@ def _attach_unit(value: str, unit: str, key: str = "") -> str:
     return text
 
 
+_CNAS_SCOPE_MARK_PATTERN = re.compile(r"[▽▼∇▿]")
+
+
+def _scope_marks_in_text(value: Any) -> list[str]:
+    return _CNAS_SCOPE_MARK_PATTERN.findall(str(value or ""))
+
+
+def _strip_scope_marks(value: Any) -> tuple[str, list[str]]:
+    text = str(value or "")
+    marks = _scope_marks_in_text(text)
+    cleaned = re.sub(r"\s*[▽▼∇▿]\s*", " ", text)
+    return re.sub(r"\s+", " ", cleaned).strip(), marks
+
+
+def _normalize_scope_marks_in_details(
+    details: dict[str, str],
+) -> tuple[dict[str, str], list[str]]:
+    """Move row-local down-triangle variants into one stable business field."""
+    normalized: dict[str, str] = {}
+    raw_marks: list[str] = []
+    for key, value in (details or {}).items():
+        key_text = str(key or "").strip()
+        clean_value, marks = _strip_scope_marks(value)
+        raw_marks.extend(marks)
+        is_unnamed_marker_column = bool(
+            re.fullmatch(r"列\d+(?:\s*\[\d+\])?", key_text)
+            and marks
+            and not clean_value
+        )
+        if is_unnamed_marker_column:
+            continue
+        if clean_value:
+            normalized[key_text] = clean_value
+    if raw_marks:
+        normalized[SCOPE_MARK_FIELD] = CANONICAL_SCOPE_MARK
+    return normalized, raw_marks
+
+
 def _build_measurement_row(
     project_title: str,
     details: dict[str, str],
@@ -3195,6 +3242,8 @@ def _build_measurement_row(
     section_rule: Optional[str] = None,
     declared_headers: Optional[list[str]] = None,
 ) -> Optional[dict[str, Any]]:
+    details, raw_scope_marks = _normalize_scope_marks_in_details(details)
+    title_scope_marks = _scope_marks_in_text(project_title)
     section_meta = _match_section_rule_meta(project_title)
     if section_rule:
         section_meta = {
@@ -3300,9 +3349,12 @@ def _build_measurement_row(
     }
     if derived_fields:
         row["__parser_meta"]["derived_fields"] = derived_fields
-    if "▽" in project_title or any("▽" in str(value) for value in details.values()):
+    if title_scope_marks or raw_scope_marks:
         row["__cnas_scope"] = "out_of_scope"
-        row["__parser_meta"]["cnas_scope_mark"] = "▽"
+        row["__parser_meta"]["cnas_scope_mark"] = CANONICAL_SCOPE_MARK
+        row["__parser_meta"]["cnas_scope_mark_raw"] = sorted(
+            set(title_scope_marks + raw_scope_marks)
+        )
     return row
 
 
@@ -3946,13 +3998,13 @@ def _parse_reference_oscillator_warmup_block(project_title: str, lines: list[str
         details: dict[str, str] = {}
         point_value = _pick_value(point_values, idx)
         if point_value:
-            details["点位"] = point_value
+            details["开机时间 (Time)"] = point_value
         nominal_value = _pick_value(nominal_values, idx)
         if nominal_value:
             details["标称值 (Nominal) (MHz)"] = _prepare_detail_value("标称值 (Nominal) (MHz)", nominal_value)
         error_value = _pick_value(error_values, idx)
         if error_value:
-            details["开机特性"] = _prepare_detail_value("开机特性", error_value)
+            details["误差 (Error)"] = _prepare_detail_value("误差 (Error)", error_value)
         limit_value = _pick_value(limit_values, idx)
         if limit_value:
             details["允许误差 (Limit)"] = _prepare_detail_value("允许误差 (Limit)", limit_value)
@@ -3978,7 +4030,7 @@ def _parse_reference_oscillator_stability_block(project_title: str, lines: list[
     for line in lines[:limit_idx if limit_idx >= 0 else len(lines)]:
         sigma_match = re.search(r"σ\(\s*(\d+)\s*s\s*\)", line, re.IGNORECASE)
         if sigma_match:
-            point_values.append(f"{sigma_match.group(1)} s")
+            point_values.append(f"σ({sigma_match.group(1)}s)")
 
     error_values = _extract_scientific_tokens(_segment_between(lines, _find_flat_anchor(lines, lambda line: "Short-Term" in line or "短期频率稳定度" in line), limit_idx))
     if point_values:
@@ -4007,10 +4059,10 @@ def _parse_reference_oscillator_stability_block(project_title: str, lines: list[
         details: dict[str, str] = {}
         point_value = _pick_value(point_values, idx)
         if point_value:
-            details["取样时间 (Gate Time)"] = point_value
+            details["短期频率稳定度"] = point_value
         error_value = _pick_value(error_values, idx)
         if error_value:
-            details["短期频率稳定度 (Stability)"] = _prepare_detail_value("短期频率稳定度 (Stability)", error_value)
+            details["短期频率稳定度 [2]"] = _prepare_detail_value("短期频率稳定度 [2]", error_value)
         limit_value = _pick_value(limit_values, idx)
         if limit_value:
             details["允许范围 (Limit)"] = _prepare_detail_value("允许范围 (Limit)", limit_value)
@@ -4026,6 +4078,93 @@ def _parse_reference_oscillator_stability_block(project_title: str, lines: list[
             parse_source="flat_text_reference_oscillator",
             section_rule="reference_oscillator",
         )
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _parse_reference_oscillator_lock_time_block(project_title: str, lines: list[str]) -> list[dict[str, Any]]:
+    time_idx = _find_flat_anchor(lines, lambda line: line == "开机锁定时间" or line == "(time)")
+    limit_idx = _find_flat_anchor(lines, lambda line: line == "允许范围" or "Limit" in line, start=time_idx + 1)
+    result_idx = _find_flat_anchor(lines, lambda line: line == "结论" or "Pass/Fail" in line, start=limit_idx + 1)
+    k_idx = _find_flat_anchor(lines, lambda line: "k=2" in line.lower(), start=result_idx + 1)
+
+    time_values = _extract_plain_values(_segment_between(lines, time_idx, limit_idx))
+    limit_values = _extract_nonempty_value_lines(_segment_between(lines, limit_idx, result_idx))
+    result_values = [value.upper() for value in _extract_nonempty_value_lines(_segment_between(lines, result_idx, k_idx)) if value.upper() in {"P", "F", "PASS", "FAIL"}]
+    u_values = _extract_plain_values(_segment_between(lines, k_idx, -1))
+    # A flattened MinerU block may retain only the U value. Publishing that as
+    # a complete row is misleading; the source-PDF geometry fallback can
+    # recover it only when every essential column is physically present.
+    if not time_values or not limit_values or not result_values or not u_values:
+        return []
+    row_count = max(len(time_values), len(limit_values), len(result_values), len(u_values), 0)
+    rows: list[dict[str, Any]] = []
+    for idx in range(row_count):
+        details: dict[str, str] = {}
+        time_value = _pick_value(time_values, idx)
+        if time_value:
+            details["开机锁定时间 (time) (min)"] = _prepare_detail_value("开机锁定时间 (time) (min)", time_value)
+        limit_value = _pick_value(limit_values, idx)
+        if limit_value:
+            details["允许范围 (Limit) (min)"] = _prepare_detail_value("允许范围 (Limit) (min)", limit_value)
+        result_value = _pick_value(result_values, idx)
+        if result_value:
+            details["结论 (Pass/Fail)"] = result_value
+        u_value = _pick_value(u_values, idx)
+        if u_value:
+            details["U (k=2) (min)"] = _prepare_detail_value("U (k=2) (min)", u_value)
+        row = _build_measurement_row(project_title, details, parse_source="flat_text_reference_oscillator", section_rule="reference_oscillator")
+        if row:
+            rows.append(row)
+    return rows
+
+
+def _parse_reference_oscillator_output_signal_block(project_title: str, lines: list[str]) -> list[dict[str, Any]]:
+    port_idx = _find_flat_anchor(lines, lambda line: line == "输出端口" or line == "(Port)")
+    nominal_idx = _find_flat_anchor(lines, lambda line: line == "标称值" or "Nominal" in line, start=port_idx + 1)
+    amplitude_idx = _find_flat_anchor(lines, lambda line: "输出幅度" in line or "Amplitude" in line, start=nominal_idx + 1)
+    error_idx = _find_flat_anchor(lines, lambda line: line == "误差" or line == "(Error)", start=amplitude_idx + 1)
+    limit_idx = _find_flat_anchor(lines, lambda line: line == "允许误差" or "Limit" in line, start=error_idx + 1)
+    result_idx = _find_flat_anchor(lines, lambda line: line == "结论" or "Pass/Fail" in line, start=limit_idx + 1)
+    k_idx = _find_flat_anchor(lines, lambda line: "k=2" in line.lower(), start=result_idx + 1)
+
+    ports = [line for line in _segment_between(lines, port_idx, nominal_idx) if not (line.startswith("(") and line.endswith(")"))]
+    nominal_values = _extract_plain_values(_segment_between(lines, nominal_idx, amplitude_idx))
+    amplitude_values = _extract_plain_values(_segment_between(lines, amplitude_idx, error_idx))
+    error_values = _extract_plain_values(_segment_between(lines, error_idx, limit_idx))
+    limit_values = _extract_nonempty_value_lines(_segment_between(lines, limit_idx, result_idx))
+    tail_lines = _segment_between(lines, result_idx, -1)
+    result_values: list[str] = []
+    u_values: list[str] = []
+    for line in tail_lines:
+        if line.startswith("(") and line.endswith(")"):
+            continue
+        match = re.search(r"\b(P|F|PASS|FAIL)\b(?:\s+([+-]?\d+(?:\.\d+)?))?", line, re.IGNORECASE)
+        if not match:
+            continue
+        result_values.append(match.group(1).upper())
+        if match.group(2):
+            u_values.append(match.group(2))
+    if not u_values and k_idx >= 0:
+        u_values = _extract_plain_values(_segment_between(lines, k_idx, -1))
+    row_count = max(len(ports), len(nominal_values), len(amplitude_values), len(error_values), len(limit_values), len(result_values), len(u_values), 0)
+    rows: list[dict[str, Any]] = []
+    for idx in range(row_count):
+        details: dict[str, str] = {}
+        for key, values, unit in (
+            ("输出端口 (Port)", ports, ""),
+            ("标称值 (Nominal) (Vrms)", nominal_values, ""),
+            ("输出幅度(有效值) (Amplitude) (Vrms)", amplitude_values, ""),
+            ("误差 (Error) (Vrms)", error_values, ""),
+            ("允许误差 (Limit) (Vrms)", limit_values, ""),
+            ("结论 (Pass/Fail)", result_values, ""),
+            ("U (k=2) (Vrms)", u_values, ""),
+        ):
+            value = _pick_value(values, idx)
+            if value:
+                details[key] = _prepare_detail_value(key, value)
+        row = _build_measurement_row(project_title, details, parse_source="flat_text_reference_oscillator", section_rule="reference_oscillator")
         if row:
             rows.append(row)
     return rows
@@ -4070,24 +4209,25 @@ def _parse_reference_oscillator_relative_block(project_title: str, lines: list[s
 
 
 def _parse_flat_parameter_block(project_title: str, content: str) -> list[dict[str, Any]]:
-    section_rule = _match_section_rule(project_title)
-    if section_rule != "reference_oscillator":
-        return _parse_flat_measurement_table(project_title, content, section_rule=section_rule)
-
     lines = _clean_flat_block_lines(content, project_title)
     title_text = str(project_title or "")
 
-    if "短期频率稳定度" in title_text or "Short-Term" in title_text or "Stability" in title_text:
-        rows = _parse_reference_oscillator_stability_block(project_title, lines)
-    elif "相对频率偏差" in title_text or "Relative Frequency Deviation" in title_text:
-        rows = _parse_reference_oscillator_relative_block(project_title, lines)
-    elif "开机特性" in title_text or "Warm-up" in title_text:
-        rows = _parse_reference_oscillator_warmup_block(project_title, lines)
+    if "开机锁定时间" in title_text or "Power-On Lock Time" in title_text:
+        rows = _parse_reference_oscillator_lock_time_block(project_title, lines)
+    elif "输出频率信号特性" in title_text:
+        rows = _parse_reference_oscillator_output_signal_block(project_title, lines)
     else:
-        rows = []
-    if "▽" in project_title or "▽" in content:
-        for row in rows:
-            row["__cnas_scope"] = "out_of_scope"
+        section_rule = _match_section_rule(project_title)
+        if section_rule != "reference_oscillator":
+            return _parse_flat_measurement_table(project_title, content, section_rule=section_rule)
+        if "短期频率稳定度" in title_text or "Short-Term" in title_text or "Stability" in title_text:
+            rows = _parse_reference_oscillator_stability_block(project_title, lines)
+        elif "相对频率偏差" in title_text or "Relative Frequency Deviation" in title_text:
+            rows = _parse_reference_oscillator_relative_block(project_title, lines)
+        elif "开机特性" in title_text or "Warm-up" in title_text:
+            rows = _parse_reference_oscillator_warmup_block(project_title, lines)
+        else:
+            rows = []
     return rows
 
 
@@ -4395,6 +4535,62 @@ def _phase4_parse_artifact_rows(table_artifacts: list[TableArtifact], flat_artif
     for artifact in flat_artifacts:
         rows.extend(_parse_flat_parameter_block(artifact.project_title, artifact.content))
     return rows
+
+
+def _section_number_from_title(title: str) -> str:
+    match = re.match(r"^\s*(\d+(?:\.\d+)*)\b", str(title or ""))
+    return match.group(1) if match else ""
+
+
+def _recover_pdf_geometry_rows(
+    source_pdf_path: Optional[Path],
+    flat_artifacts: list[FlatBlockArtifact],
+) -> tuple[list[dict[str, Any]], set[str]]:
+    """Replace only unambiguous marked flat sections with PDF-geometry rows."""
+    if source_pdf_path is None or not source_pdf_path.is_file():
+        return [], set()
+    recovered = recover_flat_tables_from_pdf(
+        source_pdf_path,
+        [(artifact.project_title, artifact.content) for artifact in flat_artifacts],
+    )
+    selected_by_section: dict[str, tuple[list[dict[str, Any]], Any]] = {}
+    for artifact in recovered:
+        artifact_rows = parse_table_to_rows(artifact.table_data, artifact.project_title)
+        if not artifact_rows:
+            continue
+        section_number = _section_number_from_title(artifact.project_title)
+        matching_flat = next(
+            (
+                flat
+                for flat in flat_artifacts
+                if _section_number_from_title(flat.project_title) == section_number
+            ),
+            None,
+        )
+        existing_rows = (
+            _parse_flat_parameter_block(matching_flat.project_title, matching_flat.content)
+            if matching_flat is not None
+            else []
+        )
+        if not artifact.raw_mark:
+            title_text = artifact.project_title.lower()
+            is_warmup_section = "开机特性" in artifact.project_title or "warm-up" in title_text
+            if not is_warmup_section or len(artifact_rows) <= len(existing_rows):
+                continue
+        for row in artifact_rows:
+            parser_meta = row.setdefault("__parser_meta", {})
+            parser_meta["parse_source"] = "pdf_text_geometry_table"
+            parser_meta["source_page"] = artifact.page
+            parser_meta["source_bbox"] = list(artifact.source_bbox)
+            parser_meta["pdf_text_repair"] = "flat_table_geometry"
+        previous = selected_by_section.get(section_number)
+        if previous is None or len(artifact_rows) > len(previous[0]):
+            selected_by_section[section_number] = (artifact_rows, artifact)
+
+    rows: list[dict[str, Any]] = []
+    for artifact_rows, _ in selected_by_section.values():
+        rows.extend(artifact_rows)
+    return rows, set(selected_by_section)
 
 
 def _split_embedded_section_tables(
@@ -4745,7 +4941,17 @@ def parse_md_to_json(
         meta_message = "头部字段 LLM 修补完成" if context.meta_debug.get("meta_llm_fallback_applied") else "头部信息解析完成"
         progress_callback("meta_extract_done", 1, 1, meta_message)
     table_artifacts, flat_artifacts = _phase2_collect_artifacts(context.blocks)
-    all_rows = _phase4_parse_artifact_rows(table_artifacts, flat_artifacts)
+    pdf_geometry_rows, replaced_flat_sections = _recover_pdf_geometry_rows(
+        Path(source_pdf_path) if source_pdf_path is not None else None,
+        flat_artifacts,
+    )
+    remaining_flat_artifacts = [
+        artifact
+        for artifact in flat_artifacts
+        if _section_number_from_title(artifact.project_title) not in replaced_flat_sections
+    ]
+    all_rows = _phase4_parse_artifact_rows(table_artifacts, remaining_flat_artifacts)
+    all_rows.extend(pdf_geometry_rows)
     all_rows = _repair_parameter_rows_with_llm(
         all_rows,
         llm_client=llm_client,

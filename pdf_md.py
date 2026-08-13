@@ -34,6 +34,9 @@ from langchain_app.services.mineru_caption_repair import (
 from langchain_app.services.mineru_table_cell_repair import (
     repair_mineru_table_cells_from_pdf_text,
 )
+from langchain_app.services.cnas_scope_mark_repair import (
+    repair_cnas_scope_marks_from_pdf_text,
+)
 
 
 _KEEP_DEBUG_ARTIFACTS_ENV = "MINERU_KEEP_DEBUG_ARTIFACTS"
@@ -237,6 +240,19 @@ def _repair_mineru_table_cells(
     return repairs, warnings
 
 
+def _repair_cnas_scope_marks(
+    *,
+    pdf_bytes: bytes,
+    middle_json: dict,
+) -> tuple[list[dict], list[dict]]:
+    repairs, warnings = repair_cnas_scope_marks_from_pdf_text(pdf_bytes, middle_json)
+    logger.info(
+        "[SCOPE-MARK-REPAIR] "
+        f"repairs={len(repairs)}, warnings={len(warnings)}"
+    )
+    return repairs, warnings
+
+
 def _apply_default_lmdeploy_kwargs(backend: str, kwargs: dict) -> dict:
     """Keep hybrid/vlm parsing on lmdeploy pytorch backend unless explicitly overridden.
 
@@ -400,6 +416,10 @@ def do_parse_md_only(
                 pdf_bytes=pdf_bytes_list[idx],
                 middle_json=middle_json,
             )
+            _repair_cnas_scope_marks(
+                pdf_bytes=pdf_bytes_list[idx],
+                middle_json=middle_json,
+            )
             pdf_info = middle_json["pdf_info"]
 
             _write_md_only(
@@ -438,6 +458,10 @@ def do_parse_md_only(
                     pdf_bytes, image_writer=image_writer, backend=backend, server_url=server_url, **kwargs
                 )
                 _repair_mineru_table_cells(
+                    pdf_bytes=pdf_bytes,
+                    middle_json=middle_json,
+                )
+                _repair_cnas_scope_marks(
                     pdf_bytes=pdf_bytes,
                     middle_json=middle_json,
                 )
@@ -492,6 +516,10 @@ def do_parse_md_only(
                     image_writer=image_writer,
                 )
                 _repair_mineru_table_cells(
+                    pdf_bytes=pdf_bytes,
+                    middle_json=middle_json,
+                )
+                _repair_cnas_scope_marks(
                     pdf_bytes=pdf_bytes,
                     middle_json=middle_json,
                 )

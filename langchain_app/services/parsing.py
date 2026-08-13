@@ -31,6 +31,9 @@ from langchain_app.services.mineru_caption_repair import (
 from langchain_app.services.mineru_table_cell_repair import (
     table_cell_repair_config,
 )
+from langchain_app.services.cnas_scope_mark_repair import (
+    scope_mark_repair_config,
+)
 from langchain_app.utils.runtime_cache import (
     apply_default_windows_ai_cache_env,
     get_mineru_tmp_dir,
@@ -84,6 +87,7 @@ def _pdf_md_parser_version() -> str:
     2. 项目根目录 pdf_md.py
     3. langchain_app/services/mineru_caption_repair.py
     4. langchain_app/services/mineru_table_cell_repair.py
+    5. langchain_app/services/cnas_scope_mark_repair.py
 
     只要这些文件中的任意一个发生变化，
     parser_version 就会变化，从而使旧 Markdown 缓存失效。
@@ -96,6 +100,7 @@ def _pdf_md_parser_version() -> str:
         root_dir / "pdf_md.py",
         root_dir / "langchain_app" / "services" / "mineru_caption_repair.py",
         root_dir / "langchain_app" / "services" / "mineru_table_cell_repair.py",
+        root_dir / "langchain_app" / "services" / "cnas_scope_mark_repair.py",
     )
 
     for source_path in source_files:
@@ -152,6 +157,7 @@ def _pdf_md_parser_config(lang: str, *, backend: str) -> dict:
             table_caption_boundary_repair_config()
         ),
         "table_cell_text_layer_repair": table_cell_repair_config(),
+        "cnas_scope_mark_repair": scope_mark_repair_config(),
         "keep_debug_artifacts": _mineru_debug_artifacts_enabled(),
     }
 
@@ -1242,6 +1248,7 @@ def parse_md_to_json(
         result = md_parser_no_llm.parse_md_to_json(
             md_path=str(md_path_obj),
             out_dir=output_dir,
+            source_pdf_path=source_pdf_path,
             llm_client=llm_client if allow_llm_fallback else None,
             cover_meta=cover_meta,
             progress_callback=getattr(hooks, "parser_progress_callback", None) if hooks is not None else None,

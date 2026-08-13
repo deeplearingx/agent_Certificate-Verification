@@ -2,6 +2,9 @@
 
 from langchain_app.checks.parameter.parameter import _resolve_cnas_scope
 from langchain_app.checks.parameter.reporting.batch import _is_cnas_out_of_scope_row
+from langchain_app.checks.parameter.rule_sets.cnas_scope_rules import (
+    is_cnas_scope_excluded_parameter,
+)
 from langchain_app.retrieval.types import (
     Diagnostic,
     DiagnosticCode,
@@ -57,3 +60,13 @@ def test_legacy_cached_row_triangle_mark_is_still_out_of_scope():
     }
 
     assert _is_cnas_out_of_scope_row(param) is True
+
+
+def test_structured_scope_mark_is_recognized_by_common_rule():
+    param = {
+        "项目名称": "频率测量",
+        "数据明细": {"CNAS范围标记": "▽"},
+        "__cnas_scope": "out_of_scope",
+    }
+
+    assert is_cnas_scope_excluded_parameter(param) is True
