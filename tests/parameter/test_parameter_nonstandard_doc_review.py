@@ -4,6 +4,8 @@ import types
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 
 if "pydantic" not in sys.modules:
     pydantic_stub = types.ModuleType("pydantic")
@@ -27,6 +29,8 @@ from langchain_app.checks.parameter import parameter as parameter_module
 
 def test_resolve_document_parameter_review_reason_from_parser_meta_sample():
     sample_path = Path("local_md/2GB25006390-0009.md")
+    if not sample_path.is_file():
+        pytest.skip(f"local integration sample is not available: {sample_path}")
     parsed = parse_md_to_json(str(sample_path))
     params = parameter_module.collect_certificate_params(parsed)
 

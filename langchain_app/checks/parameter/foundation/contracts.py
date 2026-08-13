@@ -90,6 +90,17 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "period_accuracy": {
+        "oscilloscope_timebase_scale": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"time", "unknown"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "output_time_interval": {
             "text_aliases": (
                 "输出时间间隔",
@@ -366,6 +377,45 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
         },
     },
     "power_accuracy": {
+        "oscilloscope_vertical_scale": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "oscilloscope_calibration_level": {
+            "text_aliases": (),
+            "kb_aliases": (),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "condition_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
+        "voltage_amplitude": {
+            "text_aliases": (
+                "输出幅度", "正弦波输出幅度", "方波输出幅度", "三角波输出幅度",
+                "斜波输出幅度", "幅度准确度", "幅度测量准确度",
+                "output amplitude", "sine wave amplitude", "square wave amplitude",
+                "triangle wave amplitude", "ramp wave amplitude",
+                "amplitude accuracy", "amplitude measurement accuracy",
+            ),
+            "kb_aliases": ("幅度", "amplitude"),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "reference_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "reference_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "limit_error",
+            "agent_eligible": False,
+        },
         "power_resolution": {
             "text_aliases": ("功率分辨力", "power resolution", "resolution step"),
             "kb_aliases": ("功率分辨力", "power resolution"),

@@ -57,6 +57,32 @@ def _project_name(param: Mapping[str, Any]) -> str:
     return _text(param.get("param_name") or param.get("项目名称") or param.get("测量值"))
 
 
+def _without_continuation(title: str) -> str:
+    return re.sub(r"\s*\(\s*cont(?:inue)?['’]?d\s*\)\s*$", "", title, flags=re.IGNORECASE).strip()
+
+
+def _with_item_suffix(param: Dict[str, Any], suffix: str) -> Dict[str, Any]:
+    adapted = deepcopy(param)
+    title = re.sub(r"\s*/\s*(?:上升时间|过冲)\s*$", "", _without_continuation(_project_name(param)))
+    adapted["param_name"] = f"{title} / {suffix}"
+    adapted["项目名称"] = adapted["param_name"]
+    return adapted
+
+
+def prepare_oscilloscope_parameters(
+    params: Iterable[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    prepared: List[Dict[str, Any]] = []
+    for original in params:
+        param = deepcopy(original)
+        title = _without_continuation(_project_name(param))
+        if title:
+            param["param_name"] = title
+            param["项目名称"] = title
+        prepared.append(param)
+    return prepared
+
+
 def _detail_value(
     param: Mapping[str, Any],
     aliases: Iterable[str],
@@ -278,7 +304,7 @@ def adapt_oscilloscope_parameter(param: Dict[str, Any]) -> Dict[str, Any]:
 
     if "overshoot" in item_lower or "/ 过冲" in title or title.rstrip().endswith("/过冲"):
         return _apply_contract(
-            param,
+            _with_item_suffix(param, "过冲"),
             semantic_target="overshoot",
             semantic_subtype="",
             unit_family="ratio",
@@ -294,7 +320,7 @@ def adapt_oscilloscope_parameter(param: Dict[str, Any]) -> Dict[str, Any]:
         f"{title_lower} {item_lower}",
     ):
         return _apply_contract(
-            param,
+            _with_item_suffix(param, "上升时间"),
             semantic_target="rise_time",
             unit_family="time",
             item_label=channel,
@@ -540,12 +566,13 @@ def resolve_oscilloscope_report_match_value(
     param: Mapping[str, Any],
     fallback_value: str,
 ) -> str:
-    """Return the auditable certificate value used to select a CNAS row.
+    """Return the auditable certificate value used by the comparators.
 
-    Input-impedance rows are selected by nominal impedance.  The generic
-    reporting path may instead expose a converted bare number (``1`` or
-    ``50``).  Preserve the canonical ``1 MΩ`` / ``50 Ω`` contract value so
-    the report states the same quantity that drove the selector.
+    Input-impedance candidates are selected by nominal impedance, but range
+    and relative-uncertainty comparisons use the certificate reference value.
+    The match column must therefore show that reference value (for example
+    ``1.0016 MΩ``), while the nominal selector remains visible in the test
+    condition column.
     """
 
     contract = param.get("__parameter_contract")
@@ -554,10 +581,32 @@ def resolve_oscilloscope_report_match_value(
     if _text(contract.get("semantic_subtype")) != "oscilloscope_input_impedance":
         return _text(fallback_value)
     return (
-        _text(contract.get("condition_value"))
+        _text(contract.get("reference_value"))
+        or _text(contract.get("condition_value"))
         or _text(contract.get("nominal_value"))
         or _text(fallback_value)
     )
+
+
+def resolve_oscilloscope_report_condition_text(
+    param: Mapping[str, Any],
+    fallback_value: str,
+) -> str:
+    """Keep both scale and nominal impedance visible for impedance rows."""
+
+    contract = param.get("__parameter_contract")
+    if not isinstance(contract, Mapping):
+        return _text(fallback_value)
+    if _text(contract.get("semantic_subtype")) != "oscilloscope_input_impedance":
+        return _text(fallback_value)
+    deflection = _detail_value(param, ("偏转因数", "Defection", "Deflection"))
+    nominal = _text(contract.get("condition_value") or contract.get("nominal_value"))
+    pieces = []
+    if deflection:
+        pieces.append(f"偏转因数 (Deflection): {deflection}")
+    if nominal:
+        pieces.append(f"标称阻抗 (Nominal Impedance): {nominal}")
+    return "; ".join(pieces) or _text(fallback_value)
 
 
 def resolve_oscilloscope_error_probe(
@@ -596,6 +645,11 @@ def resolve_oscilloscope_report_cert_error(
         and _text(error_result.get("comparison_mode"))
         == "certificate_one_sided_acceptance"
     ):
+        return "N/A"
+    if _text(contract.get("semantic_target")) == "overshoot":
+        # Overshoot tables contain an indicated/result value, not a separate
+        # error column.  Do not duplicate that value into the report's error
+        # field (and never retain a wrongly inherited time unit there).
         return "N/A"
     return _text(fallback_value)
 
@@ -717,9 +771,9 @@ def resolve_oscilloscope_formula_uncertainty(
         uncertainty = kb_source.get("uncertainty")
         if isinstance(uncertainty, Mapping):
             raw_u = _text(
-                uncertainty.get("value_display")
+                uncertainty.get("raw")
+                or uncertainty.get("value_display")
                 or uncertainty.get("value")
-                or uncertainty.get("raw")
             )
         else:
             raw_u = _text(uncertainty)
@@ -746,6 +800,8 @@ __all__ = [
     "OSCILLOSCOPE_PROFILE_ID",
     "adapt_oscilloscope_kb_entries",
     "adapt_oscilloscope_parameter",
+    "prepare_oscilloscope_parameters",
     "is_oscilloscope_rule_context",
     "resolve_oscilloscope_formula_uncertainty",
+    "resolve_oscilloscope_report_condition_text",
 ]

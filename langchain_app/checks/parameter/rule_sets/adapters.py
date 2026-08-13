@@ -11,7 +11,6 @@ comparisons or combine their final statuses.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import os
 import re
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Tuple
 
@@ -24,11 +23,18 @@ from .counter_matching import (
     resolve_counter_report_match_value,
     resolve_counter_uncovered_review_reason,
 )
+from .function_generator_matching import (
+    adapt_function_generator_parameter,
+    prepare_function_generator_parameters,
+    resolve_function_generator_uncovered_review_reason,
+)
 from .oscilloscope_matching import (
     adapt_oscilloscope_kb_entries,
     adapt_oscilloscope_parameter,
+    prepare_oscilloscope_parameters,
     resolve_oscilloscope_error_probe,
     resolve_oscilloscope_formula_uncertainty,
+    resolve_oscilloscope_report_condition_text,
     resolve_oscilloscope_report_cert_error,
     resolve_oscilloscope_report_match_value,
     resolve_oscilloscope_uncovered_review_reason,
@@ -97,11 +103,18 @@ def _counter_parameter_with_declared_probes(
         # Counter-specific field roles and comparison plans are executable
         # configuration, not trace-only metadata.  Existing declarations map
         # to the same shared validators and therefore preserve all outcomes.
-        if (
-            rule_context is None
-            or not rule_context.probe_for(subtype)
-            or not rule_context.comparison_mode_for(subtype)
-        ):
+        probe_policy = (
+            rule_context.probe_for(subtype) or rule_context.probe_for(target)
+            if rule_context is not None
+            else ""
+        )
+        comparison_policy = (
+            rule_context.comparison_mode_for(subtype)
+            or rule_context.comparison_mode_for(target)
+            if rule_context is not None
+            else ""
+        )
+        if not probe_policy or not comparison_policy:
             return param
     return adapted
 
@@ -120,6 +133,7 @@ class InstrumentParameterAdapter:
     candidate_compatible_fn: Callable[[Mapping[str, Any], Any], bool] = _candidate_allowed
     error_probe_fn: Callable[[Mapping[str, Any], str], str] = _identity_text
     report_match_value_fn: Callable[[Mapping[str, Any], str], str] = _identity_text
+    report_condition_text_fn: Callable[[Mapping[str, Any], str], str] = _identity_text
     report_cert_error_fn: Callable[
         [Mapping[str, Any], Mapping[str, Any], str], str
     ] = _identity_report_error
@@ -166,6 +180,9 @@ class InstrumentParameterAdapter:
     def resolve_report_match_value(self, param: Mapping[str, Any], fallback: str) -> str:
         return self.report_match_value_fn(param, fallback)
 
+    def resolve_report_condition_text(self, param: Mapping[str, Any], fallback: str) -> str:
+        return self.report_condition_text_fn(param, fallback)
+
     def resolve_report_cert_error(
         self,
         param: Mapping[str, Any],
@@ -194,31 +211,21 @@ class InstrumentParameterAdapter:
 
 DEFAULT_PARAMETER_ADAPTER = InstrumentParameterAdapter(profile_id="")
 
-# The parameter-verification branch contains adapters for a different subset
-# of certificate layouts (counter and oscilloscope grouped tables).  The local
-# mainline parser/selector remains the source of truth for the default scan;
-# activating those adapters globally would silently change KB selection for
-# existing PDFs.  They can be enabled for a known compatible PDF batch with
-# ``PARAMETER_ENABLE_BRANCH_ADAPTERS=1``.
-def _branch_adapters_enabled() -> bool:
-    """Read the opt-in at call time so Streamlit/AppConfig can load ``.env``."""
-
-    return os.getenv("PARAMETER_ENABLE_BRANCH_ADAPTERS", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-
-
 INSTRUMENT_PARAMETER_ADAPTERS: Tuple[InstrumentParameterAdapter, ...] = (
     InstrumentParameterAdapter(
+        profile_id="scope_function.function_generator",
+        prepare_parameters_fn=prepare_function_generator_parameters,
+        adapt_parameter_fn=lambda param, _ctx: adapt_function_generator_parameter(param),
+        uncovered_reason_fn=resolve_function_generator_uncovered_review_reason,
+    ),
+    InstrumentParameterAdapter(
         profile_id="scope_function.oscilloscope",
-        criterion_aliases=("GJB 7691",),
+        prepare_parameters_fn=prepare_oscilloscope_parameters,
         adapt_parameter_fn=lambda param, _ctx: adapt_oscilloscope_parameter(param),
         adapt_kb_entries_fn=adapt_oscilloscope_kb_entries,
         error_probe_fn=resolve_oscilloscope_error_probe,
         report_match_value_fn=resolve_oscilloscope_report_match_value,
+        report_condition_text_fn=resolve_oscilloscope_report_condition_text,
         report_cert_error_fn=resolve_oscilloscope_report_cert_error,
         uncovered_reason_fn=resolve_oscilloscope_uncovered_review_reason,
         uncertainty_fn=resolve_oscilloscope_formula_uncertainty,
@@ -232,6 +239,11 @@ INSTRUMENT_PARAMETER_ADAPTERS: Tuple[InstrumentParameterAdapter, ...] = (
         report_match_value_fn=resolve_counter_report_match_value,
         uncovered_reason_fn=resolve_counter_uncovered_review_reason,
     ),
+)
+
+
+SPECIALIZED_PARAMETER_PROFILE_IDS = frozenset(
+    adapter.profile_id for adapter in INSTRUMENT_PARAMETER_ADAPTERS
 )
 
 
@@ -250,12 +262,8 @@ def resolve_instrument_parameter_adapter(
     because the copied file came from that aggregate folder.
     """
 
-    if not _branch_adapters_enabled():
-        return DEFAULT_PARAMETER_ADAPTER
-
     instrument_text = str(instrument or "").strip().lower()
     criterion_text = str(criterion or "").strip().lower()
-
     for adapter in INSTRUMENT_PARAMETER_ADAPTERS:
         if not adapter.matches(rule_context, criterion):
             continue
@@ -285,9 +293,30 @@ def resolve_instrument_parameter_adapter(
     return DEFAULT_PARAMETER_ADAPTER
 
 
+def uses_specialized_parameter_path(
+    rule_context: Optional[ParameterRuleContext],
+) -> bool:
+    """Return whether this certificate owns the isolated specialized path.
+
+    The check is deliberately profile-exact.  Other time/frequency,
+    scope-adjacent, RF/microwave and generic profiles stay on the mainline
+    ``batch.py`` behavior.
+    """
+
+    return bool(
+        rule_context
+        and any(
+            profile_id in SPECIALIZED_PARAMETER_PROFILE_IDS
+            for profile_id in rule_context.profile_ids
+        )
+    )
+
+
 __all__ = [
     "DEFAULT_PARAMETER_ADAPTER",
     "INSTRUMENT_PARAMETER_ADAPTERS",
+    "SPECIALIZED_PARAMETER_PROFILE_IDS",
     "InstrumentParameterAdapter",
     "resolve_instrument_parameter_adapter",
+    "uses_specialized_parameter_path",
 ]

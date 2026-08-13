@@ -371,6 +371,55 @@ def _is_relative_uncertainty_text(value: str) -> bool:
     return bool(re.search(r"(?:\burel\b|\brelative\b|相对|%)", text, re.IGNORECASE))
 
 
+def _kb_uncertainty_is_relative(selected_kb: KbCapability, kb_u: str) -> bool:
+    """Read the KB uncertainty kind from semantics, not just display text.
+
+    A KB ``Urel=0.1%`` is intentionally rendered as ``0.1%`` in reports.
+    The selected capability therefore remains the authoritative source for
+    whether that percentage is a relative coefficient.
+    """
+
+    kind = _coerce_text(getattr(selected_kb, "uncertainty_kind", "")).strip().lower()
+    return kind in {"urel", "relative"} or "urel" in _coerce_text(kb_u).lower()
+
+
+def _kb_uncertainty_is_absolute_percentage(
+    selected_kb: KbCapability,
+    kb_u: str,
+) -> bool:
+    """Return whether a KB percentage is an absolute ``U``, not ``Urel``.
+
+    Report formatting intentionally removes the leading ``U=``/``Urel=`` in
+    some cells.  The selected KB capability therefore remains authoritative
+    for distinguishing an absolute percentage-point uncertainty from a
+    relative coefficient.
+    """
+
+    kind = _coerce_text(getattr(selected_kb, "uncertainty_kind", "")).strip().lower()
+    return bool(
+        "%" in _coerce_text(kb_u)
+        and kind in {"u", "absolute"}
+        and not _kb_uncertainty_is_relative(selected_kb, kb_u)
+    )
+
+
+def _duty_cycle_cert_u_is_absolute_percentage_points(
+    *,
+    semantic_target: str,
+    cert_u: str,
+    selected_kb: KbCapability,
+    kb_u: str,
+) -> bool:
+    """Identify certificate ``U(%)`` versus KB relative ``Urel(%)``."""
+
+    return bool(
+        _coerce_text(semantic_target) == "duty_cycle"
+        and "%" in _coerce_text(cert_u)
+        and "urel" not in _coerce_text(cert_u).lower()
+        and _kb_uncertainty_is_relative(selected_kb, kb_u)
+    )
+
+
 def _is_numeric_physical_value(value: str, expected_dimension: str = "") -> bool:
     """Return whether ``value`` can safely be used as a relative-U base.
 
@@ -410,12 +459,24 @@ def _resolve_uncertainty_reference_value(
     """
     if not (_is_relative_uncertainty_text(cert_u) or _is_relative_uncertainty_text(kb_u)):
         return _coerce_text(default_probe), "测量值"
+    contract = _get_parameter_contract(param)
+    if _duty_cycle_cert_u_is_absolute_percentage_points(
+        semantic_target=_coerce_text(contract.get("semantic_target")),
+        cert_u=cert_u,
+        selected_kb=selected_kb,
+        kb_u=kb_u,
+    ):
+        # The function-generator adapter stores the certificate standard value
+        # in measure_value.  Here plain U(%) is an absolute percentage-point
+        # uncertainty, so only KB Urel is multiplied by that standard value.
+        standard_value = contract_source_value(contract, "measure_value") or _coerce_text(default_probe)
+        return standard_value, "标准值/参考值"
     if _is_relative_uncertainty_text(cert_u) and _is_relative_uncertainty_text(kb_u):
         # Both values are coefficients; validator compares them directly.
         return _coerce_text(default_probe), "测量值"
 
-    contract = _get_parameter_contract(param)
     capability_target = _coerce_text(getattr(selected_kb, "capability_target", ""))
+    semantic_subtype = _coerce_text(contract.get("semantic_subtype"))
     selected_axis = _coerce_text(getattr(selected_kb, "condition_axis", ""))
     expected_dimension = "frequency" if capability_target in {
         "frequency_accuracy",
@@ -432,6 +493,27 @@ def _resolve_uncertainty_reference_value(
         set_numeric, _ = parse_value_with_unit(set_value)
         if set_numeric is not None:
             return set_value, "设定值"
+
+    # Time-base accuracy is expressed in divisions on the certificate.  The
+    # oscilloscope adapter converts the indicated value into physical time and
+    # stores it as the uncertainty probe (for example 0.2 div * 100 ns/div =
+    # 20 ns).  KB Urel must use that indicated-time value, not the 100 ns/div
+    # scale stored in reference_value for CNAS range matching.
+    if (
+        semantic_subtype == "oscilloscope_timebase_scale"
+        and _is_numeric_physical_value(default_probe, "time")
+    ):
+        return _coerce_text(default_probe), "指示值"
+
+    # GJB 7691 vertical-scale rows include DC-offset tables whose reference
+    # column is the offset set point (often 0 V), not the physical base of the
+    # CNAS relative uncertainty.  The adapter's declared uncertainty probe is
+    # the indicated/standard value and must take precedence here.
+    if (
+        semantic_subtype == "oscilloscope_vertical_scale"
+        and _is_numeric_physical_value(default_probe, expected_dimension)
+    ):
+        return _coerce_text(default_probe), "测量值"
 
     candidates = (
         (contract_source_value(contract, "reference_value") or _coerce_text(reference_val), "标准值/参考值"),
@@ -594,7 +676,10 @@ def _evaluate_selected_kb_results(
         selected_kb=selected_kb,
         reference_val=reference_val,
     )
-    kb_u = resolve_instrument_parameter_adapter(rule_context).resolve_uncertainty(
+    kb_u = resolve_instrument_parameter_adapter(
+        rule_context,
+        _coerce_text(kb_source.get("file_code")),
+    ).resolve_uncertainty(
         kb_source,
         uncertainty_probe_value,
         kb_u,
@@ -615,14 +700,40 @@ def _evaluate_selected_kb_results(
         kb_u=kb_u,
         probe_value=uncertainty_probe_value,
     )
-    source_anomaly = _evaluate_nominal_reference_error_consistency(param)
-    if not source_anomaly.get("detected"):
-        source_anomaly = _evaluate_reference_measure_error_consistency(
-            reference_val,
-            measure_val,
-            error_val,
-            nominal_value=contract_source_value(contract, "nominal_value"),
-        )
+    # Contract-v2 extraction exposes the certificate's standard/reference
+    # value as ``measure_val`` and its nominal set point as ``reference_val``.
+    # The newer table-convention checker expects the opposite field roles and
+    # would falsely reject established function/oscilloscope certificates.
+    # Keep the historical consistency guard on the isolated specialized path;
+    # all ordinary profiles retain the mainline convention checker.
+    specialized_adapter = resolve_instrument_parameter_adapter(
+        rule_context,
+        _coerce_text(kb_source.get("file_code")),
+    )
+    if specialized_adapter.profile_id:
+        specialized_nominal = contract_source_value(contract, "nominal_value")
+        specialized_reference = contract_source_value(contract, "reference_value")
+        # An instrument adapter can reconstruct a derived error or can map a
+        # different condition/reference axis into the shared contract.  Apply
+        # source arithmetic only to an explicit Nominal/Reference/Error table;
+        # comparator results remain strict and unchanged.
+        if specialized_nominal and specialized_reference:
+            source_anomaly = _evaluate_reference_measure_error_consistency(
+                specialized_nominal,
+                specialized_reference,
+                error_val,
+            )
+        else:
+            source_anomaly = {"detected": False, "reason": ""}
+    else:
+        source_anomaly = _evaluate_nominal_reference_error_consistency(param)
+        if not source_anomaly.get("detected"):
+            source_anomaly = _evaluate_reference_measure_error_consistency(
+                reference_val,
+                measure_val,
+                error_val,
+                nominal_value=contract_source_value(contract, "nominal_value"),
+            )
     if not source_anomaly.get("detected"):
         source_anomaly = _evaluate_warmup_heading_nominal_frequency_consistency(
             param,
@@ -666,6 +777,16 @@ def _evaluate_selected_kb_results(
             "limit_value": "",
         }
         error_limit_source = "not_applicable"
+    elif not explicit_limit_text and specialized_adapter.profile_id:
+        error_result = {
+            "status": "REVIEW",
+            "reason": "证书存在非零误差，但未提供允许误差，无法完成误差比较",
+            "comparison_mode": "missing_certificate_error_limit",
+            "calc_type": "error",
+            "error_value": _coerce_text(error_val),
+            "limit_value": "",
+        }
+        error_limit_source = "missing_certificate_error_limit"
     else:
         error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
         error_limit_source = "certificate_error_limit" if explicit_limit_text else "missing_certificate_error_limit"
@@ -740,12 +861,32 @@ def _evaluate_selected_kb_results(
                 "calc_type": "uncertainty",
             }
         else:
+            cert_target = _coerce_text(contract.get("semantic_target"))
+            cert_percent_is_absolute_points = (
+                _duty_cycle_cert_u_is_absolute_percentage_points(
+                    semantic_target=cert_target,
+                    cert_u=cert_u_for_comparison,
+                    selected_kb=selected_kb,
+                    kb_u=kb_u,
+                )
+                or bool(
+                    cert_target == "overshoot"
+                    and "%" in _coerce_text(cert_u_for_comparison)
+                    and "urel" not in _coerce_text(cert_u_for_comparison).lower()
+                )
+            )
+            kb_percent_is_absolute_points = bool(
+                cert_target == "overshoot"
+                and _kb_uncertainty_is_absolute_percentage(selected_kb, kb_u)
+            )
             u_result = json.loads(
                 verify_uncertainty_logic(
                     uncertainty_reference_value,
                     cert_u_for_comparison,
                     kb_u,
                     relative_reference_label=uncertainty_reference_label,
+                    cert_percent_is_absolute_points=cert_percent_is_absolute_points,
+                    kb_percent_is_absolute_points=kb_percent_is_absolute_points,
                 )
             )
 

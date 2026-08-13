@@ -119,6 +119,10 @@ from .reporting.reporter import (
     extract_param_names_from_table,
 )
 from .rule_sets import ParameterRuleContext, resolve_parameter_rule_context
+from .rule_sets.adapters import (
+    resolve_instrument_parameter_adapter,
+    uses_specialized_parameter_path,
+)
 from .foundation.text_utils import coerce_text as _coerce_text
 from .foundation.param_access import (
     _normalize_key_for_match,
@@ -590,13 +594,30 @@ def check_parameters(
         batches.append(current_batch)
         batch_param_names_map[len(batches)] = _unique_param_names(current_batch)
 
-    total_params = len(param_groups)
-    total_measurement_points = len(all_cert_params)
     overview_rule_context = resolve_parameter_rule_context(
         instrument_name=instrument_name,
         criterion=" ".join(_coerce_text(item) for item in criteria_list),
         pdf_category=pdf_category,
     )
+    if uses_specialized_parameter_path(overview_rule_context):
+        overview_adapter = resolve_instrument_parameter_adapter(
+            overview_rule_context,
+            " ".join(_coerce_text(item) for item in criteria_list),
+        )
+        # Structural unit/rowspan rows are parser artifacts, not measurement
+        # points.  The summary denominator must use the same prepared sequence
+        # consumed by the specialized evaluator.
+        overview_params = overview_adapter.prepare_parameters(all_cert_params)
+        total_measurement_points = len(overview_params)
+        total_params = len(
+            {
+                _coerce_text(param.get("param_name"), "unknown") or "unknown"
+                for param in overview_params
+            }
+        )
+    else:
+        total_params = len(param_groups)
+        total_measurement_points = len(all_cert_params)
 
     report_lines = [
         "# CNAS 智能核验报告 (LangGraph Edition)",

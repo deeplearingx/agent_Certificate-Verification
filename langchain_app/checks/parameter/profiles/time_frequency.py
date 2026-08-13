@@ -12,7 +12,16 @@ TIME_FREQUENCY_PROFILES = (
         profile_id="time_frequency.counter",
         display_name="通用/微波频率计数器",
         family="time_frequency",
-        instrument_aliases=("通用计数器", "频率计", "微波频率计数器", "counter"),
+        instrument_aliases=(
+            "通用计数器",
+            "频率计",
+            "数字频率计",
+            "微波频率计数器",
+            "frequency counter",
+            "frequency meter",
+            "counter",
+        ),
+        criterion_aliases=("JJF2196", "JJF 2196"),
         pdf_category_aliases=("通用计数器", "频率计", "微波频率计数器"),
         semantic_targets=(
             "frequency_accuracy",

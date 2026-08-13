@@ -23,6 +23,10 @@ from ..knowledge.semantic import (
 )
 from ..knowledge.rules import SEMANTIC_TARGET_WHITELIST
 from ..rule_sets import ParameterRuleContext
+from ..rule_sets.adapters import (
+    resolve_instrument_parameter_adapter,
+    uses_specialized_parameter_path,
+)
 from ..foundation.param_access import _get_parameter_contract, _get_parser_meta
 from ..parsing.param_fields import (
     _extract_param_condition_text,
@@ -320,6 +324,83 @@ def _build_review_rows_for_params(
     return rows
 
 
+def _build_profile_direct_decision_row(
+    param: Dict[str, Any],
+    decision: Dict[str, Any],
+    *,
+    basis_code: str,
+    batch_label: str,
+    batch_index: int,
+    row_index: int,
+) -> ParamCheckRow:
+    """Build a result owned by an exact-profile specialized rule.
+
+    These decisions intentionally bypass KB and the shared three-comparator
+    path (for example, counter input-sensitivity data-quality checks).
+    """
+
+    param_name = _coerce_text(param.get("param_name"), "unknown") or "unknown"
+    point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
+    condition_text = _extract_param_condition_text(param) or "N/A"
+    measure_val = _extract_param_measure_value(param)
+    match_value = _coerce_text(measure_val, "N/A") or "N/A"
+    status = _coerce_text(decision.get("status"), "REVIEW").upper() or "REVIEW"
+    reason = _coerce_text(decision.get("reason"), "专属规则未给出说明")
+    contract = _get_parameter_contract(param)
+
+    row_dict = _build_table_row_dict(
+        point_value=point_value,
+        param_name=param_name,
+        condition_text=condition_text,
+        kb_code="不适用",
+        kb_item="输入灵敏度数据质量检查",
+        match_value=match_value,
+        range_text="不适用",
+        cert_error="不适用",
+        limit_text="不适用",
+        cert_u="不适用",
+        kb_u="不适用",
+        status=status,
+        reason=reason,
+    )
+    row_dict.update(
+        {
+            "specialized_parameter_path": True,
+            "special_rule_id": _coerce_text(decision.get("rule_id")),
+            "comparison_skipped": list(
+                decision.get("comparison_skipped")
+                or ["range", "error", "uncertainty"]
+            ),
+            "data_quality_checked_fields": dict(decision.get("checked_fields") or {}),
+        }
+    )
+    point_key = _build_point_key(
+        param=param,
+        param_name=param_name,
+        match_value=match_value,
+        point_value=point_value,
+        measure_value=measure_val,
+    )
+    evaluation_record = _build_evaluation_record(
+        basis_code=basis_code,
+        batch_label=batch_label,
+        batch_index=batch_index,
+        row_index=row_index,
+        cert_index=int(param.get("__cert_index", row_index) or row_index),
+        param_name=param_name,
+        point_key=point_key,
+        match_value=match_value,
+        point_value=point_value,
+        status=status,
+        reason=reason,
+        semantic_target=_coerce_text(contract.get("semantic_target")),
+        semantic_subtype=_coerce_text(contract.get("semantic_subtype")),
+        anomaly_flags=tuple(decision.get("anomaly_flags") or ()),
+        display_fields=row_dict,
+    )
+    return _record_to_param_check_row(evaluation_record)
+
+
 REVIEW_REASON_LABELS = {
     "kb_coverage_gap": "KB覆盖缺口",
     "source_field_gap": "源字段缺口",
@@ -330,7 +411,27 @@ REVIEW_REASON_LABELS = {
 
 def _build_merged_reason(rows: List[ParamCheckRow], final_status: str, final_rationale: str) -> str:
     basis_states = ", ".join(f"{row.basis_code}:{row.status}" for row in rows)
+    specialized_path = any(
+        bool(row.raw_row.get("specialized_parameter_path")) for row in rows
+    )
+    if specialized_path and len(rows) == 1:
+        row = rows[0]
+        lines = [f"`最终结论` {row.basis_code}:{final_status}"]
+        detail = _coerce_text(row.reason)
+        if detail:
+            lines.append(f"`三项比较` {detail}")
+        return _format_explanation_block(lines)
+
     lines = [f"`归并结论` {final_rationale}", f"`依据状态` {basis_states}"]
+
+    if specialized_path and final_status == "PASS":
+        pass_notes = [
+            f"{row.basis_code}:{_coerce_text(row.reason)}"
+            for row in rows
+            if _coerce_text(row.status).upper() == "PASS" and _coerce_text(row.reason)
+        ]
+        if pass_notes:
+            lines.append("`PASS比较明细` " + "；".join(pass_notes))
 
     if final_status == "REVIEW":
         review_notes: List[str] = []
@@ -750,38 +851,70 @@ def run_agentic_batch(
         if rule_context is not None
         else SEMANTIC_TARGET_WHITELIST
     )
-
-    # Branch adapters are deliberately resolved once per certificate batch.
-    # They only rewrite parser evidence/field roles for an exact instrument
-    # profile; the shared KB-first selector, LLM planner, validators, and final
-    # status aggregation below remain authoritative.
-    instrument_adapter = resolve_instrument_parameter_adapter(
-        rule_context,
-        criterion,
-        instrument=instrument,
+    specialized_path = uses_specialized_parameter_path(rule_context)
+    instrument_adapter = (
+        resolve_instrument_parameter_adapter(
+            rule_context,
+            criterion,
+            instrument=instrument,
+        )
+        if specialized_path
+        else DEFAULT_PARAMETER_ADAPTER
     )
-    if instrument_adapter is not DEFAULT_PARAMETER_ADAPTER:
-        kb_items = instrument_adapter.adapt_kb_entries(list(kb_items))
-        batch_params = instrument_adapter.prepare_parameters(batch_params)
+    effective_kb_items = (
+        instrument_adapter.adapt_kb_entries(kb_items)
+        if specialized_path
+        else kb_items
+    )
+    effective_batch_params = (
+        instrument_adapter.prepare_parameters(batch_params)
+        if specialized_path
+        else batch_params
+    )
+
+    if specialized_path and instrument_adapter is not DEFAULT_PARAMETER_ADAPTER:
         report.add_section(
             f"> Parameter adapter: {instrument_adapter.profile_id} "
             "(field/layout adaptation enabled; shared judgment retained)"
         )
         report.add_section("")
 
-    for idx, param in enumerate(batch_params, 1):
-        param = instrument_adapter.adapt_parameter(param, rule_context)
+    for idx, source_param in enumerate(effective_batch_params, 1):
+        param = (
+            instrument_adapter.adapt_parameter(source_param, rule_context)
+            if specialized_path
+            else source_param
+        )
         param_name = param.get("param_name", "unknown")
         point_text = str(param)
         point_value = _extract_param_point_value(param) or _coerce_text(param.get("点位"), "N/A") or "N/A"
         condition_text = _extract_param_condition_text(param) or "N/A"
+        if specialized_path:
+            condition_text = (
+                instrument_adapter.resolve_report_condition_text(param, condition_text)
+                or "N/A"
+            )
         measure_val = _extract_param_measure_value(param)
         reference_val = _extract_param_reference_value(param)
-        error_val = instrument_adapter.resolve_error_probe(
-            param,
-            _extract_param_error_value(param),
-        )
+        error_val = _extract_param_error_value(param)
+        if specialized_path:
+            error_val = instrument_adapter.resolve_error_probe(param, error_val)
         cert_u = _extract_param_cert_u(param)
+
+        if specialized_path:
+            direct_decision = instrument_adapter.resolve_direct_decision(param)
+            if direct_decision is not None:
+                row = _build_profile_direct_decision_row(
+                    param,
+                    direct_decision,
+                    basis_code=criterion,
+                    batch_label=f"Batch {batch_index}",
+                    batch_index=batch_index,
+                    row_index=idx,
+                )
+                rows.append(row)
+                report.add_section(_row_to_markdown_line(idx, row))
+                continue
         # 语义层不再依赖自由文本抢 token，结构化数值优先。
         selection_context = " ".join(
             part
@@ -807,7 +940,7 @@ def run_agentic_batch(
                 param_name=param_name,
                 point_text=selection_context,
                 cert_u=cert_u,
-                kb_entries=kb_items,
+                kb_entries=effective_kb_items,
                 basis_code=criterion,
                 section_label=param_name,
                 measure_value=measure_val,
@@ -836,7 +969,7 @@ def run_agentic_batch(
             param=param,
             param_name=param_name,
             selection_result=selection_result,
-            kb_items=kb_items,
+            kb_items=effective_kb_items,
             point_blob=point_text,
             selection_context=selection_context,
             normalized_fields=normalized_fields,
@@ -851,7 +984,7 @@ def run_agentic_batch(
         selected_candidate = planner_execution.selected_candidate
         selected_kb = planner_execution.selected_kb
         adapter_rejected_candidate = False
-        if selected_kb is not None:
+        if specialized_path and selected_kb is not None:
             candidate_target = _coerce_text(
                 getattr(selected_kb, "capability_target", "")
             )
@@ -886,7 +1019,7 @@ def run_agentic_batch(
                 measure_val=measure_val,
                 error_val=error_val,
                 cert_u=cert_u,
-                kb_items=kb_items,
+                kb_items=effective_kb_items,
             )
             if fallback_entry and (reference_point_hz is None or _candidate_matches_frequency_point(selection_context, fallback_entry)):
                 selected_kb = KbCapability(
@@ -900,13 +1033,8 @@ def run_agentic_batch(
                 )
                 selected_candidate = None
 
-        input_sensitivity_override = None
-        adapter_direct_decision: Optional[Dict[str, Any]] = None
-        # The certificate-level ▽ rule has higher priority than every profile
-        # adapter.  Do not let a text-quality shortcut turn an out-of-scope
-        # point into FAIL.
-        if not _is_cnas_out_of_scope_row(param):
-            input_sensitivity_override = _resolve_input_sensitivity_business_override(
+        input_sensitivity_override = (
+            _resolve_input_sensitivity_business_override(
                 param_name=param_name,
                 selection_result=selection_result,
                 measure_val=measure_val or condition_text or point_text,
@@ -914,19 +1042,10 @@ def run_agentic_batch(
                 error_val=error_val,
                 limit_val=_extract_param_limit_value(param),
             )
-            # Preserve the project's KB-first rule.  The counter adapter's
-            # direct data-quality rule is used only when no typed KB candidate
-            # survived selection; a valid KB result always goes through the
-            # common range/error/U validators first.
-            if input_sensitivity_override is None and selected_kb is None:
-                adapter_direct_decision = instrument_adapter.resolve_direct_decision(param)
-                if adapter_direct_decision is not None:
-                    input_sensitivity_override = (
-                        _coerce_text(adapter_direct_decision.get("status"), "REVIEW")
-                        or "REVIEW",
-                        _coerce_text(adapter_direct_decision.get("reason"), "")
-                        or "适配器数据质量规则未提供原因",
-                    )
+            if not _is_cnas_out_of_scope_row(param)
+            and not specialized_path
+            else None
+        )
 
         if input_sensitivity_override is not None:
             override_status, override_reason = input_sensitivity_override
@@ -960,17 +1079,6 @@ def run_agentic_batch(
                 status=override_status,
                 reason=_format_explanation_block(notes),
             )
-            if adapter_direct_decision is not None:
-                row_dict.update(
-                    {
-                        "special_rule_id": _coerce_text(
-                            adapter_direct_decision.get("rule_id"), ""
-                        ),
-                        "comparison_skipped": list(
-                            adapter_direct_decision.get("comparison_skipped") or []
-                        ),
-                    }
-                )
         elif selected_kb:
             evaluation = _evaluate_selected_kb_results(
                 selection_result=selection_result,
@@ -1012,7 +1120,7 @@ def run_agentic_batch(
                 point_blob=point_text,
                 selection_context=active_selection_context,
                 selected_kb=selected_kb,
-                kb_items=kb_items,
+                kb_items=effective_kb_items,
                 measure_val=measure_val,
                 reference_val=reference_val,
                 error_val=error_val,
@@ -1098,15 +1206,20 @@ def run_agentic_batch(
             ]
 
             match_value = _resolve_match_display_value(selected_kb, measure_val, range_probe_value) or "N/A"
-            match_value = instrument_adapter.resolve_report_match_value(
-                param,
-                match_value,
-            ) or "N/A"
-            cert_error_display = instrument_adapter.resolve_report_cert_error(
-                param,
-                error_result,
-                _coerce_text(error_val, "N/A") or "N/A",
-            ) or "N/A"
+            cert_error_display = _coerce_text(error_val, "N/A") or "N/A"
+            if specialized_path:
+                match_value = (
+                    instrument_adapter.resolve_report_match_value(param, match_value)
+                    or "N/A"
+                )
+                cert_error_display = (
+                    instrument_adapter.resolve_report_cert_error(
+                        param,
+                        error_result,
+                        cert_error_display,
+                    )
+                    or "N/A"
+                )
             explanation = _format_reason_summary(notes)
             row_dict = _build_table_row_dict(
                 point_value=point_value,
@@ -1169,7 +1282,7 @@ def run_agentic_batch(
                 point_blob=point_text,
                 selection_context=active_selection_context,
                 selected_kb=selected_kb,
-                kb_items=kb_items,
+                kb_items=effective_kb_items,
                 measure_val=measure_val,
                 reference_val=reference_val,
                 error_val=error_val,
@@ -1198,22 +1311,48 @@ def run_agentic_batch(
                     review_reason = _format_reason_summary(reason_parts)
             except Exception:
                 pass
+            if specialized_path:
+                review_reason = (
+                    instrument_adapter.resolve_uncovered_reason(param)
+                    or review_reason
+                )
             anomaly_flags.append("kb_missing")
+            match_value = _coerce_text(measure_val, "N/A") or "N/A"
+            cert_error_display = _coerce_text(error_val, "N/A") or "N/A"
+            if specialized_path:
+                # No-KB rows must still use instrument-specific field roles.
+                # For example, oscilloscope overshoot is a measured result,
+                # not a certificate error, even when no CNAS row is selected.
+                match_value = (
+                    instrument_adapter.resolve_report_match_value(param, match_value)
+                    or "N/A"
+                )
+                cert_error_display = (
+                    instrument_adapter.resolve_report_cert_error(
+                        param,
+                        {},
+                        cert_error_display,
+                    )
+                    or "N/A"
+                )
             row_dict = _build_table_row_dict(
                 point_value=point_value,
                 param_name=param_name,
                 condition_text=condition_text,
                 kb_code="无",
                 kb_item="N/A",
-                match_value=_coerce_text(measure_val, "N/A") or "N/A",
+                match_value=match_value,
                 range_text="N/A",
-                cert_error=_coerce_text(error_val, "N/A") or "N/A",
+                cert_error=cert_error_display,
                 limit_text=_extract_param_limit_value(param) or "N/A",
                 cert_u=cert_u or "N/A",
                 kb_u="N/A",
                 status="REVIEW",
                 reason=_format_reason_summary([review_reason]),
             )
+
+        if specialized_path:
+            row_dict["specialized_parameter_path"] = True
 
         planner_summary = dict(getattr(getattr(selection_result, "audit", None), "planner_summary", {}) or {})
         if planner_summary:

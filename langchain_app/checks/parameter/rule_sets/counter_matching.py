@@ -105,6 +105,19 @@ def _detail_mapping(param: Mapping[str, Any]) -> Optional[Dict[str, Any]]:
     return param if isinstance(param, dict) else None
 
 
+def _refresh_cached_field(
+    param: Dict[str, Any],
+    field_name: str,
+    value: str,
+) -> None:
+    """Keep parser caches aligned with an evidence-backed row repair."""
+
+    for cache_key in ("__normalized_fields", "__parameter_contract"):
+        cache = param.get(cache_key)
+        if isinstance(cache, dict):
+            cache[field_name] = value
+
+
 def _set_detail_value(
     param: Dict[str, Any],
     aliases: Iterable[str],
@@ -330,6 +343,7 @@ def repair_counter_parameter_sequence(params: Iterable[Dict[str, Any]]) -> List[
             if _set_detail_value(
                 param, ("指示值", "示值", "indicated"), repaired_indicated
             ):
+                _refresh_cached_field(param, "measure_value", repaired_indicated)
                 _mark_deterministic_repair(param, "counter_indicated_missing_zero")
 
     # The same reference/error/U repeated across counter channels should carry
@@ -386,6 +400,7 @@ def repair_counter_parameter_sequence(params: Iterable[Dict[str, Any]]) -> List[
             if value == distinct[1] and _set_detail_value(
                 param, ("允许误差", "允许范围", "limit"), strict_text
             ):
+                _refresh_cached_field(param, "limit_value", strict_text)
                 _mark_deterministic_repair(param, "counter_peer_limit_missing_zero")
 
     return repaired

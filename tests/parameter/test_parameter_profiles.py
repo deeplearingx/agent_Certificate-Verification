@@ -49,3 +49,38 @@ def test_instrument_name_takes_priority_over_conflicting_criterion():
 
     assert [match.profile.profile_id for match in matches] == ["scope_function.oscilloscope"]
     assert matches[0].reason == "instrument_alias"
+
+
+def test_specific_function_generator_alias_beats_broad_rf_alias():
+    matches = match_profiles(
+        instrument_name="函数信号发生器",
+        criterion="JJG 840-2015",
+    )
+
+    assert [match.profile.profile_id for match in matches] == [
+        "scope_function.function_generator"
+    ]
+
+
+def test_rf_signal_generator_still_routes_to_rf_profile():
+    matches = match_profiles(instrument_name="射频信号发生器")
+
+    assert [match.profile.profile_id for match in matches] == [
+        "rf_microwave.signal_source"
+    ]
+
+
+def test_jjf_2196_routes_to_counter_when_instrument_text_is_missing():
+    matches = match_profiles(criterion="JJF 2196-2025 通用计数器校准规范")
+
+    assert [match.profile.profile_id for match in matches] == [
+        "time_frequency.counter"
+    ]
+
+
+def test_frequency_counter_english_name_routes_to_counter():
+    matches = match_profiles(instrument_name="Universal Frequency Counter")
+
+    assert [match.profile.profile_id for match in matches] == [
+        "time_frequency.counter"
+    ]

@@ -442,6 +442,36 @@ def _extract_frequency_token_from_text(text: str) -> str:
 def _extract_param_error_value(param: Dict[str, Any]) -> str:
     contract = _get_parameter_contract(param)
     contract_error = contract_source_value(contract, "error_value")
+    semantic_target = _coerce_text(contract.get("semantic_target"))
+    semantic_subtype = _coerce_text(contract.get("semantic_subtype"))
+    if semantic_target == "input_sensitivity":
+        # Sensitivity is the measured result, never an ordinary Error column.
+        return contract_error
+    if (
+        semantic_target == "reference_oscillator"
+        and semantic_subtype == "relative_frequency_deviation"
+    ):
+        # Relative frequency deviation is the measurand itself.  It is checked
+        # against the matching crystal-frequency CMC, not a certificate error
+        # limit.
+        return contract_error
+    if semantic_target == "amplitude_flatness":
+        # “输出幅度” is a test setting, not an Error column.  Do not let a
+        # generic alias fallback turn it into certificate error evidence.
+        parser_meta = _get_parser_meta(param)
+        header_rules = parser_meta.get("header_rules")
+        error_header = contract_source_header(contract, "error_value")
+        if not error_header and isinstance(header_rules, dict):
+            error_header = _coerce_text(header_rules.get("error_value"))
+        explicit_error_header = (
+            "error" in _normalize_key_for_match(error_header)
+            or "误差" in _coerce_text(error_header)
+        )
+        if explicit_error_header:
+            return contract_error or _coerce_text(
+                _get_normalized_mapping(param).get("error_value")
+            )
+        return ""
     if contract_error:
         return contract_error
 

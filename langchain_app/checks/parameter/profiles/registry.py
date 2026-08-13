@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Iterable, List, Optional
 
-from .base import InstrumentProfile, ProfileMatch, match_reason
+from .base import InstrumentProfile, ProfileMatch, match_reason, normalize_text
 from .general import GENERIC_PROFILES
 from .oscilloscope_function import OSCILLOSCOPE_FUNCTION_PROFILES
 from .rf_microwave import RF_MICROWAVE_PROFILES
@@ -18,6 +18,40 @@ _MATCH_REASON_PRIORITY = {
     "pdf_category_alias": 1,
     "criterion_alias": 2,
 }
+
+
+def _matched_alias_specificity(
+    match: ProfileMatch,
+    *,
+    instrument_name: str,
+    criterion: str,
+    pdf_category: str,
+) -> int:
+    """Rank overlapping aliases by the longest concrete match.
+
+    Profiles deliberately contain broad family aliases such as ``信号发生器``.
+    When a more specific profile also matches ``函数信号发生器``, registration
+    priority must not let the broad RF family steal the certificate.  The
+    match source is still selected first; this only resolves ties within that
+    same source and therefore leaves criterion/category precedence unchanged.
+    """
+
+    profile = match.profile
+    source_and_aliases = {
+        "instrument_alias": (instrument_name, profile.instrument_aliases),
+        "criterion_alias": (criterion, profile.criterion_aliases),
+        "pdf_category_alias": (pdf_category, profile.pdf_category_aliases),
+    }
+    source, aliases = source_and_aliases.get(match.reason, ("", ()))
+    normalized_source = normalize_text(source)
+    return max(
+        (
+            len(normalize_text(alias))
+            for alias in aliases
+            if normalize_text(alias) and normalize_text(alias) in normalized_source
+        ),
+        default=0,
+    )
 
 
 PROFILE_REGISTRY: tuple[InstrumentProfile, ...] = tuple(
@@ -77,6 +111,26 @@ def match_profiles(
             match
             for match in matches
             if _MATCH_REASON_PRIORITY.get(match.reason, 99) == strongest_rank
+        ]
+        strongest_specificity = max(
+            _matched_alias_specificity(
+                match,
+                instrument_name=instrument_name,
+                criterion=criterion,
+                pdf_category=pdf_category,
+            )
+            for match in matches
+        )
+        matches = [
+            match
+            for match in matches
+            if _matched_alias_specificity(
+                match,
+                instrument_name=instrument_name,
+                criterion=criterion,
+                pdf_category=pdf_category,
+            )
+            == strongest_specificity
         ]
     elif include_generic:
         matches.append(ProfileMatch(profile=get_profile("generic.default"), reason="fallback"))

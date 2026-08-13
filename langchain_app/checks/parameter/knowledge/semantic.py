@@ -1395,6 +1395,24 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
         elif uncertainty is not None:
             u_text = str(uncertainty).strip()
 
+    uncertainty = entry.get("uncertainty")
+    if isinstance(uncertainty, dict):
+        # Report display values may omit the U/Urel prefix.  Prefer the
+        # explicit raw prefix, because some legacy rows have a wrong generic
+        # type (for example ``type=rel`` with authoritative ``raw=U=0.5%``).
+        u_type = str(uncertainty.get("type") or "").strip().lower()
+        u_raw = str(uncertainty.get("raw") or "").strip()
+        if re.search(r"\burel\s*=", u_raw, re.IGNORECASE):
+            u_text = u_raw
+        elif re.search(r"(?:^|\b)u\s*=", u_raw, re.IGNORECASE):
+            u_text = u_raw
+        elif u_text and u_type in {"rel", "urel", "relative"} and "urel" not in u_text.lower():
+            u_text = f"Urel={u_text}"
+        elif u_text and u_type in {"u", "absolute"} and not re.search(
+            r"(?:^|\b)u\s*=", u_text, re.IGNORECASE
+        ):
+            u_text = f"U={u_text}"
+
     # Instrument adapters may annotate an otherwise ambiguous CNAS label
     # (for example, GJB 7691's ``电压`` row is a vertical-scale capability).
     # Honor that explicit, profile-gated declaration before the generic label
@@ -1430,6 +1448,28 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
     measured_lower = measured.lower()
     is_reference_oscillator_metric = _contains_any(measure_range_text, REFERENCE_OSCILLATOR_METRIC_TOKENS)
     inferred_unit_family = infer_contract_unit_family([measured, measure_range_text, u_text, context_text])
+
+    def _is_function_generator_voltage_amplitude() -> bool:
+        """Recognize CNAS' generic “幅度” only in JJG 840 context."""
+        if measured_lower not in KB_MEASURED_RULES["function_generator_voltage_amplitude"]:
+            return False
+        source_parts = [
+            entry.get("file_code"), entry.get("依据编号"), entry.get("FILE_CODE"),
+            entry.get("仪器名称"), entry.get("INSTRUMENT_NAME"), entry.get("依据名称"),
+            entry.get("FILE_NAME"), entry.get("校准依据"), entry.get("page_content"),
+            entry.get("文档内容"), entry.get("raw"),
+        ]
+        source_parts.extend(metadata.values())
+        source_text = " ".join(str(value) for value in source_parts if value not in (None, ""))
+        source_lower = source_text.lower()
+        normalized_source = re.sub(r"[^a-z0-9]", "", source_lower)
+        return (
+            "jjg840" in normalized_source
+            or "函数信号发生器" in source_text
+            or "函数发生器" in source_text
+            or "function signal generator" in source_lower
+            or "function generator" in source_lower
+        )
 
     def _make_capability(
         *,
@@ -1561,6 +1601,43 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             result_quantity="time",
             condition_axis=None,
             unit_family="time",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["overshoot"]:
+        return _make_capability(
+            capability_target="overshoot",
+            primary_quantity="ratio",
+            result_quantity="overshoot",
+            condition_axis=None,
+            unit_family="ratio",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["amplitude_flatness"]:
+        return _make_capability(
+            capability_target="amplitude_flatness",
+            primary_quantity="amplitude_flatness",
+            result_quantity="amplitude_flatness_db",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
+            unit_family="voltage_power",
+        )
+
+    if _is_function_generator_voltage_amplitude():
+        return _make_capability(
+            capability_target="power_accuracy",
+            primary_quantity="voltage_amplitude",
+            result_quantity="voltage_amplitude",
+            condition_axis=None,
+            unit_family="voltage_power",
+            semantic_subtype="voltage_amplitude",
+        )
+
+    if measured_lower in KB_MEASURED_RULES["duty_cycle"]:
+        return _make_capability(
+            capability_target="duty_cycle",
+            primary_quantity="duty_cycle",
+            result_quantity="duty_cycle",
+            condition_axis=None,
+            unit_family="ratio",
         )
 
     if measured_lower in KB_MEASURED_RULES["transmission_delay"]:

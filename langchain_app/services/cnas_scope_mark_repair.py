@@ -130,6 +130,25 @@ def _extract_pdf_marks(page) -> list[_PdfMark]:
     return marks
 
 
+def _extract_fitz_marks(page) -> list[_PdfMark]:
+    """Read marks from PyMuPDF when the optional pdfplumber is unavailable."""
+
+    marks: list[_PdfMark] = []
+    for block in (page.get_text("rawdict") or {}).get("blocks", []) or []:
+        for line in block.get("lines", []) or []:
+            for span in line.get("spans", []) or []:
+                for char in span.get("chars", []) or []:
+                    glyph = str(char.get("c") or "")
+                    bbox = char.get("bbox")
+                    if glyph not in SCOPE_MARK_VARIANTS or not isinstance(bbox, (list, tuple)) or len(bbox) != 4:
+                        continue
+                    try:
+                        marks.append(_PdfMark(glyph, tuple(map(float, bbox))))
+                    except (TypeError, ValueError):
+                        continue
+    return marks
+
+
 def _row_bounds(page, table_bbox: tuple[float, float, float, float]) -> list[tuple[float, float, str]]:
     x0, y0, x1, y1 = table_bbox
     words = [
@@ -207,15 +226,19 @@ def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[st
     plumber_document = None
     try:
         import fitz
-        import pdfplumber
-
         document = fitz.open(stream=pdf_bytes, filetype="pdf")
-        plumber_document = pdfplumber.open(io.BytesIO(pdf_bytes))
     except Exception as exc:
         warning = {"warning_code": "SCOPE_MARK_TEXT_LAYER_UNAVAILABLE", "reason": f"pdf_open_failed: {exc}"}
         middle_json["_scope_mark_repairs"] = repairs
         middle_json["_scope_mark_warnings"] = [warning]
         return repairs, [warning]
+
+    try:
+        import pdfplumber
+
+        plumber_document = pdfplumber.open(io.BytesIO(pdf_bytes))
+    except Exception:
+        plumber_document = None
 
     try:
         for page_position, page_info in enumerate(middle_json.get("pdf_info", []) or []):
@@ -224,9 +247,11 @@ def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[st
                 continue
             page = document.load_page(page_index)
             page_width, page_height = float(page.rect.width), float(page.rect.height)
-            if page_index >= len(plumber_document.pages):
-                continue
-            marks = _extract_pdf_marks(plumber_document.pages[page_index])
+            marks = (
+                _extract_pdf_marks(plumber_document.pages[page_index])
+                if plumber_document is not None and page_index < len(plumber_document.pages)
+                else _extract_fitz_marks(page)
+            )
             if not marks:
                 continue
 

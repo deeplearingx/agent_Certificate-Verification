@@ -125,16 +125,6 @@ def _resolve_uncertainty_probe_value(
             error_val=error_val,
             reference_val=reference_val,
         )
-        if effective_subtype in {
-            "oscilloscope_vertical_scale",
-            "oscilloscope_timebase_scale",
-            "oscilloscope_calibration_level",
-        }:
-            condition_probe = _coerce_text(
-                contract_source_value(_get_parameter_contract(param), "condition_value")
-            )
-            if condition_probe:
-                return condition_probe
         role = subtype_probe_role(
             selected_kb.capability_target,
             effective_subtype,

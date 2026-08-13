@@ -72,8 +72,8 @@ def test_resolve_range_probe_value_paths():
     ) == "9 ms"
 
 
-def test_oscilloscope_condition_axis_is_used_for_range_and_u_probe():
-    """GJB 7691 scale CMCs use V/div, not the measured waveform voltage."""
+def test_oscilloscope_condition_axis_is_range_only_and_u_uses_standard_value():
+    """GJB 7691 range uses V/div; Urel/formula U uses the measured standard value."""
 
     param = {
         "__parameter_contract": {
@@ -99,7 +99,37 @@ def test_oscilloscope_condition_axis_is_used_for_range_and_u_probe():
         "11.93 mV",
         "0.06 mV",
         selected_kb=kb,
-    ) == "2 mV/div"
+    ) == "11.93 mV"
+
+
+def test_oscilloscope_delta_time_urel_uses_indicated_time_not_timebase_scale():
+    param = {
+        "__parameter_contract": {
+            "semantic_target": "period_accuracy",
+            "semantic_subtype": "oscilloscope_timebase_scale",
+            "condition_value": "100 ns/div",
+            "measure_value": "800 ns",
+        }
+    }
+    kb = _kb(
+        target="period_accuracy",
+        subtype="oscilloscope_timebase_scale",
+        unit_family="time",
+        result_quantity="time",
+    )
+
+    assert _resolve_range_probe_value(
+        kb,
+        "800 ns",
+        "0 ns",
+        param=param,
+    ) == "100 ns/div"
+    assert _resolve_uncertainty_probe_value(
+        param,
+        "800 ns",
+        "0 ns",
+        selected_kb=kb,
+    ) == "800 ns"
 
 
 def test_resolvers_run_without_nameerror():

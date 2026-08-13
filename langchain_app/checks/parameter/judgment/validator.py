@@ -139,7 +139,7 @@ def _verify_cross_scale_level_range(measure_val: Any, range_str: Any) -> Optiona
     if not measure or not lower or not upper or len({measure[1], lower[1], upper[1]}) != 1:
         return None
     low, high = sorted((lower[0], upper[0]))
-    tolerance = max(abs(low), abs(high), 1e-30) * 1e-9
+    tolerance = 0.0
     ok = low - tolerance <= measure[0] <= high + tolerance
     return {
         "status": "PASS" if ok else "FAIL",
@@ -191,6 +191,7 @@ def _has_mixed_units(text: str) -> bool:
         r"(kHz|MHz|GHz|THz|Hz)",
         r"(kV|mV|uV|μV|V)",
         r"(mA|uA|μA|A)",
+        r"(GΩ|MΩ|kΩ|mΩ|Ω|Gohm|Mohm|kohm|mohm|ohm)",
         r"(s/d|s/m|ms|us|μs|ns|ps|s)",
         r"(pm|nm|um|μm|mm|cm|m)",
     ]
@@ -478,12 +479,15 @@ def _format_uncertainty_display(
     kind: str = "unknown",
     converted: bool = False,
     converted_label: str = "折算值",
+    absolute_percentage_points: bool = False,
 ) -> str:
     raw_text = _coerce_text(raw_u)
     if raw_text and any(sep in raw_text for sep in ("~", "～")):
         return raw_text
     if value is None:
         return "N/A"
+    if absolute_percentage_points:
+        return f"{value:.6g} (绝对百分点)"
     if kind == "relative" and not converted:
         return f"{value:.6g} (系数)"
     if converted:
@@ -606,7 +610,7 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
             return None
         lower, upper = range_lower_upper
         range_unit = extract_primary_unit_token(range_str)
-        tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+        tolerance = 0.0
         display_range = f"[{lower:.12g} {range_unit}, {upper:.12g} {range_unit}]"
         if lower >= 0 and m_val < (lower - tolerance):
             return {
@@ -656,7 +660,7 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
         discrete_points = tuple(getattr(selected_candidate, "discrete_points", ()) or ())
         matched = None
         for point in discrete_points:
-            tol = max(abs(point) * 1e-12, 1e-12)
+            tol = 0.0
             if abs(m_val - point) <= tol:
                 matched = point
                 break
@@ -683,7 +687,7 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
         upper = getattr(selected_candidate, "band_upper", None)
         if lower is None or upper is None:
             return None
-        tolerance = max(max(abs(lower), abs(upper)) * 1e-9, 1e-12)
+        tolerance = 0.0
         compared_token = measure_token
         if axis_family == "period_band":
             compared_token = _format_period_band_scalar(m_val, display_unit)
@@ -710,6 +714,18 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
         pass_flag = (m_val >= (lower - tolerance)) and (m_val <= (upper + tolerance))
         if axis_family == "period_band":
             display_range = _format_period_band_range(lower, upper, display_unit)
+        elif _has_mixed_units(range_str):
+            raw_range = str(range_str).strip().strip("()（）[]")
+            raw_parts = [
+                part.strip()
+                for part in re.split(r"[~\uFF5E\u301C]", raw_range)
+                if part.strip()
+            ]
+            display_range = (
+                f"[{raw_parts[0]}, {raw_parts[1]}]"
+                if len(raw_parts) == 2
+                else f"[{raw_range}]"
+            )
         else:
             display_range = f"[{lower:.12g} {display_unit}, {upper:.12g} {display_unit}]"
         if pass_flag:
@@ -1195,6 +1211,8 @@ def verify_uncertainty_logic(
     kb_u: str,
     *,
     relative_reference_label: str = "测量值",
+    cert_percent_is_absolute_points: bool = False,
+    kb_percent_is_absolute_points: bool = False,
 ) -> str:
     """
     不确定度核验逻辑（与原始 core/uncertainty_verifier.py 完全一致）
@@ -1228,6 +1246,17 @@ def verify_uncertainty_logic(
 
         cert_kind = detect_uncertainty_kind(cert_u, measure_val)
         kb_kind = detect_uncertainty_kind(kb_u, measure_val)
+
+        # A plain certificate ``U(%)`` is not always Urel.  Duty-cycle tables
+        # report U in absolute percentage points, while CNAS explicitly reports
+        # ``Urel``.  The instrument adapter/evaluation layer declares that
+        # field meaning through this flag; the shared comparator then converts
+        # only KB Urel with the certificate reference value.  Keeping this
+        # opt-in avoids changing percentage semantics for unrelated instruments.
+        if cert_percent_is_absolute_points and "%" in _coerce_text(cert_u):
+            cert_kind = "absolute"
+        if kb_percent_is_absolute_points and "%" in _coerce_text(kb_u):
+            kb_kind = "absolute"
 
         cert_lower, cert_upper, cert_reason, cert_is_interval = _parse_uncertainty_bounds(cert_u, measure_val, cert_kind)
         kb_lower, kb_upper, kb_reason, kb_is_interval = _parse_uncertainty_bounds(kb_u, measure_val, kb_kind)
@@ -1298,6 +1327,7 @@ def verify_uncertainty_logic(
             measure_val=measure_val,
             kind=cert_kind,
             converted=cert_kind == "relative" and not both_relative and not cert_is_interval,
+            absolute_percentage_points=cert_percent_is_absolute_points,
         )
         kb_display = _format_uncertainty_display(
             kb_u,
@@ -1306,6 +1336,7 @@ def verify_uncertainty_logic(
             kind=kb_kind,
             converted=kb_kind == "relative" and not both_relative and not kb_is_interval,
             converted_label=f"按{relative_reference_label}折算",
+            absolute_percentage_points=kb_percent_is_absolute_points,
         )
         conversion_summary = f"证书={cert_display}; KB={kb_display}"
 
@@ -1363,8 +1394,8 @@ def verify_uncertainty_logic(
                 {
                     "status": "PASS",
                     "reason": reason_text,
-                    "cert_u": cert_upper,
-                    "kb_u": kb_lower,
+                    "cert_u": cert_u_abs,
+                    "kb_u": kb_u_abs,
                     "cert_u_display": cert_display,
                     "kb_u_display": kb_display,
                     "conversion_summary": conversion_summary,
@@ -1385,8 +1416,8 @@ def verify_uncertainty_logic(
                 {
                     "status": "FAIL",
                     "reason": reason_text,
-                    "cert_u": cert_upper,
-                    "kb_u": kb_lower,
+                    "cert_u": cert_u_abs,
+                    "kb_u": kb_u_abs,
                     "cert_u_display": cert_display,
                     "kb_u_display": kb_display,
                     "conversion_summary": conversion_summary,

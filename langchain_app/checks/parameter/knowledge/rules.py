@@ -311,8 +311,8 @@ SEMANTIC_CATALOG = OrderedDict(
                 "unit_family": "frequency",
                 "condition_axis": None,
                 "allowed_units": {"frequency"},
-                "required_fields": ("measure_value", "limit_value"),
-                "column_requirements": (("measure_value", "limit_value"),),
+                "required_fields": ("measure_value",),
+                "column_requirements": (("measure_value",),),
                 "section_aliases": (
                     "frequency bandwidth",
                     "frequecy bandwidth",
@@ -358,6 +358,10 @@ SEMANTIC_CATALOG = OrderedDict(
                     "rise time",
                     "rising time",
                     "上升时间",
+                    "rise/fall time",
+                    "transition time",
+                    "上升/下降时间",
+                    "前后过渡时间",
                     "脉冲上升、下降时间",
                     "脉冲上升/下降时间",
                 ),
@@ -371,10 +375,59 @@ SEMANTIC_CATALOG = OrderedDict(
                 "unit_family": "ratio",
                 "condition_axis": None,
                 "allowed_units": {"ratio", "unknown"},
-                "required_fields": ("measure_value", "limit_value"),
-                "column_requirements": (("measure_value", "limit_value"),),
+                "required_fields": ("measure_value",),
+                "column_requirements": (("measure_value",),),
                 "section_aliases": ("overshoot", "过冲"),
                 "kb_measured_aliases": ("overshoot", "过冲"),
+            },
+        ),
+        (
+            "amplitude_flatness",
+            {
+                "task_intent": "flatness_check",
+                "primary_quantity": "amplitude_flatness",
+                "unit_family": "voltage_power",
+                "condition_axis": "frequency_band",
+                "allowed_units": {"voltage_power"},
+                "required_fields": ("measure_value",),
+                "column_requirements": (("measure_value",),),
+                "section_aliases": ("amplitude flatness", "幅度平坦度"),
+                "kb_measured_aliases": (
+                    "amplitude_flatness",
+                    "amplitude flatness",
+                    "幅度平坦度",
+                    "平坦度",
+                ),
+            },
+        ),
+        (
+            "duty_cycle",
+            {
+                "task_intent": "accuracy_check",
+                "primary_quantity": "duty_cycle",
+                "unit_family": "ratio",
+                "condition_axis": "frequency_band",
+                "allowed_units": {"ratio", "voltage_power", "unknown"},
+                "required_fields": ("reference_value", "error_value"),
+                "column_requirements": (
+                    ("reference_value", "error_value"),
+                    ("measure_value", "error_value"),
+                ),
+                "section_aliases": (
+                    "pulse wave duty cycle",
+                    "pulse duty cycle",
+                    "duty cycle",
+                    "脉冲波占空比",
+                    "脉冲占空比",
+                    "占空比",
+                ),
+                "kb_measured_aliases": (
+                    "duty_cycle",
+                    "pulse duty cycle",
+                    "duty cycle",
+                    "脉冲占空比",
+                    "占空比",
+                ),
             },
         ),
         (
@@ -1017,6 +1070,22 @@ SEMANTIC_CATALOG = OrderedDict(
                 ),
             },
         ),
+        (
+            "oscilloscope_unmatched",
+            {
+                "task_intent": "manual_review",
+                "primary_quantity": "unknown",
+                "unit_family": "unknown",
+                "condition_axis": None,
+                "allowed_units": {
+                    "frequency", "time", "voltage_power", "ratio", "unknown"
+                },
+                "required_fields": (),
+                "column_requirements": (),
+                "section_aliases": (),
+                "kb_measured_aliases": (),
+            },
+        ),
     ]
 )
 
@@ -1100,6 +1169,8 @@ PARAMETER_NAME_RULES = {
     "position_consistency": list(_catalog_param_aliases("position_consistency")),
     "dynamic_range": list(_catalog_param_aliases("dynamic_range")),
     "spectral_purity": list(_catalog_param_aliases("spectral_purity")),
+    "amplitude_flatness": list(_catalog_param_aliases("amplitude_flatness")),
+    "duty_cycle": list(_catalog_param_aliases("duty_cycle")),
     "power_accuracy": list(_catalog_param_aliases("power_accuracy")),
     "frequency_accuracy": list(_catalog_param_aliases("frequency_accuracy")),
 }
@@ -1134,6 +1205,15 @@ KB_MEASURED_RULES = {
     "position_consistency": list(SEMANTIC_CATALOG["position_consistency"]["kb_measured_aliases"]),
     "dynamic_range": list(SEMANTIC_CATALOG["dynamic_range"]["kb_measured_aliases"]),
     "spectral_purity": list(SEMANTIC_CATALOG["spectral_purity"]["kb_measured_aliases"]),
+    "overshoot": list(SEMANTIC_CATALOG["overshoot"]["kb_measured_aliases"]),
+    "amplitude_flatness": list(SEMANTIC_CATALOG["amplitude_flatness"]["kb_measured_aliases"]),
+    "duty_cycle": list(SEMANTIC_CATALOG["duty_cycle"]["kb_measured_aliases"]),
+    # CNAS uses the generic measurand name “幅度”.  It is promoted to
+    # power_accuracy only when semantic.py confirms the JJG 840/function-
+    # generator source context.
+    "function_generator_voltage_amplitude": [
+        "voltage_amplitude", "voltage amplitude", "幅度"
+    ],
     "power_accuracy": list(SEMANTIC_CATALOG["power_accuracy"]["kb_measured_aliases"]),
 }
 
@@ -1153,6 +1233,8 @@ STRUCTURED_PREFILTER_TARGETS = {
     # 两者都放进候选池后，再由时间轴排序挑选更贴近点位的条目，避免像 JJG238
     # 这种含双段时间范围的能力被过早过滤掉。
     ("accuracy_check", "period"): {"period_accuracy", "period_range"},
+    ("flatness_check", "amplitude_flatness"): {"amplitude_flatness"},
+    ("accuracy_check", "duty_cycle"): {"duty_cycle"},
     ("accuracy_check", "power"): {"power_accuracy"},
     ("accuracy_check", "vswr"): {"vswr_accuracy"},
     ("accuracy_check", "impedance"): {"impedance_accuracy"},

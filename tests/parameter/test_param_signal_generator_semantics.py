@@ -2,6 +2,8 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+
 
 if "pydantic" not in sys.modules:
     pydantic_stub = types.ModuleType("pydantic")
@@ -23,13 +25,20 @@ import md_parser_no_llm as md_parser_module
 
 from md_parser_no_llm import parse_md_to_json, _build_measurement_row
 from langchain_app.checks.parameter import parameter as parameter_module
+
+
+def _required_local_sample(path: str) -> Path:
+    sample = Path(path)
+    if not sample.is_file():
+        pytest.skip(f"local integration sample is not available: {sample}")
+    return sample
 from langchain_app.checks.parameter.knowledge import rules as rules_module
 from langchain_app.checks.parameter.knowledge import semantic as semantic_module
 from langchain_app.checks.parameter.knowledge import selector as selector_module
 
 
 def test_signal_generator_sections_and_point_aliases_parse_generically():
-    result = parse_md_to_json(str(Path("local_md/1GA25005090-0265.md")))
+    result = parse_md_to_json(str(_required_local_sample("local_md/1GA25005090-0265.md")))
     rows = result["依据参数_中间数据"]
 
     reference_row = rows[0]
@@ -106,7 +115,7 @@ def test_frequency_reproducibility_formula_header_is_not_a_measurement_row():
 
 
 def test_power_level_rows_extract_generic_power_measure_point_and_error():
-    result = parse_md_to_json(str(Path("local_md/1GA25005090-0265.md")))
+    result = parse_md_to_json(str(_required_local_sample("local_md/1GA25005090-0265.md")))
     params = parameter_module.collect_certificate_params(result)
     power_param = next(param for param in params if "功率电平" in param["param_name"])
 
@@ -389,7 +398,7 @@ def test_phase_noise_uses_voltage_power_family_even_with_offset_frequency():
 
 
 def test_phase_noise_extracts_offset_as_point_value_from_sample():
-    result = parse_md_to_json(str(Path("local_md/2GB25006175-0005A.md")))
+    result = parse_md_to_json(str(_required_local_sample("local_md/2GB25006175-0005A.md")))
     params = parameter_module.collect_certificate_params(result)
     phase_noise_param = next(param for param in params if param["param_name"] == "3.4 相位噪声(Phase Noise)")
 
@@ -397,7 +406,7 @@ def test_phase_noise_extracts_offset_as_point_value_from_sample():
 
 
 def test_signal_quality_extracts_metric_labels_as_point_values_from_sample():
-    result = parse_md_to_json(str(Path("local_md/2GB25006175-0005A.md")))
+    result = parse_md_to_json(str(_required_local_sample("local_md/2GB25006175-0005A.md")))
     params = parameter_module.collect_certificate_params(result)
     point_values = [
         parameter_module._extract_param_point_value(param)

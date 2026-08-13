@@ -1,11 +1,20 @@
 from pathlib import Path
 
+import pytest
+
 from md_parser_no_llm import parse_md_to_json
+
+
+def _required_local_sample(path: str) -> Path:
+    sample = Path(path)
+    if not sample.is_file():
+        pytest.skip(f"local integration sample is not available: {sample}")
+    return sample
 
 
 def test_parse_md_to_json_recovers_flattened_rubidium_reference_sections():
     result = parse_md_to_json(
-        str(Path("local_md/2GB25006390-0009.md")),
+        str(_required_local_sample("local_md/2GB25006390-0009.md")),
         source_pdf_path=Path("local_pdf/2GB25006390-0009.pdf"),
     )
     rows = result["依据参数_中间数据"]
@@ -59,7 +68,7 @@ def test_parse_md_to_json_recovers_flattened_rubidium_reference_sections():
 
 
 def test_parse_md_to_json_marks_standard_html_table_layout_as_auto_check():
-    result = parse_md_to_json(str(Path("local_md/2GB25026824-0010.md")))
+    result = parse_md_to_json(str(_required_local_sample("local_md/2GB25026824-0010.md")))
     document_meta = result["__document_parser_meta"]
 
     assert document_meta["has_nonstandard_parameter_layout"] is False
@@ -68,7 +77,7 @@ def test_parse_md_to_json_marks_standard_html_table_layout_as_auto_check():
 
 
 def test_parse_rubidium_certificate_excludes_uncertainty_evaluation_standard_from_basis():
-    result = parse_md_to_json(str(Path("local_md/2GB25001221-0002.md")))
+    result = parse_md_to_json(str(_required_local_sample("local_md/2GB25001221-0002.md")))
     properties = result["properties"]["证书列表"]["items"]["properties"]
 
     assert properties["校准依据"] == ["JJF 1957-2021"]

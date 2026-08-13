@@ -84,3 +84,13 @@ def test_composite_range_unparseable_is_review():
     result = _verify_input_sensitivity_composite_range("", "", "")
     assert result["status"] == "REVIEW"
     assert result["calc_type"] == "range"
+
+
+def test_composite_input_sensitivity_range_has_no_hidden_margin():
+    result = _verify_input_sensitivity_composite_range(
+        "100 kHz",
+        "1.0001 V",
+        "1mV～1V(0.1Hz～100kHz)",
+    )
+
+    assert result["status"] == "FAIL"

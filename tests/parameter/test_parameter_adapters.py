@@ -59,7 +59,7 @@ def test_oscilloscope_adapter_is_enabled_for_gjb_7691_table(monkeypatch):
     assert adapter.profile_id == "scope_function.oscilloscope"
 
 
-def test_function_generator_is_not_sent_to_counter_adapter(monkeypatch):
+def test_function_generator_is_sent_to_its_own_adapter_not_counter(monkeypatch):
     monkeypatch.setenv("PARAMETER_ENABLE_BRANCH_ADAPTERS", "1")
 
     # This is one of the historical files copied under pdf/通用计数器.  The
@@ -76,7 +76,7 @@ def test_function_generator_is_not_sent_to_counter_adapter(monkeypatch):
         instrument="函数信号发生器",
     )
 
-    assert adapter is DEFAULT_PARAMETER_ADAPTER
+    assert adapter.profile_id == "scope_function.function_generator"
 
 
 def test_oscilloscope_copy_is_not_sent_to_counter_adapter(monkeypatch):
@@ -120,7 +120,7 @@ def test_mixed_counter_category_prefers_explicit_criterion_for_function_generato
     assert context.profile_ids == ("scope_function.function_generator",)
 
 
-def test_adapter_registry_is_off_by_default(monkeypatch):
+def test_specialized_adapter_registry_is_active_without_environment_switch(monkeypatch):
     monkeypatch.delenv("PARAMETER_ENABLE_BRANCH_ADAPTERS", raising=False)
 
     context = _context(
@@ -129,14 +129,11 @@ def test_adapter_registry_is_off_by_default(monkeypatch):
         category="示波器",
     )
 
-    assert (
-        resolve_instrument_parameter_adapter(
-            context,
-            "GJB 7691",
-            instrument="数字存储示波器",
-        )
-        is DEFAULT_PARAMETER_ADAPTER
-    )
+    assert resolve_instrument_parameter_adapter(
+        context,
+        "GJB 7691",
+        instrument="数字存储示波器",
+    ).profile_id == "scope_function.oscilloscope"
 
 
 def test_oscilloscope_kb_override_is_consumed_by_shared_selector_semantics(monkeypatch):
