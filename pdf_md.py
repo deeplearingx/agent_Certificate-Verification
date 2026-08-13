@@ -6,7 +6,10 @@ from pathlib import Path
 
 from loguru import logger
 
-from langchain_app.utils.runtime_cache import apply_default_windows_ai_cache_env
+from langchain_app.utils.runtime_cache import (
+    apply_default_windows_ai_cache_env,
+    resolve_mineru_backend,
+)
 
 apply_default_windows_ai_cache_env()
 
@@ -27,6 +30,9 @@ from mineru.utils.guess_suffix_or_lang import guess_suffix_by_path
 from langchain_app.services.mineru_caption_repair import (
     merge_rebuilt_table_captions,
     repair_hybrid_table_caption_bboxes,
+)
+from langchain_app.services.mineru_table_cell_repair import (
+    repair_mineru_table_cells_from_pdf_text,
 )
 
 
@@ -202,6 +208,35 @@ def _repair_hybrid_table_captions(
     return repairs
 
 
+def _repair_mineru_table_cells(
+    *,
+    pdf_bytes: bytes,
+    middle_json: dict,
+) -> tuple[list[dict], list[dict]]:
+    """Validate MinerU table HTML against the PDF text layer before Markdown output."""
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(
+        pdf_bytes,
+        middle_json,
+    )
+    logger.info(
+        "[TABLE-CELL-REPAIR] "
+        f"repairs={len(repairs)}, warnings={len(warnings)}"
+    )
+    if warnings:
+        warning_counts = {}
+        for warning in warnings:
+            code = str(warning.get("warning_code") or "TABLE_CELL_WARNING")
+            warning_counts[code] = warning_counts.get(code, 0) + 1
+        logger.warning(
+            "[TABLE-CELL-WARNING] "
+            + ", ".join(
+                f"{code}={count}"
+                for code, count in sorted(warning_counts.items())
+            )
+        )
+    return repairs, warnings
+
+
 def _apply_default_lmdeploy_kwargs(backend: str, kwargs: dict) -> dict:
     """Keep hybrid/vlm parsing on lmdeploy pytorch backend unless explicitly overridden.
 
@@ -224,20 +259,6 @@ def _apply_default_lmdeploy_kwargs(backend: str, kwargs: dict) -> dict:
     if normalized_lmdeploy_backend == "pytorch":
         normalized_kwargs.pop("offload_folder", None)
     return normalized_kwargs
-
-
-def _resolve_windows_hybrid_backend(backend: str) -> str:
-    """Avoid the unusable lmdeploy auto-import path on Windows by default.
-
-    The installed PyTorch/Transformers backend still uses CUDA.  Users who
-    maintain a working lmdeploy installation can opt back into auto selection
-    with ``MINERU_WINDOWS_HYBRID_BACKEND=hybrid-auto-engine``.
-    """
-    normalized = str(backend or "").strip().lower()
-    if os.name != "nt" or normalized != "hybrid-auto-engine":
-        return backend
-    override = str(os.getenv("MINERU_WINDOWS_HYBRID_BACKEND", "") or "").strip()
-    return override or "hybrid-transformers"
 
 
 def _apply_default_mineru_runtime_env(backend: str) -> None:
@@ -329,7 +350,7 @@ def do_parse_md_only(
     当 MINERU_KEEP_DEBUG_ARTIFACTS=1 时额外输出 middle.json 和
     model.json；content list、原始 PDF 和 bbox 可视化文件仍不输出。
     """
-    backend = _resolve_windows_hybrid_backend(backend)
+    backend = resolve_mineru_backend(backend)
     kwargs = _apply_default_lmdeploy_kwargs(backend, kwargs)
     _apply_default_mineru_runtime_env(backend)
 
@@ -375,6 +396,10 @@ def do_parse_md_only(
             middle_json = pipeline_result_to_middle_json(
                 model_list, images_list, pdf_doc, image_writer, _lang, _ocr_enable, formula_enable
             )
+            _repair_mineru_table_cells(
+                pdf_bytes=pdf_bytes_list[idx],
+                middle_json=middle_json,
+            )
             pdf_info = middle_json["pdf_info"]
 
             _write_md_only(
@@ -411,6 +436,10 @@ def do_parse_md_only(
 
                 middle_json, _infer_result = vlm_doc_analyze(
                     pdf_bytes, image_writer=image_writer, backend=backend, server_url=server_url, **kwargs
+                )
+                _repair_mineru_table_cells(
+                    pdf_bytes=pdf_bytes,
+                    middle_json=middle_json,
                 )
                 pdf_info = middle_json["pdf_info"]
 
@@ -462,6 +491,10 @@ def do_parse_md_only(
                     model_list=model_list,
                     image_writer=image_writer,
                 )
+                _repair_mineru_table_cells(
+                    pdf_bytes=pdf_bytes,
+                    middle_json=middle_json,
+                )
                 pdf_info = middle_json["pdf_info"]
 
                 _write_md_only(
@@ -512,7 +545,7 @@ def parse_doc_md_only(
     **kwargs
 ):
     try:
-        backend = _resolve_windows_hybrid_backend(backend)
+        backend = resolve_mineru_backend(backend)
         kwargs = _apply_default_lmdeploy_kwargs(backend, kwargs)
         _apply_default_mineru_runtime_env(backend)
         file_name_list = []

@@ -5,7 +5,7 @@
 覆盖:
   - CNAS 检索系统异常 → ERROR
   - 地址检索系统异常 → ERROR
-  - 校准地点缺失    → REVIEW / source_field_gap
+  - 校准地点缺失    → FAIL / source_field_gap
   - 正常匹配        → PASS
   - 诊断码和降级标记 → 报告中可见
 """
@@ -137,8 +137,8 @@ def test_location_address_system_error_shows_error(tmp_path, monkeypatch):
 
 # ── 校准地点缺失 ─────────────────────────────────────────
 
-def test_location_empty_location_shows_review(tmp_path, monkeypatch):
-    """校准地点为空 → REVIEW / source_field_gap。"""
+def test_location_empty_location_shows_fail(tmp_path, monkeypatch):
+    """校准地点为空 → FAIL / source_field_gap。"""
     json_path = _make_json(tmp_path, {
         "仪器名称": "测试仪器",
         "校准依据": ["JJG 1234-2020"],
@@ -147,8 +147,8 @@ def test_location_empty_location_shows_review(tmp_path, monkeypatch):
     _patch_services(monkeypatch)
 
     report = location_module.check_location(json_path)
-    assert "REVIEW" in report or "待审" in report
-    assert "自动判断" in report or "缺失" in report
+    assert "FAIL" in report or "不通过" in report
+    assert "source_field_gap" in report or "缺失" in report
 
 
 # ── 正常地址命中 ─────────────────────────────────────────

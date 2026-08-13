@@ -2954,25 +2954,134 @@ def _looks_like_channel_value(value: str) -> bool:
     )
 
 
-def _find_inheritable_group_columns(headers: list[str]) -> dict[int, str]:
-    """Locate grouping dimensions whose visual merged cells may be emitted as blanks.
+_GROUP_DIMENSION_HEADER_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("channel", ("通道", "channel")),
+    ("wavelength", ("波长", "wavelength")),
+    ("range", ("量程", "档位", "range")),
+    ("frequency", ("频率", "frequency")),
+    ("port", ("端口", "port")),
+    ("mode", ("模式", "mode")),
+    ("band", ("频段", "band")),
+    ("point", ("点位", "校准点", "test point", "point")),
+    ("gate_time", ("取样时间", "采样时间", "闸门时间", "sample time", "sampling time", "gate time")),
+    ("satellite", ("卫星", "satellite")),
+    ("load", ("负载", "load")),
+    ("waveform", ("波形", "waveform")),
+    ("setting", ("设定值", "设置值", "setting", "set level", "power setting")),
+)
 
-    Channel is always safe to inherit within one table. Frequency is inherited only
-    for channel-based tables, where a single frequency commonly spans multiple
-    channel/nominal-value rows.
+
+def _header_contains_group_alias(header_text: str, alias: str) -> bool:
+    text = _clean_header_text(header_text).lower()
+    alias_text = str(alias or "").strip().lower()
+    if not text or not alias_text:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", alias_text):
+        return alias_text in text
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(alias_text)}(?![a-z0-9])", text))
+
+
+def _group_dimension_kind(header: str) -> str:
+    for dimension_kind, aliases in _GROUP_DIMENSION_HEADER_ALIASES:
+        if any(_header_contains_group_alias(header, alias) for alias in aliases):
+            return dimension_kind
+    if re.fullmatch(r"列\d+(?:\s*\[\d+\])?", _clean_header_text(header)):
+        return "anonymous"
+    return ""
+
+
+def _looks_like_anonymous_group_value(value: str) -> bool:
+    text = _normalize_value_text(value)
+    if not text or (text.startswith("(") and text.endswith(")")):
+        return False
+    lowered = text.lower()
+    if lowered in {"p", "f", "pass", "fail", "n/a", "ref.", "ref", "---", "--", "-", "/"}:
+        return False
+    return bool(re.search(r"[a-z\u4e00-\u9fff]", lowered))
+
+
+def _looks_like_group_dimension_value(value: str, dimension_kind: str) -> bool:
+    text = _normalize_value_text(value)
+    if not text or (text.startswith("(") and text.endswith(")")):
+        return False
+    if text.lower() in {"p", "f", "pass", "fail", "n/a", "ref.", "ref", "---", "--", "-", "/"}:
+        return False
+    if dimension_kind == "channel":
+        return _looks_like_channel_value(text)
+    if dimension_kind == "anonymous":
+        return _looks_like_anonymous_group_value(text)
+    return True
+
+
+def _row_has_group_payload(row: list[str], group_column_index: int) -> bool:
+    return any(
+        column_index != group_column_index
+        and re.search(r"\d", _normalize_value_text(cell))
+        for column_index, cell in enumerate(row)
+    )
+
+
+def _column_has_grouping_pattern(
+    column_index: int,
+    dimension_kind: str,
+    source_rows: list[list[str]],
+    headers: list[str],
+) -> bool:
+    """Return whether a column contains an anchor followed by carried blank rows."""
+    has_anchor = False
+    has_carried_blank = False
+    distinct_anchors: set[str] = set()
+    current_anchor = ""
+    anchors_with_blanks: set[str] = set()
+    for row in source_rows:
+        if _classify_table_row(row, headers) != "data":
+            continue
+        value = _normalize_value_text(row[column_index]) if column_index < len(row) else ""
+        if value and _looks_like_group_dimension_value(value, dimension_kind):
+            has_anchor = True
+            current_anchor = value.casefold()
+            distinct_anchors.add(current_anchor)
+            continue
+        if not value and has_anchor and _row_has_group_payload(row, column_index):
+            has_carried_blank = True
+            if current_anchor:
+                anchors_with_blanks.add(current_anchor)
+
+    if dimension_kind == "anonymous":
+        # An unnamed source column is only treated as a grouping dimension when
+        # at least two textual group labels prove that it is not a result column.
+        return has_carried_blank and len(distinct_anchors) >= 2 and len(anchors_with_blanks) >= 2
+    return has_carried_blank
+
+
+def _find_inheritable_group_columns(
+    headers: list[str],
+    source_rows: Optional[list[list[str]]] = None,
+) -> dict[int, str]:
+    """Locate visual grouping dimensions whose merged cells became blank.
+
+    Explicit dimension headers are eligible only when table data proves an
+    anchor-then-blank grouping pattern. Channel remains eligible unconditionally
+    because it also participates in the MinerU channel/frequency colspan repair.
+    A leading anonymous column requires at least two distinct textual anchors.
     """
-    channel_columns: list[int] = []
-    frequency_columns: list[int] = []
-    for index, header in enumerate(headers):
-        text = _clean_header_text(header).lower()
-        if "通道" in text or "channel" in text:
-            channel_columns.append(index)
-        elif "频率" in text or "frequency" in text:
-            frequency_columns.append(index)
-
-    columns = {index: "channel" for index in channel_columns}
-    if channel_columns:
-        columns.update({index: "frequency" for index in frequency_columns})
+    rows = source_rows or []
+    semantic_columns = {
+        index: dimension_kind
+        for index, header in enumerate(headers)
+        if (dimension_kind := _group_dimension_kind(header))
+    }
+    has_channel = any(kind == "channel" for kind in semantic_columns.values())
+    columns: dict[int, str] = {}
+    for index, dimension_kind in semantic_columns.items():
+        if dimension_kind == "channel":
+            columns[index] = dimension_kind
+            continue
+        if dimension_kind == "frequency" and has_channel:
+            columns[index] = dimension_kind
+            continue
+        if rows and _column_has_grouping_pattern(index, dimension_kind, rows, headers):
+            columns[index] = dimension_kind
     return columns
 
 
@@ -3025,7 +3134,7 @@ def _carry_grouped_dimension_cells(
 
         current_value = _normalize_value_text(row[column_index])
         if current_value:
-            if dimension_kind == "channel" and not _looks_like_channel_value(current_value):
+            if not _looks_like_group_dimension_value(current_value, dimension_kind):
                 continue
             previous_values[column_index] = current_value
             continue
@@ -4446,8 +4555,9 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     if not headers:
         headers = [f"列{i+1}" for i in range(len(table_data[0]))] if table_data else []
 
+    source_rows = [list(source_row) for source_row in table_data[data_start_idx:]]
     prev_satellite = None
-    group_columns = _find_inheritable_group_columns(headers)
+    group_columns = _find_inheritable_group_columns(headers, source_rows)
     previous_group_values: dict[int, str] = {}
     current_units = []
     for header in headers:
@@ -4461,7 +4571,6 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     # Pre-scan only the initial unit-less group and attach a following unit row
     # to the immediately preceding data row.  Once a unit group is established,
     # subsequent unit rows continue to apply forward (the usual table layout).
-    source_rows = [list(source_row) for source_row in table_data[data_start_idx:]]
     retroactive_unit_rows: set[int] = set()
     lookahead_units = list(current_units)
     for relative_index, source_row in enumerate(source_rows):
@@ -4495,21 +4604,6 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             if column_index < len(lookahead_units) and unit:
                 lookahead_units[column_index] = unit
 
-    # 功率线性度表经常以合并单元格或空单元格表示“与上一行频率相同”。
-    # 这里只对明确的功率线性度分组补全频率条件，避免把通用表格中的空白
-    # 误当作可继承数据。
-    project_title_lower = str(project_title or "").lower()
-    power_linearity_frequency_columns = (
-        [
-            index
-            for index, header in enumerate(headers)
-            if "frequency" in str(header or "").lower() or "频率" in str(header or "")
-        ]
-        if "power linearity" in project_title_lower or "功率线性度" in project_title_lower
-        else []
-    )
-    previous_power_linearity_conditions: dict[int, str] = {}
-
     for relative_index, source_row in enumerate(source_rows):
         row = list(source_row)
         row_kind = _classify_table_row(row, headers)
@@ -4534,15 +4628,6 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 if new_unit:
                     current_units[i] = new_unit
             continue
-
-        if power_linearity_frequency_columns:
-            row = list(row)
-            for index in power_linearity_frequency_columns:
-                value = _normalize_value_text(row[index]) if index < len(row) else ""
-                if value:
-                    previous_power_linearity_conditions[index] = value
-                elif index in previous_power_linearity_conditions:
-                    row[index] = previous_power_linearity_conditions[index]
 
         if headers and "卫星" in headers[0]:
             current_satellite = row[0].strip() if row else None

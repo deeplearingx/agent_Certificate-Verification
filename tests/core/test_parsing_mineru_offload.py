@@ -12,6 +12,11 @@ from langchain_app.services.parsing import (
     pdf_to_md_first_step,
 )
 from langchain_app.utils import AppConfig
+from langchain_app.utils.runtime_cache import resolve_mineru_backend
+
+
+def _hybrid_backend() -> str:
+    return resolve_mineru_backend("hybrid-auto-engine")
 
 
 def _build_config(tmp_path: Path) -> AppConfig:
@@ -74,6 +79,7 @@ def test_pdf_to_md_first_step_uses_hybrid_pytorch_without_forwarding_offload_fol
     seen: dict[str, str] = {}
 
     def fake_parse_doc_md_only(*, path_list, output_dir, lang, backend, method, **kwargs):
+        seen["backend"] = backend
         seen["output_dir"] = output_dir
         seen["offload_folder"] = str(kwargs.get("offload_folder") or "")
         seen["lmdeploy_backend"] = str(kwargs.get("lmdeploy_backend") or "")
@@ -93,12 +99,48 @@ def test_pdf_to_md_first_step_uses_hybrid_pytorch_without_forwarding_offload_fol
 
     assert md_path == config.local_md_dir / "sample.md"
     assert md_path.read_text(encoding="utf-8") == "# parsed"
+    assert seen["backend"] == _hybrid_backend()
     assert seen["offload_folder"] == ""
     assert seen["lmdeploy_backend"] == "pytorch"
     assert seen["hybrid_batch_ratio"] == "1"
     assert seen["processing_window_size"] == "16"
     assert seen["model_source"] == "modelscope"
     assert seen["cuda_alloc_conf"] == "expandable_segments:True"
+    cache_meta = json.loads((config.local_md_dir / "sample.md.meta.json").read_text(encoding="utf-8"))
+    assert cache_meta["parser_config"]["backend"] == _hybrid_backend()
+
+
+def test_pdf_to_md_text_fallback_records_actual_backend_and_retries_mineru(tmp_path, monkeypatch):
+    config = _build_config(tmp_path)
+    config.local_md_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4")
+    calls: list[str] = []
+
+    def fake_parse_doc_md_only(*, backend, **_kwargs):
+        calls.append(backend)
+        raise RuntimeError("MinerU unavailable")
+
+    def fake_text_fallback(_pdf_path: Path, dst_md_path: Path) -> Path:
+        dst_md_path.write_text("<!-- PDF_PARSE_FALLBACK: pymupdf-text -->\n", encoding="utf-8")
+        return dst_md_path
+
+    monkeypatch.setitem(
+        sys.modules,
+        "pdf_md",
+        types.SimpleNamespace(parse_doc_md_only=fake_parse_doc_md_only),
+    )
+    monkeypatch.setattr(
+        "langchain_app.services.parsing._write_pymupdf_text_fallback",
+        fake_text_fallback,
+    )
+
+    assert pdf_to_md_first_step(pdf_path, config) == config.local_md_dir / "sample.md"
+    cache_meta = json.loads((config.local_md_dir / "sample.md.meta.json").read_text(encoding="utf-8"))
+    assert cache_meta["parser_config"]["backend"] == "pymupdf-text"
+
+    assert pdf_to_md_first_step(pdf_path, config) == config.local_md_dir / "sample.md"
+    assert calls == [_hybrid_backend(), _hybrid_backend()]
 
 
 def test_pdf_to_md_first_step_keeps_optional_mineru_debug_artifacts(
@@ -313,7 +355,7 @@ def test_pdf_to_md_first_step_keeps_hybrid_error_by_default_when_offload_runtime
 
     def fake_parse_doc_md_only(*, path_list, output_dir, lang, backend, method, **kwargs):
         seen.append((backend, method, str(kwargs.get("lmdeploy_backend") or "")))
-        if backend == "hybrid-auto-engine":
+        if backend == _hybrid_backend():
             raise ValueError(
                 "At least one of the model submodule will be offloaded to disk, please pass along an `offload_folder`."
             )
@@ -326,7 +368,7 @@ def test_pdf_to_md_first_step_keeps_hybrid_error_by_default_when_offload_runtime
     md_path = pdf_to_md_first_step(pdf_path, config)
 
     assert md_path is None
-    assert seen == [("hybrid-auto-engine", "auto", "pytorch")]
+    assert seen == [(_hybrid_backend(), "auto", "pytorch")]
 
 
 def test_pdf_to_md_first_step_retries_pipeline_only_when_explicitly_enabled(tmp_path, monkeypatch):
@@ -339,7 +381,7 @@ def test_pdf_to_md_first_step_retries_pipeline_only_when_explicitly_enabled(tmp_
 
     def fake_parse_doc_md_only(*, path_list, output_dir, lang, backend, method, **kwargs):
         seen.append((backend, method, str(kwargs.get("lmdeploy_backend") or "")))
-        if backend == "hybrid-auto-engine":
+        if backend == _hybrid_backend():
             raise ValueError(
                 "At least one of the model submodule will be offloaded to disk, please pass along an `offload_folder`."
             )
@@ -359,9 +401,11 @@ def test_pdf_to_md_first_step_retries_pipeline_only_when_explicitly_enabled(tmp_
     assert md_path == config.local_md_dir / "sample.md"
     assert md_path.read_text(encoding="utf-8") == "# parsed via pipeline"
     assert seen == [
-        ("hybrid-auto-engine", "auto", "pytorch"),
+        (_hybrid_backend(), "auto", "pytorch"),
         ("pipeline", "auto", ""),
     ]
+    cache_meta = json.loads((config.local_md_dir / "sample.md.meta.json").read_text(encoding="utf-8"))
+    assert cache_meta["parser_config"]["backend"] == "pipeline"
 
 
 def test_pdf_to_md_first_step_retries_pipeline_on_cuda_oom_without_extra_flag(tmp_path, monkeypatch):
@@ -374,7 +418,7 @@ def test_pdf_to_md_first_step_retries_pipeline_on_cuda_oom_without_extra_flag(tm
 
     def fake_parse_doc_md_only(*, path_list, output_dir, lang, backend, method, **kwargs):
         seen.append((backend, method, str(kwargs.get("lmdeploy_backend") or "")))
-        if backend == "hybrid-auto-engine":
+        if backend == _hybrid_backend():
             raise RuntimeError("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 20.00 MiB")
         md_path = Path(output_dir) / "sample.md"
         md_path.write_text("# parsed via pipeline after oom", encoding="utf-8")
@@ -391,7 +435,7 @@ def test_pdf_to_md_first_step_retries_pipeline_on_cuda_oom_without_extra_flag(tm
     assert md_path == config.local_md_dir / "sample.md"
     assert md_path.read_text(encoding="utf-8") == "# parsed via pipeline after oom"
     assert seen == [
-        ("hybrid-auto-engine", "auto", "pytorch"),
+        (_hybrid_backend(), "auto", "pytorch"),
         ("pipeline", "auto", ""),
     ]
 
@@ -504,7 +548,7 @@ def test_pdf_to_md_first_step_retries_pipeline_on_windows_pagefile_error(tmp_pat
 
     def fake_parse_doc_md_only(*, path_list, output_dir, lang, backend, method, **kwargs):
         seen.append((backend, method, str(kwargs.get("lmdeploy_backend") or "")))
-        if backend == "hybrid-auto-engine":
+        if backend == _hybrid_backend():
             raise OSError("页面文件太小，无法完成操作。 (os error 1455)")
         md_path = Path(output_dir) / "sample.md"
         md_path.write_text("# parsed via pipeline after pagefile", encoding="utf-8")
@@ -521,7 +565,7 @@ def test_pdf_to_md_first_step_retries_pipeline_on_windows_pagefile_error(tmp_pat
     assert md_path == config.local_md_dir / "sample.md"
     assert md_path.read_text(encoding="utf-8") == "# parsed via pipeline after pagefile"
     assert seen == [
-        ("hybrid-auto-engine", "auto", "pytorch"),
+        (_hybrid_backend(), "auto", "pytorch"),
         ("pipeline", "auto", ""),
     ]
 
@@ -554,10 +598,10 @@ def test_pdf_to_md_first_step_retries_hybrid_page_by_page_after_internal_engine_
     assert md_path == config.local_md_dir / "sample.md"
     assert md_path.read_text(encoding="utf-8") == "# page 1\n\n# page 2\n\n# page 3"
     assert calls == [
-        ("hybrid-auto-engine", None, None),
-        ("hybrid-auto-engine", 0, 0),
-        ("hybrid-auto-engine", 1, 1),
-        ("hybrid-auto-engine", 2, 2),
+        (_hybrid_backend(), None, None),
+        (_hybrid_backend(), 0, 0),
+        (_hybrid_backend(), 1, 1),
+        (_hybrid_backend(), 2, 2),
     ]
 
 
@@ -584,7 +628,7 @@ def test_pdf_to_md_first_step_does_not_retry_pages_for_generic_warnings(tmp_path
 
     assert md_path == config.local_md_dir / "sample.md"
     assert md_path.read_text(encoding="utf-8") == "# parsed once"
-    assert calls == [("hybrid-auto-engine", None, None)]
+    assert calls == [(_hybrid_backend(), None, None)]
 
 
 def test_pdf_to_md_first_step_rejects_output_when_page_retry_still_has_internal_engine_error(tmp_path, monkeypatch):

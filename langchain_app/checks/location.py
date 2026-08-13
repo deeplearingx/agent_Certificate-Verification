@@ -371,8 +371,8 @@ def verify_calibration_location(
     loc = (location_text or "").strip()
     if not loc:
         return {
-            "status": "REVIEW",
-            "reason": "REVIEW/source_field_gap: 校准地点字段为空/缺失，无法自动判断校准地点是否匹配，需人工核实",
+            "status": "FAIL",
+            "reason": "FAIL/source_field_gap: 校准地点字段为空/缺失，不满足证书基础字段完整性要求",
             "diagnostic_code": "source_field_gap",
             "has_star": has_star,
             "matched_db": False,
@@ -486,7 +486,7 @@ def verify_calibration_location(
         if ok:
             return {
                 "status": "PASS",
-                "reason": f"仪器带*：地点命中地址库（best_dist={best_dist}) 或包含库内地址",
+                "reason": "仪器带*：地点命中地址库或包含库内授权地址",
                 "has_star": True,
                 "matched_db": True,
                 "contains_hit": contains_hit,
@@ -564,7 +564,7 @@ def verify_calibration_location(
     if ok:
         return {
             "status": "PASS",
-            "reason": f"仪器不带*：地点命中地址库（best_dist={best_dist}) 或包含库内地址",
+            "reason": "仪器不带*：地点命中地址库或包含库内授权地址",
             "has_star": False,
             "matched_db": True,
             "contains_hit": contains_hit,
@@ -591,6 +591,15 @@ def verify_calibration_location(
         "specificity_detail": None,
         "db_hits": hits,
     }
+
+
+def _location_region_notice(location_text: str) -> str:
+    loc = str(location_text or "").strip()
+    if not loc:
+        return "> **地域提示：** 校准地点为空，无法判断是否位于广州市。"
+    if "广州市" in loc or loc.startswith("广州"):
+        return "> **地域提示：** 该校准地点位于广州市。"
+    return "> **地域提示：** 该校准地点不在广州市，请用户关注。"
 
 
 # ========== JSON 解析 ==========
@@ -770,6 +779,8 @@ def check_location(
     report_header = "## [完成] 校准地点核验报告"
     if loc_res['status'] == 'ERROR':
         report_header = "## [异常] 校准地点核验报告"
+    elif loc_res['status'] == 'FAIL':
+        report_header = "## [不通过] 校准地点核验报告"
     elif loc_res['status'] == 'REVIEW':
         report_header = "## [待审] 校准地点核验报告"
     report = VerificationReport()
@@ -777,6 +788,7 @@ def check_location(
     report.add_section(f"- JSON: {Path(json_file).name}")
     report.add_section(f"- 仪器(证书): {instrument_in_json}")
     report.add_section(f"- 校准地点(证书): {location_text}")
+    report.add_section(_location_region_notice(location_text))
     report.add_section(f"- 是否带*(来自CNAS库): {has_star}")
     if all_cnas_marks:
         marks_str = "; ".join(
@@ -792,9 +804,8 @@ def check_location(
     for bd in basis_details:
         code = bd.get("_diagnostic_code", "N/A")
         fb = bd.get("_fallback_used", False)
-        db = bd.get("_db_dir", "N/A")
         col = bd.get("_collection", "N/A")
-        cnas_diag_info.add(f"诊断码={code}, 降级={fb}, 来源={col} @ {db}")
+        cnas_diag_info.add(f"诊断码={code}, 降级={fb}, 来源={col}")
     for info in cnas_diag_info:
         report.add_section(f"> CNAS 检索: {info}")
     report.add_section("")
@@ -802,34 +813,23 @@ def check_location(
     # Phase 5: 地址检索追溯信息
     report.add_section(f"> 地址检索: 诊断码={addr_diag.get('_diagnostic_code', 'N/A')} | "
                        f"降级={addr_diag.get('_fallback_used', False)} | "
-                       f"来源={addr_diag.get('_collection', 'N/A')} @ {addr_diag.get('_db_dir', 'N/A')}")
+                       f"来源={addr_diag.get('_collection', 'N/A')}")
     report.add_section("")
 
     report.add_section("### 结论")
     report.add_section(f"- 判定: **{loc_res['status']}**")
     report.add_section(f"- 说明: {loc_res['reason']}")
 
-    # ERROR 状态不显示后续明细字段
+    # ERROR 状态不显示后续明细字段；正式报告只展示业务结论，不展示向量候选和距离。
     if loc_res['status'] != 'ERROR':
-        report.add_section(f"- matched_db: {loc_res.get('matched_db')}")
-        report.add_section(f"- contains_hit: {loc_res.get('contains_hit')} | contains_addr: {loc_res.get('contains_addr')}")
-        report.add_section(f"- best_dist: {loc_res.get('best_dist')} | threshold: {loc_res.get('threshold')}")
-        report.add_section(f"- 具体性判定来源: {loc_res.get('specificity_source', 'N/A')}")
+        matched_text = "是" if loc_res.get("matched_db") else "否"
+        report.add_section(f"- 地址库匹配: **{matched_text}**")
+        report.add_section(f"- 地点描述具体性: **{loc_res.get('specificity', 'N/A')}**")
         if loc_res.get("specificity_source") == "llm":
             detail = loc_res.get("specificity_detail") or {}
             report.add_section(
-                f"- LLM判定: is_specific={detail.get('is_specific')} | "
-                f"signals={detail.get('signals')} | reason={detail.get('reason')}"
+                f"- 具体性说明: {detail.get('reason') or '由语义判断辅助确认'}"
             )
-
-        report.add_section("")
-        report.add_section("### 地址库 Top 命中")
-        report.add_section("| Top | distance | 序号 | 专业室 | 校准地址 |")
-        report.add_section("| --- | --- | --- | --- | --- |")
-        for i, h in enumerate(loc_res.get("db_hits", [])[:5], 1):
-            dist = h.get("distance")
-            dist_str = f"{dist:.4f}" if isinstance(dist, (int, float)) else "N/A"
-            report.add_section(f"| {i} | {dist_str} | {h.get('序号','')} | {h.get('专业室','')} | {h.get('校准地址','')} |")
 
     return report.render()
 

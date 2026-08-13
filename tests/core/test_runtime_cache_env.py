@@ -142,3 +142,17 @@ def test_pdf_to_md_first_step_uses_windows_ai_cache_mineru_tmp_dir(tmp_path, mon
 
     assert md_path == config.local_md_dir / "sample.md"
     assert Path(seen["output_dir"]).parent == root / "mineru_output"
+
+
+def test_resolve_mineru_backend_uses_effective_windows_backend(monkeypatch):
+    from langchain_app.utils import runtime_cache
+
+    monkeypatch.setattr(runtime_cache.sys, "platform", "win32")
+    monkeypatch.delenv("MINERU_WINDOWS_HYBRID_BACKEND", raising=False)
+    assert runtime_cache.resolve_mineru_backend("hybrid-auto-engine") == "hybrid-transformers"
+
+    monkeypatch.setenv("MINERU_WINDOWS_HYBRID_BACKEND", "hybrid-auto-engine")
+    assert runtime_cache.resolve_mineru_backend("hybrid-auto-engine") == "hybrid-auto-engine"
+
+    monkeypatch.setattr(runtime_cache.sys, "platform", "linux")
+    assert runtime_cache.resolve_mineru_backend("hybrid-auto-engine") == "hybrid-auto-engine"
