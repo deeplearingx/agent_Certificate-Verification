@@ -43,7 +43,37 @@ def resolve_parameter_rule_context(
         )
     ) if pdf_category else ()
     if category_matches:
-        matches = category_matches
+        # ``pdf/通用计数器`` is a historical aggregate directory: it contains
+        # copied function-generator, frequency-meter, and oscilloscope PDFs in
+        # addition to genuine counter certificates.  In that one ambiguous
+        # category, an explicit instrument alias or criterion must win over the
+        # directory name; otherwise the counter semantic whitelist can route a
+        # GJB 7691 oscilloscope row into the wrong family before the optional
+        # table adapter even gets a chance to guard it.
+        normalized_category = str(pdf_category or "").replace(" ", "").lower()
+        if normalized_category == "通用计数器":
+            explicit_matches = tuple(
+                match_profiles(
+                    instrument_name=instrument_name,
+                    criterion=criterion,
+                    pdf_category="",
+                    include_generic=False,
+                )
+            )
+            criterion_matches = tuple(
+                match_profiles(
+                    instrument_name="",
+                    criterion=criterion,
+                    pdf_category="",
+                    include_generic=False,
+                )
+            )
+            # A known criterion is a stronger discriminator than a broad
+            # instrument alias such as “信号发生器”, which can match both the
+            # RF-signal-source and function-generator profiles.
+            matches = criterion_matches or explicit_matches or category_matches
+        else:
+            matches = category_matches
     else:
         matches = tuple(
             match_profiles(
@@ -69,4 +99,3 @@ def resolve_parameter_rule_context(
         rule_set=rule_set,
         profile_matches=matches,
     )
-

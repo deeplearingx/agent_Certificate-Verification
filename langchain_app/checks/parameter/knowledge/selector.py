@@ -289,6 +289,19 @@ def _extract_axis_interval(axis_family: Optional[str], text: str) -> Optional[Tu
         if lower is None or upper is None:
             return None
         return (min(lower, upper), max(lower, upper))
+    if axis_family in {"vertical_scale", "calibration_level"}:
+        normalized = re.sub(r"\s*/\s*(?:div|division)\b", "", text, flags=re.IGNORECASE)
+        parsed = _parse_range_to_base_units(normalized, "voltage")
+        if parsed is None:
+            return None
+        lower, upper = parsed
+        if lower is None or upper is None:
+            return None
+        return (min(lower, upper), max(lower, upper))
+    if axis_family == "nominal_impedance":
+        # Nominal impedance is normally a single point rather than an
+        # interval; the candidate range is handled by the axis score.
+        return None
     return None
 
 
@@ -658,6 +671,7 @@ def normalize_cert_point(
                 ),
             )
 
+    contract_condition_axis = _coerce_text(contract.get("condition_axis"))
     axis_family: Optional[str] = None
     axis_value: Optional[float] = None
     if is_relative_frequency_offset:
@@ -687,6 +701,16 @@ def normalize_cert_point(
     elif param_semantic.condition_axis == "frequency_band" or (param_semantic.primary_quantity == "frequency" and freq_axis is not None):
         axis_family = "frequency_band"
         axis_value = freq_axis
+    elif (
+        param_semantic.condition_axis in {"vertical_scale", "calibration_level", "nominal_impedance"}
+        or contract_condition_axis in {"vertical_scale", "calibration_level", "nominal_impedance"}
+    ):
+        axis_family = (
+            param_semantic.condition_axis
+            if param_semantic.condition_axis in {"vertical_scale", "calibration_level", "nominal_impedance"}
+            else contract_condition_axis
+        )
+        axis_value, _ = parse_value_with_unit(contract_condition_value or point_value, keep_sign=True)
     elif section_group == "timing" and time_axis is not None:
         axis_family = "period_band"
         axis_value = time_axis
@@ -766,6 +790,32 @@ def _normalize_candidate_band(capability: KbCapability) -> Tuple[str, Optional[f
     source = capability.source or {}
     texts = _candidate_texts(source)
 
+    def _strip_division_suffix(text: str) -> str:
+        # GJB 7691 writes vertical/time scales as ``mV/div`` and ``ns/div``;
+        # the numeric range parser intentionally handles the engineering unit
+        # but not the display suffix.
+        return re.sub(r"\s*/\s*(?:div|division)\b", "", text, flags=re.IGNORECASE)
+
+    def _parse_impedance_range(text: str) -> Optional[Tuple[float, float]]:
+        # Impedance ranges occur as ``(40~90)Ω`` or ``800kΩ~1.2MΩ``.  Reuse
+        # the project's unit parser for the numeric conversion while allowing
+        # the common-unit suffix to appear only once at the end of a range.
+        match = re.search(
+            r"([-+]?\d+(?:\.\d+)?)\s*([kKmM]?\s*(?:Ω|Ω|ohm))?\s*[~～]\s*"
+            r"([-+]?\d+(?:\.\d+)?)\s*([kKmM]?\s*(?:Ω|Ω|ohm))?",
+            text,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            return None
+        lower_unit = (match.group(2) or match.group(4) or "Ω").replace(" ", "")
+        upper_unit = (match.group(4) or match.group(2) or "Ω").replace(" ", "")
+        lower, _ = parse_value_with_unit(f"{match.group(1)} {lower_unit}", keep_sign=True)
+        upper, _ = parse_value_with_unit(f"{match.group(3)} {upper_unit}", keep_sign=True)
+        if lower is None or upper is None:
+            return None
+        return min(float(lower), float(upper)), max(float(lower), float(upper))
+
     if capability.capability_target == "reference_oscillator":
         points: List[float] = []
         for text in texts:
@@ -831,7 +881,7 @@ def _normalize_candidate_band(capability: KbCapability) -> Tuple[str, Optional[f
 
     if capability.condition_axis == "period_band":
         for text in texts:
-            parsed = _parse_range_to_base_units(text, "time")
+            parsed = _parse_range_to_base_units(_strip_division_suffix(text), "time")
             if parsed is not None:
                 lower, upper = parsed
                 if lower is not None and upper is not None:
@@ -839,6 +889,27 @@ def _normalize_candidate_band(capability: KbCapability) -> Tuple[str, Optional[f
             single, _ = parse_value_with_unit(text, keep_sign=True)
             if single is not None and re.search(r"(?:ps|ns|us|µs|μs|ms|h|s)", text, flags=re.IGNORECASE):
                 return "range", single, single, tuple()
+
+    if capability.condition_axis in {"vertical_scale", "calibration_level"}:
+        for text in texts:
+            parsed = _parse_range_to_base_units(_strip_division_suffix(text), "voltage")
+            if parsed is not None:
+                lower, upper = parsed
+                if lower is not None and upper is not None:
+                    return "range", min(lower, upper), max(lower, upper), tuple()
+            single, _ = parse_value_with_unit(_strip_division_suffix(text), keep_sign=True)
+            if single is not None and re.search(r"(?:V|mV|µV|μV|kV)", text, flags=re.IGNORECASE):
+                return "range", float(single), float(single), tuple()
+
+    if capability.condition_axis == "nominal_impedance":
+        for text in texts:
+            parsed = _parse_impedance_range(text)
+            if parsed is not None:
+                lower, upper = parsed
+                return "range", lower, upper, tuple()
+            single, _ = parse_value_with_unit(text, keep_sign=True)
+            if single is not None and re.search(r"(?:Ω|Ω|ohm|次)", text, flags=re.IGNORECASE):
+                return "range", float(single), float(single), tuple()
 
     return "none", None, None, tuple()
 
@@ -1012,8 +1083,31 @@ def _measurement_is_in_capability_scope(
     unit_type = _capability_scope_unit_type(candidate)
     if not measure_range or not unit_type or not cert_point.measure_value:
         return None, "capability scope cannot be normalized"
+    measure_range = re.sub(
+        r"\s*/\s*(?:div|division)\b",
+        "",
+        measure_range,
+        flags=re.IGNORECASE,
+    )
     bounds = _parse_range_to_base_units(measure_range, unit_type)
-    measurement = _parse_value_to_base_unit(cert_point.measure_value, unit_type)
+    contract = cert_point.parameter_contract or {}
+    subtype = _coerce_text(cert_point.semantic_subtype)
+    # Oscilloscope CMC ranges are often ranges of the *condition* (V/div,
+    # ns/div, or calibration level), while the certificate's measured result
+    # is a voltage/time value.  Compare the condition axis for those explicit
+    # adapter subtypes; generic capability rows retain the historical result
+    # probe.
+    scope_probe = cert_point.measure_value
+    if subtype in {
+        "oscilloscope_vertical_scale",
+        "oscilloscope_timebase_scale",
+        "oscilloscope_calibration_level",
+    }:
+        scope_probe = _coerce_text(contract.get("condition_value")) or scope_probe
+    measurement = _parse_value_to_base_unit(
+        re.sub(r"\s*/\s*(?:div|division)\b", "", scope_probe, flags=re.IGNORECASE),
+        unit_type,
+    )
     if bounds is None or measurement is None:
         return None, "capability scope cannot be normalized"
     lower, upper = bounds
@@ -1052,6 +1146,15 @@ def _resolve_target_set(cert_point: NormalizedCertPoint, param_semantic: ParamSe
         return ["spectral_purity"]
     if cert_point.semantic_target == "power_accuracy":
         return ["power_accuracy"]
+    if cert_point.semantic_target in {
+        "frequency_bandwidth",
+        "overshoot",
+        "baseline_noise",
+    }:
+        # These are instrument-family targets.  A generic frequency/range
+        # prefilter must not replace them with ``frequency_range`` and thereby
+        # discard the adapter's explicitly typed GJB 7691 capability.
+        return [cert_point.semantic_target]
     if cert_point.semantic_target == "frequency_range":
         title_text = " ".join(
             _coerce_text(value)

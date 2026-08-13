@@ -238,15 +238,50 @@ INSTRUMENT_PARAMETER_ADAPTERS: Tuple[InstrumentParameterAdapter, ...] = (
 def resolve_instrument_parameter_adapter(
     rule_context: Optional[ParameterRuleContext],
     criterion: str = "",
+    instrument: str = "",
 ) -> InstrumentParameterAdapter:
-    """Return the single adapter registered for the resolved profile."""
+    """Return the adapter for a resolved profile without misrouting mixed folders.
+
+    ``pdf/通用计数器`` is a historical aggregate directory and contains copies of
+    oscilloscope and function-generator certificates.  The rule router may still
+    receive the aggregate ``time_frequency.counter`` profile from the directory
+    name, so the adapter resolver also checks the certificate instrument text.
+    This prevents a counter adapter from rewriting a function-generator row just
+    because the copied file came from that aggregate folder.
+    """
 
     if not _branch_adapters_enabled():
         return DEFAULT_PARAMETER_ADAPTER
 
+    instrument_text = str(instrument or "").strip().lower()
+    criterion_text = str(criterion or "").strip().lower()
+
     for adapter in INSTRUMENT_PARAMETER_ADAPTERS:
-        if adapter.matches(rule_context, criterion):
-            return adapter
+        if not adapter.matches(rule_context, criterion):
+            continue
+
+        if adapter.profile_id == "scope_function.oscilloscope":
+            # GJB 7691 is a strong positive signal even when the cover-page
+            # instrument name was damaged by OCR.
+            if instrument_text and not any(
+                token in instrument_text
+                for token in ("示波器", "oscilloscope")
+            ) and "gjb7691" not in re.sub(r"[^a-z0-9]", "", criterion_text):
+                continue
+
+        if adapter.profile_id == "time_frequency.counter":
+            # Do not apply counter repairs to copied function-generator or
+            # oscilloscope certificates in the aggregate 通用计数器 folder.
+            if instrument_text and any(
+                token in instrument_text
+                for token in ("函数", "function generator", "示波器", "oscilloscope")
+            ) and not any(
+                token in instrument_text
+                for token in ("计数器", "频率计", "counter", "frequency meter")
+            ):
+                continue
+
+        return adapter
     return DEFAULT_PARAMETER_ADAPTER
 
 

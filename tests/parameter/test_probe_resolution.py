@@ -72,6 +72,36 @@ def test_resolve_range_probe_value_paths():
     ) == "9 ms"
 
 
+def test_oscilloscope_condition_axis_is_used_for_range_and_u_probe():
+    """GJB 7691 scale CMCs use V/div, not the measured waveform voltage."""
+
+    param = {
+        "__parameter_contract": {
+            "semantic_subtype": "oscilloscope_vertical_scale",
+            "condition_value": "2 mV/div",
+        }
+    }
+    kb = _kb(
+        target="power_accuracy",
+        subtype="oscilloscope_vertical_scale",
+        unit_family="voltage_power",
+        result_quantity="voltage_amplitude",
+    )
+
+    assert _resolve_range_probe_value(
+        kb,
+        "11.93 mV",
+        "-0.07 mV",
+        param=param,
+    ) == "2 mV/div"
+    assert _resolve_uncertainty_probe_value(
+        param,
+        "11.93 mV",
+        "0.06 mV",
+        selected_kb=kb,
+    ) == "2 mV/div"
+
+
 def test_resolvers_run_without_nameerror():
     kb = _kb()
     param = {"项目名称": "频率准确度 frequency accuracy",
