@@ -62,14 +62,15 @@ def _parse_bound_with_measure_unit(
     bound_text: str,
     measure_text: str,
 ) -> Optional[float]:
-    value, _ = parse_value_with_unit(bound_text)
+    value, _ = parse_value_with_unit(bound_text, keep_sign=True)
     if value is None:
         return None
     if not _has_unit_token(bound_text) and _has_unit_token(measure_text):
         unit_match = re.search(r"[A-Za-zΩμ%]+", measure_text)
         if unit_match:
             requalified, _ = parse_value_with_unit(
-                f"{bound_text} {unit_match.group(0)}"
+                f"{bound_text} {unit_match.group(0)}",
+                keep_sign=True,
             )
             if requalified is not None:
                 return requalified
@@ -89,7 +90,10 @@ def verify_one_sided_limit(
             "calc_type": "range",
         }
 
-    measured, _ = parse_value_with_unit(str(measure_text or ""))
+    measured, _ = parse_value_with_unit(
+        str(measure_text or ""),
+        keep_sign=True,
+    )
     bound = _parse_bound_with_measure_unit(
         _strip_bound_operator(spec_text),
         str(measure_text or ""),

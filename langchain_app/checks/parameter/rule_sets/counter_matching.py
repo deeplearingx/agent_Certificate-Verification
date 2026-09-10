@@ -569,11 +569,20 @@ def counter_candidate_is_compatible(param: Mapping[str, Any], selected_kb: Any) 
     contract = _get_parameter_contract(dict(param))
     target = _text(contract.get("semantic_target"))
     candidate_target = _text(getattr(selected_kb, "capability_target", ""))
+    candidate_primary_quantity = _text(
+        getattr(selected_kb, "primary_quantity", "")
+    ).lower()
+    candidate_result_quantity = _text(
+        getattr(selected_kb, "result_quantity", "")
+    ).lower()
+    candidate_semantic_subtype = _text(
+        getattr(selected_kb, "semantic_subtype", "")
+    ).lower()
     candidate_text = " ".join(
         _text(value).lower()
         for value in (
             getattr(selected_kb, "measured", ""),
-            getattr(selected_kb, "semantic_subtype", ""),
+            candidate_semantic_subtype,
             (getattr(selected_kb, "source", {}) or {}).get("measure_range_text", ""),
         )
         if _text(value)
@@ -581,7 +590,9 @@ def counter_candidate_is_compatible(param: Mapping[str, Any], selected_kb: Any) 
 
     if target == "reference_oscillator":
         return candidate_target == "reference_oscillator" and (
-            "relative_frequency_deviation" in candidate_text
+            candidate_primary_quantity == "relative_frequency"
+            or candidate_result_quantity == "relative_frequency"
+            or "relative_frequency_deviation" in candidate_text
             or "相对频率偏差" in candidate_text
             or "relative frequency deviation" in candidate_text
         )

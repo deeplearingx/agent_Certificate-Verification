@@ -70,3 +70,14 @@ def test_structured_scope_mark_is_recognized_by_common_rule():
     }
 
     assert is_cnas_scope_excluded_parameter(param) is True
+
+
+def test_legacy_cached_row_down_triangle_mark_is_still_out_of_scope():
+    """PDF extraction may emit the visually equivalent ``▼`` glyph."""
+    param = {
+        "项目名称": "输入端电压驻波比 ▼",
+        "数据明细": {"U(k=2)": "0.05"},
+        "__normalized_fields": {"cert_u": "0.05"},
+    }
+
+    assert _is_cnas_out_of_scope_row(param) is True

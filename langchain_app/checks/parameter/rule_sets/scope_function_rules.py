@@ -62,13 +62,16 @@ def _has_unit_token(text: str) -> bool:
 
 def _parse_bound_with_measure_unit(bound_text: str, measure_text: str) -> Optional[float]:
     """解析下/上限数值；若限值无单位而指示值带单位，则借指示值单位避免量纲错配。"""
-    value, _ = parse_value_with_unit(bound_text)
+    value, _ = parse_value_with_unit(bound_text, keep_sign=True)
     if value is None:
         return None
     if not _has_unit_token(bound_text) and _has_unit_token(measure_text):
         unit_match = re.search(r"[A-Za-zΩμ%]+", measure_text)
         if unit_match:
-            requalified, _ = parse_value_with_unit(f"{bound_text} {unit_match.group(0)}")
+            requalified, _ = parse_value_with_unit(
+                f"{bound_text} {unit_match.group(0)}",
+                keep_sign=True,
+            )
             if requalified is not None:
                 return requalified
     return value
@@ -84,7 +87,10 @@ def verify_oscilloscope_one_sided(measure_text: str, spec_text: str) -> Dict[str
     if not mode:
         return {"status": "REVIEW", "reason": "非单边限规格，交回通用判定", "calc_type": "range"}
 
-    measured, _ = parse_value_with_unit(str(measure_text or ""))
+    measured, _ = parse_value_with_unit(
+        str(measure_text or ""),
+        keep_sign=True,
+    )
     bound = _parse_bound_with_measure_unit(_strip_bound_operator(spec_text), str(measure_text or ""))
     if measured is None or bound is None:
         return {"status": "REVIEW", "reason": "单边限或指示值无法解析，需人工复核", "calc_type": "range"}

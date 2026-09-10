@@ -439,6 +439,20 @@ def test_parse_table_to_rows_marks_triangle_row_as_out_of_scope():
     assert rows[0]["__parser_meta"]["cnas_scope_mark"] == "▽"
 
 
+def test_parse_table_to_rows_marks_filled_triangle_row_as_out_of_scope():
+    rows = parse_table_to_rows(
+        [
+            ["Nominal", "Reference", "Error", "U (k=2)"],
+            ["(ms)", "(ms)", "(ms)", "(ms)"],
+            ["1 ▼", "1", "0", "0.1"],
+        ],
+        "Time Interval Measurement",
+    )
+
+    assert rows[0]["__cnas_scope"] == "out_of_scope"
+    assert rows[0]["__parser_meta"]["cnas_scope_mark"] == "▽"
+
+
 def test_parse_table_to_rows_records_one_plus_error_convention_for_the_table():
     rows = parse_table_to_rows(
         [

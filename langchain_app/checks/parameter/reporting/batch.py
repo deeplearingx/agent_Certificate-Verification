@@ -44,6 +44,10 @@ from ..rule_sets.reference_oscillator_rules import (
 from ..rule_sets.input_sensitivity_rules import (
     _resolve_input_sensitivity_business_override,
 )
+from ..rule_sets.cnas_scope_rules import (
+    CNAS_SCOPE_EXCLUSION_MARKS,
+    contains_cnas_scope_marker,
+)
 from ..rule_sets.adapters import (
     DEFAULT_PARAMETER_ADAPTER,
     resolve_instrument_parameter_adapter,
@@ -98,7 +102,7 @@ STANDARD_PARAMETER_PARSE_SOURCES = frozenset(
 
 
 def _contains_cnas_scope_marker(value: Any) -> bool:
-    """Return whether a cached row still contains the certificate's ``▽`` mark.
+    """Return whether a cached row still contains a CNAS scope mark.
 
     The parser writes ``__cnas_scope`` for new JSON files.  Older cached JSON
     files may not have that field, but the raw uncertainty/details text still
@@ -107,7 +111,7 @@ def _contains_cnas_scope_marker(value: Any) -> bool:
     out-of-scope point into a false FAIL.
     """
     if isinstance(value, str):
-        return any(mark in value for mark in ("▽", "▼", "∇", "▿"))
+        return contains_cnas_scope_marker(value)
     if isinstance(value, dict):
         return any(_contains_cnas_scope_marker(item) for item in value.values())
     if isinstance(value, (list, tuple, set)):
@@ -122,7 +126,7 @@ def _is_cnas_out_of_scope_row(param: Dict[str, Any]) -> bool:
     if _coerce_text(param.get("__cnas_scope")).lower() == "out_of_scope":
         return True
     parser_meta = _get_parser_meta(param)
-    if _coerce_text(parser_meta.get("cnas_scope_mark")) == "▽":
+    if _coerce_text(parser_meta.get("cnas_scope_mark")) in CNAS_SCOPE_EXCLUSION_MARKS:
         return True
     # Only inspect row-local fields; the document-level parser metadata may
     # contain unrelated notes and must not mark every row as out of scope.

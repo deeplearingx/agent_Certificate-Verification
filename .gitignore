@@ -30,6 +30,9 @@ Thumbs.db
 desktop.ini
 
 # Runtime caches, model weights, and generated artifacts
+.runtime/
+.zcode/
+test_artifacts/
 .hf_cache/
 models/
 vector_db/
