@@ -230,6 +230,53 @@ def test_quality_gate_rejects_decimal_measurement_value_in_channel_column():
     assert "10.0000000" in decision.message
 
 
+def test_quality_gate_rejects_row_that_lost_expected_system_context():
+    payload = _valid_payload()
+    payload["__document_parser_meta"] = {
+        "system_context_schema_version": 1,
+        "system_context_count": 1,
+        "detected_system_contexts": [{"系统名称": "RDSS-S", "系统标识": "RDSS-S"}],
+    }
+    payload["依据参数_中间数据"][0]["__parser_meta"] = {
+        "system_context_expected": True,
+        "system_context_key": "rdss-s",
+    }
+
+    decision = inspect_json_quality(payload)
+
+    assert decision.fresh is False
+    assert decision.code == "QUALITY_SYSTEM_CONTEXT_MISSING"
+
+
+def test_quality_gate_accepts_complete_system_context():
+    payload = _valid_payload()
+    payload["__document_parser_meta"] = {
+        "system_context_schema_version": 1,
+        "system_context_count": 1,
+        "detected_system_contexts": [{"系统名称": "RDSS-S", "系统标识": "RDSS-S"}],
+    }
+    payload["依据参数_中间数据"][0].update(
+        {
+            "系统上下文": {
+                "系统名称": "RDSS-S",
+                "系统标识": "RDSS-S",
+                "子模块": "",
+                "章节号": "",
+                "原始标题": "RDSS-S",
+            },
+            "__parser_meta": {
+                "system_context_expected": True,
+                "system_context_key": "rdss-s",
+            },
+        }
+    )
+
+    decision = inspect_json_quality(payload)
+
+    assert decision.fresh is True
+    assert decision.code == "QUALITY_OK"
+
+
 def test_quality_gate_accepts_ghz_and_dbm_input_sensitivity_units():
     payload = _valid_payload()
     version = parameter_contract_schema_version()

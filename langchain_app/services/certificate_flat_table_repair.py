@@ -30,6 +30,7 @@ class RecoveredPdfTextTable:
     page: int
     source_bbox: tuple[float, float, float, float]
     raw_mark: str = ""
+    source_block_index: int = -1
 
 
 def _line_center(line: list[dict[str, Any]]) -> float:
@@ -132,15 +133,25 @@ def _append_header_parts(headers: list[str], cells: list[str]) -> None:
 def _match_flat_title(
     pdf_title: str,
     flat_blocks: list[tuple[str, str]],
-) -> tuple[str, str] | None:
+    *,
+    minimum_source_index: int = 0,
+) -> tuple[int, tuple[str, str]] | None:
     number = _section_number(pdf_title)
     if not number:
         return None
-    candidates = [block for block in flat_blocks if _section_number(block[0]) == number]
-    candidates = [block for block in candidates if _looks_like_flat_table_content(block[1])]
+    candidates = [
+        (index, block)
+        for index, block in enumerate(flat_blocks)
+        if index >= minimum_source_index
+        and _section_number(block[0]) == number
+        and _looks_like_flat_table_content(block[1])
+    ]
     if len(candidates) == 1:
-        return candidates[0] if _title_similarity(pdf_title, candidates[0][0]) >= 0.45 else None
-    scored = [(_title_similarity(pdf_title, block[0]), block) for block in candidates]
+        return candidates[0] if _title_similarity(pdf_title, candidates[0][1][0]) >= 0.45 else None
+    scored = [
+        (_title_similarity(pdf_title, block[0]), (index, block))
+        for index, block in candidates
+    ]
     best = max(scored, default=(0.0, None), key=lambda item: item[0])
     return best[1] if best[0] >= 0.45 else None
 
@@ -225,6 +236,7 @@ def recover_flat_tables_from_pdf(
     import pdfplumber
 
     recovered: list[RecoveredPdfTextTable] = []
+    next_source_index = 0
     with pdfplumber.open(pdf_path) as document:
         for page_number, page in enumerate(document.pages, start=1):
             lines = _cluster_lines(
@@ -238,9 +250,19 @@ def recover_flat_tables_from_pdf(
                 text = _line_text(line)
                 if not _section_number(text):
                     continue
-                matched = _match_flat_title(text, flat_blocks)
+                matched = _match_flat_title(
+                    text,
+                    flat_blocks,
+                    minimum_source_index=next_source_index,
+                )
                 if matched is None:
                     continue
+                source_block_index, matched_block = matched
+                # PDF pages and Markdown blocks are both document-ordered.
+                # Consume the matched boundary even when its table body later
+                # fails conservative reconstruction; otherwise an identical
+                # title in a later system could be assigned to this old block.
+                next_source_index = source_block_index + 1
                 title_x0 = min(float(word["x0"]) for word in line)
                 if title_x0 > 85:
                     continue
@@ -276,11 +298,12 @@ def recover_flat_tables_from_pdf(
                 raw_mark = next((mark for mark in SCOPE_MARK_VARIANTS if mark in text), "")
                 recovered.append(
                     RecoveredPdfTextTable(
-                        project_title=_clean_title(matched[0], has_scope_mark=bool(raw_mark)),
+                        project_title=_clean_title(matched_block[0], has_scope_mark=bool(raw_mark)),
                         table_data=table_data,
                         page=page_number,
                         source_bbox=title_bbox,
                         raw_mark=raw_mark,
+                        source_block_index=source_block_index,
                     )
                 )
     return recovered

@@ -50,9 +50,52 @@ from langchain_app.services.cnas_scope_mark_repair import (
 @dataclass(frozen=True)
 class DocumentParseContext:
     md_text: str
-    blocks: list[tuple[str, str]]
+    blocks: list["ContextualBlock"]
     meta: dict[str, Any]
     meta_debug: dict[str, Any]
+
+
+SYSTEM_CONTEXT_FIELD = "系统上下文"
+SYSTEM_CONTEXT_SCHEMA_VERSION = 1
+
+
+@dataclass(frozen=True)
+class SystemContext:
+    system_name: str
+    system_identifier: str
+    submodule: str = ""
+    section_number: str = ""
+    raw_heading: str = ""
+    source: str = ""
+    confidence: float = 0.0
+
+    @property
+    def context_key(self) -> str:
+        parts = [self.system_identifier, self.submodule]
+        return "::".join(
+            re.sub(r"\s+", "", str(part or "")).casefold()
+            for part in parts
+            if str(part or "").strip()
+        )
+
+    def to_business_dict(self) -> dict[str, str]:
+        return {
+            "系统名称": self.system_name,
+            "系统标识": self.system_identifier,
+            "子模块": self.submodule,
+            "章节号": self.section_number,
+            "原始标题": self.raw_heading,
+        }
+
+
+@dataclass(frozen=True)
+class ContextualBlock:
+    title: str
+    content: str
+    source_order: int
+    section_number: str = ""
+    system_context: Optional[SystemContext] = None
+    is_system_boundary: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,12 +103,16 @@ class TableArtifact:
     project_title: str
     table_html: str
     table_data: list[list[str]]
+    source_order: int = -1
+    system_context: Optional[SystemContext] = None
 
 
 @dataclass(frozen=True)
 class FlatBlockArtifact:
     project_title: str
     content: str
+    source_order: int = -1
+    system_context: Optional[SystemContext] = None
 
 
 def md_parser_pipeline_signature() -> str:
@@ -2099,7 +2146,15 @@ def extract_cnas_info(text: str, meta: Dict[str, Any]):
     """提取CNAS相关信息（泛用性）"""
     text_scope = _extract_header_cnas_scope(text)
     # CNAS标志检测
-    cnas_pos = [r"\bCNAS\b", r"\bCNAS\s*L\s*\d+\b", r"\bCNASL\s*\d+\b", r"国际互认"]
+    # MinerU/PDF text layers may concatenate the preceding English word with
+    # the accreditation mark (for example ``CALIBRATIONCNAS L13344``).  A
+    # complete laboratory identifier is strong enough evidence without a
+    # leading word boundary; keep the looser bare-CNAS check boundary-based.
+    cnas_pos = [
+        r"CNAS\s*L\s*\d{5,}(?![A-Za-z0-9])",
+        r"\bCNAS\b",
+        r"国际互认",
+    ]
     cnas_neg = [r"非\s*CNAS", r"不\s*受\s*CNAS", r"未\s*获?\s*认可"]
 
     has_cnas = any(re.search(p, text_scope, re.IGNORECASE) for p in cnas_pos)
@@ -2112,8 +2167,7 @@ def extract_cnas_info(text: str, meta: Dict[str, Any]):
 
         # CNAS实验室编号（支持多种格式）
         patterns = [
-            r"\bCNAS\s*L\s*(\d{5,})\b",
-            r"\bCNASL(\d{5,})\b",
+            r"CNAS\s*L\s*(\d{5,})(?![A-Za-z0-9])",
             r"CNAS[L\s]*(\d{5,})"
         ]
         for pattern in patterns:
@@ -2314,12 +2368,25 @@ def split_md_to_blocks(md_text: str) -> list[tuple[str, str]]:
             cur_buf = [line]
         elif num_title_match:
             # Whitespace-only MinerU tables contain rows such as
-            # ``1 30.68 0.20``.  They match the historical numeric-heading
-            # regex, but must stay in the current measurement block.
+            # ``1 30.68 0.20`` or ``81 ≥60 P 2``.  They match the historical
+            # numeric-heading regex, but must stay in the current measurement
+            # block.  Accept comparators and result flags as table tokens;
+            # prose headings still contain at least one non-table word.
             numeric_tail = num_title_match.group(2).strip()
             if re.fullmatch(
-                r"[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?(?:\s+[+\-/\d.()×xXeE]+)*",
+                r"(?:"
+                r"[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?"
+                r"|[<>≤≥]=?\s*[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?"
+                r"|±\s*\d+(?:\.\d+)?"
+                r"|P|F|PASS|FAIL|N/A|/|--|-"
+                r")(?:\s+(?:"
+                r"[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?"
+                r"|[<>≤≥]=?\s*[+\-]?\d+(?:\.\d+)?(?:[eE][+\-]?\d+)?"
+                r"|±\s*\d+(?:\.\d+)?"
+                r"|P|F|PASS|FAIL|N/A|/|--|-"
+                r"))*",
                 numeric_tail,
+                re.IGNORECASE,
             ):
                 cur_buf.append(line)
                 continue
@@ -2330,6 +2397,136 @@ def split_md_to_blocks(md_text: str) -> list[tuple[str, str]]:
             cur_buf.append(line)
     flush()
     return sections
+
+
+_EXPLICIT_SYSTEM_HEADING_RE = re.compile(
+    r"^(?:(?P<section>\d+(?:\.\d+)*)\.?\s+)?"
+    r"(?P<name>.+?(?:系统|\bsystem\b)\s*(?:[（(](?P<variant>[^）)]+)[）)])?)$",
+    re.IGNORECASE,
+)
+_IDENTIFIER_SYSTEM_HEADING_RE = re.compile(
+    r"^[A-Za-z][A-Za-z0-9]*(?:[_-][A-Za-z0-9]+)+$"
+)
+
+
+def _system_context_from_explicit_heading(title: str) -> Optional[SystemContext]:
+    cleaned = _clean_header_text(str(title or "").lstrip("#").strip())
+    match = _EXPLICIT_SYSTEM_HEADING_RE.fullmatch(cleaned)
+    if not match:
+        return None
+
+    system_name = str(match.group("name") or "").strip()
+    name_match = re.fullmatch(
+        r"(?P<identifier>.+?)(?:系统|\bsystem\b)\s*(?:[（(](?P<variant>[^）)]+)[）)])?",
+        system_name,
+        flags=re.IGNORECASE,
+    )
+    if not name_match:
+        return None
+    identifier = str(name_match.group("identifier") or "").strip()
+    if not identifier:
+        return None
+    return SystemContext(
+        system_name=system_name,
+        system_identifier=identifier,
+        submodule=str(name_match.group("variant") or "").strip(),
+        section_number=str(match.group("section") or "").strip(),
+        raw_heading=cleaned,
+        source="explicit_system_heading",
+        confidence=1.0,
+    )
+
+
+def _block_has_parameter_evidence(title: str, content: str) -> bool:
+    title_text = _clean_header_text(title)
+    if not re.match(r"^\d+(?:\.\d+)*\.?\s+\S", title_text):
+        return False
+    if is_skip_block(title_text, content):
+        return False
+    if _match_section_rule(title_text) != "unknown":
+        return True
+    content_text = str(content or "").lower()
+    return "<table" in content_text and any(
+        token in content_text
+        for token in ("nominal", "reference", "error", "limit", "k=2", "标称值", "标准值", "误差")
+    )
+
+
+def _has_identifier_system_evidence(
+    identifier: str,
+    following_blocks: list[tuple[str, str]],
+) -> bool:
+    token_re = re.compile(
+        rf"(?<![A-Za-z0-9_-]){re.escape(identifier)}(?![A-Za-z0-9_-])",
+        re.IGNORECASE,
+    )
+    for title, content in following_blocks[:12]:
+        if _system_context_from_explicit_heading(title) is not None:
+            break
+        combined = f"{title}\n{content}"
+        if token_re.search(combined):
+            return True
+    return False
+
+
+def _annotate_system_contexts(
+    blocks: list[tuple[str, str]],
+) -> list[ContextualBlock]:
+    """Attach deterministic system boundaries before table/flat separation."""
+    annotated: list[ContextualBlock] = []
+    active_system: Optional[SystemContext] = None
+    seen_parameter_section = False
+
+    for index, (title, content) in enumerate(blocks):
+        # ``split_md_to_blocks`` keeps the leading Markdown ``#`` in block
+        # content but removes it from the title.  Compare their semantic text,
+        # otherwise genuine ``# BDS...系统`` boundaries are missed.
+        heading_only = _clean_header_text(str(title or "").lstrip("#")) == _clean_header_text(
+            str(content or "").lstrip("#")
+        )
+        boundary = _system_context_from_explicit_heading(title) if heading_only else None
+
+        if boundary is None and heading_only and seen_parameter_section:
+            candidate = _clean_header_text(str(title or "").lstrip("#").strip())
+            if (
+                _IDENTIFIER_SYSTEM_HEADING_RE.fullmatch(candidate)
+                and _has_identifier_system_evidence(candidate, blocks[index + 1:])
+            ):
+                boundary = SystemContext(
+                    system_name=candidate,
+                    system_identifier=candidate,
+                    raw_heading=candidate,
+                    source="validated_identifier_heading",
+                    confidence=0.95,
+                )
+
+        if boundary is not None:
+            active_system = boundary
+            annotated.append(
+                ContextualBlock(
+                    title=title,
+                    content=content,
+                    source_order=index,
+                    section_number=_section_number_from_title(title),
+                    system_context=boundary,
+                    is_system_boundary=True,
+                )
+            )
+            continue
+
+        annotated.append(
+            ContextualBlock(
+                title=title,
+                content=content,
+                source_order=index,
+                section_number=_section_number_from_title(title),
+                system_context=active_system,
+            )
+        )
+        if _block_has_parameter_evidence(title, content):
+            seen_parameter_section = True
+
+    return annotated
 
 
 def is_skip_block(title: str, content: str) -> bool:
@@ -2546,6 +2743,57 @@ def _build_document_parser_meta(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _build_system_context_document_meta(
+    blocks: list[ContextualBlock],
+    rows: list[dict[str, Any]],
+) -> dict[str, Any]:
+    detected: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for block in blocks:
+        context = block.system_context if block.is_system_boundary else None
+        if context is None or not context.context_key or context.context_key in seen_keys:
+            continue
+        seen_keys.add(context.context_key)
+        detected.append(
+            {
+                **context.to_business_dict(),
+                "system_context_key": context.context_key,
+                "source": context.source,
+                "confidence": context.confidence,
+            }
+        )
+
+    row_counts: dict[str, int] = {}
+    scoped_row_count = 0
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        parser_meta = row.get("__parser_meta")
+        context_key = (
+            str(parser_meta.get("system_context_key") or "").strip()
+            if isinstance(parser_meta, dict)
+            else ""
+        )
+        if not context_key:
+            continue
+        scoped_row_count += 1
+        row_counts[context_key] = row_counts.get(context_key, 0) + 1
+
+    warnings = [
+        f"SYSTEM_CONTEXT_WITHOUT_ROWS:{item['系统名称']}"
+        for item in detected
+        if row_counts.get(str(item.get("system_context_key") or ""), 0) == 0
+    ]
+    return {
+        "system_context_schema_version": SYSTEM_CONTEXT_SCHEMA_VERSION,
+        "detected_system_contexts": detected,
+        "system_context_count": len(detected),
+        "system_context_row_count": scoped_row_count,
+        "system_context_row_counts": row_counts,
+        "system_context_warnings": warnings,
+    }
+
+
 def _strip_html_tags(text: str) -> str:
     text = re.sub(r"(?is)<br\s*/?>", "\n", str(text or ""))
     text = re.sub(r"(?is)<.*?>", "", text)
@@ -2649,12 +2897,14 @@ def _normalize_value_text(value_text: str) -> str:
     text = (
         text.replace("脳", "×")
         .replace("Χ", "×")
-        .replace("x", "×")
-        .replace("X", "×")
         .replace("–", "-")
         .replace("—", "-")
         .replace("−", "-")
     )
+    # ASCII x/X is a multiplication sign only in a numeric expression.
+    # Global replacement corrupts legitimate labels such as ``max.``.
+    text = re.sub(r"(?<=\d)\s*[xX]\s*(?=10(?:\^|[+\-]?\d))", "×", text)
+    text = re.sub(r"(?<=\d)[xX](?=\d)", "×", text)
     text = re.sub(r"\s+", " ", text).strip()
 
     # Normalize forms like 5×10-11 / -5.0×10-10 -> 5×10^-11 / -5.0×10^-10.
@@ -4231,6 +4481,151 @@ def _parse_flat_parameter_block(project_title: str, content: str) -> list[dict[s
     return rows
 
 
+_FLAT_GROUP_HEADER_TOKENS = {
+    "项目",
+    "频点",
+    "信号",
+    "频点/信号",
+    "频点／信号",
+    "端口",
+    "通道",
+}
+
+
+def _flat_bilingual_header_cells(line: str) -> list[str]:
+    """Map a compact Chinese header row while retaining its source label."""
+    mapped: list[str] = []
+    for token in str(line or "").split():
+        cleaned = token.strip("：:")
+        if cleaned in _FLAT_GROUP_HEADER_TOKENS:
+            mapped.append(f"点位 ({cleaned})")
+        elif cleaned in {"标称值", "标准值", "参考值", "测量值", "误差", "允许误差", "允许范围", "结论"}:
+            mapped.append(cleaned)
+        elif cleaned.upper() == "U":
+            mapped.append("U (k=2)")
+        else:
+            return []
+    return mapped if len(mapped) >= 2 else []
+
+
+def _flat_data_tokens(line: str) -> list[str]:
+    """Return one conservative whitespace-table row or an empty list."""
+    tokens = str(line or "").split()
+    if len(tokens) < 2 or not any(re.search(r"\d", token) for token in tokens):
+        return []
+    allowed_word = re.compile(
+        r"(?:P|F|PASS|FAIL|N/A|max\.?|min\.?|accuracy|[A-Za-z]+(?:[_-][A-Za-z0-9]+)+)",
+        re.IGNORECASE,
+    )
+    allowed_value = re.compile(
+        r"(?:"
+        r"[<>≤≥]=?\s*)?"
+        r"[+\-±]?\d+(?:\.\d+)?"
+        r"(?:×10\^[+\-]?\d+|[eE][+\-]?\d+)?"
+        r"(?:[A-Za-zµμΩΩ%°/²³-]+)?"
+        r"|/|--|-"
+    )
+    if not all(allowed_word.fullmatch(token) or allowed_value.fullmatch(token) for token in tokens):
+        return []
+    return tokens
+
+
+def _flat_unit_tokens(line: str) -> list[str]:
+    tokens = [token.strip() for token in re.findall(r"[（(]([^（）()]*)[）)]", str(line or ""))]
+    if not tokens:
+        return []
+    normalized = [token.lower().replace(" ", "") for token in tokens]
+    if not all(token in {"/", "%"} or _is_recognized_unit(token) for token in normalized):
+        return []
+    return tokens
+
+
+def _reconstruct_flat_bilingual_table(
+    project_title: str,
+    content: str,
+) -> list[list[str]]:
+    """Rebuild conservative multi-row bilingual tables emitted without HTML."""
+    lines = _clean_flat_block_lines(content, project_title)
+    header_index = -1
+    headers: list[str] = []
+    for index, line in enumerate(lines):
+        candidate = _flat_bilingual_header_cells(line)
+        if candidate and any(
+            label in line
+            for label in ("标称值", "标准值", "参考值", "测量值", "误差", "允许误差", "允许范围", "结论", "U")
+        ):
+            header_index = index
+            headers = candidate
+            break
+    if header_index < 0:
+        return []
+
+    unit_index = -1
+    raw_units: list[str] = []
+    for index in range(header_index + 1, min(header_index + 5, len(lines))):
+        candidate_units = _flat_unit_tokens(lines[index])
+        if candidate_units:
+            unit_index = index
+            raw_units = candidate_units
+            break
+    if unit_index < 0:
+        return []
+
+    translation_text = " ".join(lines[header_index + 1:unit_index]).lower()
+    if "k=2" in translation_text and not any(header.startswith("U") for header in headers):
+        # MinerU may omit the standalone italic U from the Chinese header line
+        # while retaining its bilingual ``(k=2)`` label on the next line.
+        headers.append("U (k=2)")
+
+    raw_rows = [
+        tokens
+        for line in lines[unit_index + 1:]
+        if (tokens := _flat_data_tokens(line))
+    ]
+    if not raw_rows:
+        return []
+
+    first_is_group = bool(headers and headers[0].startswith("点位"))
+    maximum_width = max(len(row) for row in raw_rows)
+    if maximum_width == len(headers) + 1 and first_is_group:
+        # Power-accuracy tables often have an unlabeled max./min. column
+        # between the signal identifier and its reference value.
+        headers.insert(1, "列2")
+    elif maximum_width > len(headers):
+        return []
+
+    eligible_unit_columns = [
+        index
+        for index, header in enumerate(headers)
+        if not header.startswith("点位")
+        and not header.startswith("列")
+        and "结论" not in header
+    ]
+    if len(raw_units) > len(eligible_unit_columns):
+        return []
+    units = [""] * len(headers)
+    for column_index, unit in zip(eligible_unit_columns, raw_units):
+        units[column_index] = f"({unit})"
+
+    aligned_rows: list[list[str]] = []
+    previous_group_value = ""
+    for tokens in raw_rows:
+        row = list(tokens)
+        if len(row) < len(headers):
+            missing = len(headers) - len(row)
+            if first_is_group and previous_group_value:
+                row = [""] * missing + row
+            else:
+                row.extend([""] * missing)
+        if len(row) != len(headers):
+            return []
+        if first_is_group and row[0]:
+            previous_group_value = row[0]
+        aligned_rows.append(row)
+
+    return [headers, units, *aligned_rows]
+
+
 def _parse_flat_measurement_table(
     project_title: str,
     content: str,
@@ -4254,6 +4649,18 @@ def _parse_flat_measurement_table(
     lines = _clean_flat_block_lines(content, project_title)
     if not lines:
         return []
+
+    rebuilt_table = _reconstruct_flat_bilingual_table(project_title, content)
+    if rebuilt_table:
+        rebuilt_rows = parse_table_to_rows(rebuilt_table, project_title)
+        for row in rebuilt_rows:
+            parser_meta = row.get("__parser_meta")
+            if isinstance(parser_meta, dict):
+                parser_meta["parse_source"] = "flat_text_table"
+                parser_meta["flat_table_reconstructed"] = True
+                parser_meta["flat_table_layout"] = "bilingual_multirow"
+        if rebuilt_rows:
+            return rebuilt_rows
 
     measurement_aliases = (
         "测量值", "value of measurement", "measurement value", "参考值", "reference",
@@ -4471,7 +4878,7 @@ def _phase1_build_document_context(
     llm_client: Any = None,
     cover_meta: Optional[dict[str, Any]] = None,
 ) -> DocumentParseContext:
-    blocks = split_md_to_blocks(md_text)
+    blocks = _annotate_system_contexts(split_md_to_blocks(md_text))
     final_meta, meta_debug = _extract_meta_with_llm(
         md_text,
         llm_client=llm_client,
@@ -4494,12 +4901,20 @@ def _table_has_phase_noise_signature(table_data: list[list[str]]) -> bool:
     return "dbc/hz" in table_text and ("offset" in table_text or "偏置" in table_text)
 
 
-def _phase2_collect_artifacts(blocks: list[tuple[str, str]]) -> tuple[list[TableArtifact], list[FlatBlockArtifact]]:
+def _phase2_collect_artifacts(blocks: list[ContextualBlock]) -> tuple[list[TableArtifact], list[FlatBlockArtifact]]:
     table_artifacts: list[TableArtifact] = []
     flat_artifacts: list[FlatBlockArtifact] = []
     table_pattern = re.compile(r'(?is)<table.*?</table>')
     pending_phase_noise_title = ""
-    for title, content in blocks:
+    pending_phase_noise_context: Optional[SystemContext] = None
+    pending_phase_noise_order = -1
+    for block in blocks:
+        title, content = block.title, block.content
+        if block.is_system_boundary:
+            pending_phase_noise_title = ""
+            pending_phase_noise_context = None
+            pending_phase_noise_order = -1
+            continue
         title_lower = _clean_header_text(title).lower()
         if (
             _is_heading_only_block(title, content)
@@ -4509,6 +4924,8 @@ def _phase2_collect_artifacts(blocks: list[tuple[str, str]]) -> tuple[list[Table
             # table. Keep this title only for a table whose headers prove it
             # is the phase-noise table; do not guess from visual adjacency.
             pending_phase_noise_title = title
+            pending_phase_noise_context = block.system_context
+            pending_phase_noise_order = block.source_order
             continue
         if is_skip_block(title, content):
             continue
@@ -4519,21 +4936,64 @@ def _phase2_collect_artifacts(blocks: list[tuple[str, str]]) -> tuple[list[Table
                 table_data = parse_table_cells(table_html)
                 if table_data:
                     project_title = title
+                    system_context = block.system_context
+                    source_order = block.source_order
                     if pending_phase_noise_title and _table_has_phase_noise_signature(table_data):
                         project_title = pending_phase_noise_title
+                        system_context = pending_phase_noise_context
+                        source_order = pending_phase_noise_order
                         pending_phase_noise_title = ""
-                    table_artifacts.append(TableArtifact(project_title=project_title, table_html=table_html, table_data=table_data))
+                        pending_phase_noise_context = None
+                        pending_phase_noise_order = -1
+                    table_artifacts.append(
+                        TableArtifact(
+                            project_title=project_title,
+                            table_html=table_html,
+                            table_data=table_data,
+                            source_order=source_order,
+                            system_context=system_context,
+                        )
+                    )
         else:
-            flat_artifacts.append(FlatBlockArtifact(project_title=title, content=content))
+            flat_artifacts.append(
+                FlatBlockArtifact(
+                    project_title=title,
+                    content=content,
+                    source_order=block.source_order,
+                    system_context=block.system_context,
+                )
+            )
     return table_artifacts, flat_artifacts
+
+
+def _attach_system_context_to_rows(
+    rows: list[dict[str, Any]],
+    system_context: Optional[SystemContext],
+) -> list[dict[str, Any]]:
+    if system_context is None:
+        return rows
+    payload = system_context.to_business_dict()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        row[SYSTEM_CONTEXT_FIELD] = dict(payload)
+        parser_meta = row.setdefault("__parser_meta", {})
+        if isinstance(parser_meta, dict):
+            parser_meta["system_context_expected"] = True
+            parser_meta["system_context_key"] = system_context.context_key
+            parser_meta["system_context_source"] = system_context.source
+            parser_meta["system_context_confidence"] = system_context.confidence
+    return rows
 
 
 def _phase4_parse_artifact_rows(table_artifacts: list[TableArtifact], flat_artifacts: list[FlatBlockArtifact]) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for artifact in table_artifacts:
-        rows.extend(parse_table_to_rows(artifact.table_data, artifact.project_title))
+        artifact_rows = parse_table_to_rows(artifact.table_data, artifact.project_title)
+        rows.extend(_attach_system_context_to_rows(artifact_rows, artifact.system_context))
     for artifact in flat_artifacts:
-        rows.extend(_parse_flat_parameter_block(artifact.project_title, artifact.content))
+        artifact_rows = _parse_flat_parameter_block(artifact.project_title, artifact.content)
+        rows.extend(_attach_system_context_to_rows(artifact_rows, artifact.system_context))
     return rows
 
 
@@ -4545,7 +5005,7 @@ def _section_number_from_title(title: str) -> str:
 def _recover_pdf_geometry_rows(
     source_pdf_path: Optional[Path],
     flat_artifacts: list[FlatBlockArtifact],
-) -> tuple[list[dict[str, Any]], set[str]]:
+) -> tuple[list[dict[str, Any]], set[int]]:
     """Replace only unambiguous marked flat sections with PDF-geometry rows."""
     if source_pdf_path is None or not source_pdf_path.is_file():
         return [], set()
@@ -4553,20 +5013,34 @@ def _recover_pdf_geometry_rows(
         source_pdf_path,
         [(artifact.project_title, artifact.content) for artifact in flat_artifacts],
     )
-    selected_by_section: dict[str, tuple[list[dict[str, Any]], Any]] = {}
+    selected_by_artifact: dict[int, tuple[list[dict[str, Any]], Any]] = {}
     for artifact in recovered:
         artifact_rows = parse_table_to_rows(artifact.table_data, artifact.project_title)
         if not artifact_rows:
             continue
-        section_number = _section_number_from_title(artifact.project_title)
-        matching_flat = next(
-            (
-                flat
-                for flat in flat_artifacts
-                if _section_number_from_title(flat.project_title) == section_number
-            ),
-            None,
+        raw_source_block_index = getattr(artifact, "source_block_index", -1)
+        try:
+            source_block_index = int(raw_source_block_index)
+        except (TypeError, ValueError):
+            source_block_index = -1
+        matching_flat = (
+            flat_artifacts[source_block_index]
+            if 0 <= source_block_index < len(flat_artifacts)
+            else None
         )
+        if matching_flat is None:
+            # Compatibility fallback for legacy/custom recovery adapters that
+            # do not yet return the originating flat-block index.  Only accept
+            # a unique section match; repeated numbers across systems are
+            # intentionally left unresolved instead of being cross-assigned.
+            section_number = _section_number_from_title(artifact.project_title)
+            candidates = [
+                (index, flat)
+                for index, flat in enumerate(flat_artifacts)
+                if _section_number_from_title(flat.project_title) == section_number
+            ]
+            if len(candidates) == 1:
+                source_block_index, matching_flat = candidates[0]
         existing_rows = (
             _parse_flat_parameter_block(matching_flat.project_title, matching_flat.content)
             if matching_flat is not None
@@ -4583,14 +5057,21 @@ def _recover_pdf_geometry_rows(
             parser_meta["source_page"] = artifact.page
             parser_meta["source_bbox"] = list(artifact.source_bbox)
             parser_meta["pdf_text_repair"] = "flat_table_geometry"
-        previous = selected_by_section.get(section_number)
+        artifact_rows = _attach_system_context_to_rows(
+            artifact_rows,
+            matching_flat.system_context if matching_flat is not None else None,
+        )
+        if source_block_index < 0:
+            continue
+        previous = selected_by_artifact.get(source_block_index)
         if previous is None or len(artifact_rows) > len(previous[0]):
-            selected_by_section[section_number] = (artifact_rows, artifact)
+            selected_by_artifact[source_block_index] = (artifact_rows, artifact)
 
     rows: list[dict[str, Any]] = []
-    for artifact_rows, _ in selected_by_section.values():
+    for source_block_index in sorted(selected_by_artifact):
+        artifact_rows, _ = selected_by_artifact[source_block_index]
         rows.extend(artifact_rows)
-    return rows, set(selected_by_section)
+    return rows, set(selected_by_artifact)
 
 
 def _split_embedded_section_tables(
@@ -4641,8 +5122,15 @@ def _split_embedded_section_tables(
     return [(title, data) for title, data in segments if data]
 
 
-def _phase5_assemble_result(meta: dict[str, Any], rows: list[dict[str, Any]], meta_debug: dict[str, Any]) -> dict[str, Any]:
+def _phase5_assemble_result(
+    meta: dict[str, Any],
+    rows: list[dict[str, Any]],
+    meta_debug: dict[str, Any],
+    blocks: Optional[list[ContextualBlock]] = None,
+) -> dict[str, Any]:
     document_parser_meta = _build_document_parser_meta(rows)
+    if blocks is not None:
+        document_parser_meta.update(_build_system_context_document_meta(blocks, rows))
     if meta_debug:
         document_parser_meta.update(meta_debug)
     return {
@@ -4941,14 +5429,14 @@ def parse_md_to_json(
         meta_message = "头部字段 LLM 修补完成" if context.meta_debug.get("meta_llm_fallback_applied") else "头部信息解析完成"
         progress_callback("meta_extract_done", 1, 1, meta_message)
     table_artifacts, flat_artifacts = _phase2_collect_artifacts(context.blocks)
-    pdf_geometry_rows, replaced_flat_sections = _recover_pdf_geometry_rows(
+    pdf_geometry_rows, replaced_flat_indices = _recover_pdf_geometry_rows(
         Path(source_pdf_path) if source_pdf_path is not None else None,
         flat_artifacts,
     )
     remaining_flat_artifacts = [
         artifact
-        for artifact in flat_artifacts
-        if _section_number_from_title(artifact.project_title) not in replaced_flat_sections
+        for index, artifact in enumerate(flat_artifacts)
+        if index not in replaced_flat_indices
     ]
     all_rows = _phase4_parse_artifact_rows(table_artifacts, remaining_flat_artifacts)
     all_rows.extend(pdf_geometry_rows)
@@ -4957,7 +5445,12 @@ def parse_md_to_json(
         llm_client=llm_client,
         progress_callback=progress_callback,
     )
-    result = _phase5_assemble_result(context.meta, all_rows, context.meta_debug)
+    result = _phase5_assemble_result(
+        context.meta,
+        all_rows,
+        context.meta_debug,
+        context.blocks,
+    )
 
     if out_dir:
         out_dir = Path(out_dir)

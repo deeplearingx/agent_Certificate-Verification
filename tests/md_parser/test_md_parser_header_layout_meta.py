@@ -156,3 +156,20 @@ def test_extract_meta_from_text_preserves_cnas_when_header_has_cnas_mark():
     assert meta.get("是否CNAS") == "是"
     assert meta.get("认可实验室") == "CNAS L13344"
     assert meta.get("CNAS编号") == "L13344"
+
+
+def test_extract_meta_from_text_accepts_cnas_lab_id_joined_to_previous_word():
+    meta = extract_meta_from_text(
+        "\n".join(
+            [
+                "# CALIBRATION CERTIFICATE",
+                "中国认可际校准CALIBRATIONCNAS L13344",
+                "证书编号：TEST-001",
+            ]
+        )
+    )
+
+    assert meta.get("CNAS") == "是"
+    assert meta.get("是否CNAS") == "是"
+    assert meta.get("认可实验室") == "CNAS L13344"
+    assert meta.get("CNAS编号") == "L13344"

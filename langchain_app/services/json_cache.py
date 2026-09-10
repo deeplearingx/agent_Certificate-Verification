@@ -17,7 +17,11 @@ from typing import Any, Optional
 from langchain_app.checks.parameter.foundation.contracts import (
     parameter_contract_schema_version,
 )
-from langchain_app.services.md_parser_pipeline import md_parser_pipeline_signature
+from langchain_app.services.md_parser_pipeline import (
+    SYSTEM_CONTEXT_FIELD,
+    SYSTEM_CONTEXT_SCHEMA_VERSION,
+    md_parser_pipeline_signature,
+)
 
 
 JSON_PARSE_PROVENANCE_KEY = "__parse_provenance"
@@ -331,6 +335,25 @@ def inspect_json_quality(data: dict[str, Any]) -> JsonCacheDecision:
     if not rows:
         return _decision("QUALITY_PARAMETER_ROWS_EMPTY", "Parameter row list is empty")
 
+    document_meta = data.get("__document_parser_meta", {})
+    if not isinstance(document_meta, dict):
+        document_meta = {}
+    detected_systems = document_meta.get("detected_system_contexts", [])
+    system_count = int(document_meta.get("system_context_count") or 0)
+    has_system_context = bool(system_count or detected_systems)
+    if has_system_context and int(
+        document_meta.get("system_context_schema_version") or 0
+    ) != SYSTEM_CONTEXT_SCHEMA_VERSION:
+        return _decision(
+            "QUALITY_SYSTEM_CONTEXT_SCHEMA_MISMATCH",
+            "Detected system context uses a missing or stale schema version",
+        )
+    if has_system_context and not isinstance(detected_systems, list):
+        return _decision(
+            "QUALITY_SYSTEM_CONTEXT_INVALID",
+            "Detected system context summary is not a list",
+        )
+
     props = (
         data.get("properties", {})
         .get("证书列表", {})
@@ -353,6 +376,25 @@ def inspect_json_quality(data: dict[str, Any]) -> JsonCacheDecision:
         normalized = row.get("__normalized_fields", {})
         contract = row.get("__parameter_contract", {})
         row_context = f"row {row_index} ({title or 'untitled'})"
+
+        expects_system_context = bool(
+            isinstance(parser_meta, dict)
+            and parser_meta.get("system_context_expected")
+        )
+        system_context = row.get(SYSTEM_CONTEXT_FIELD)
+        if expects_system_context and not isinstance(system_context, dict):
+            return _decision(
+                "QUALITY_SYSTEM_CONTEXT_MISSING",
+                f"{row_context} lost its expected system context",
+            )
+        if isinstance(system_context, dict):
+            system_name = str(system_context.get("系统名称") or "").strip()
+            system_identifier = str(system_context.get("系统标识") or "").strip()
+            if not system_name or not system_identifier:
+                return _decision(
+                    "QUALITY_SYSTEM_CONTEXT_INVALID",
+                    f"{row_context} has an incomplete system context",
+                )
 
         if not isinstance(details, dict):
             continue
