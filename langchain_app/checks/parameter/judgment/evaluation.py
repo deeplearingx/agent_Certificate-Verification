@@ -441,6 +441,37 @@ def _is_numeric_physical_value(value: str, expected_dimension: str = "") -> bool
     return unit_dimension(unit) != "unknown"
 
 
+def _is_numeric_dimensionless_value(value: str) -> bool:
+    """Return whether ``value`` is a usable unitless ratio/scale value.
+
+    Most relative-uncertainty conversions need a physical quantity with an
+    explicit unit.  VSWR is the deliberate exception: it is a dimensionless
+    ratio, so a certificate value such as ``1.18`` is still the valid base for
+    converting a KB ``Urel`` into an absolute uncertainty.  Keep this helper
+    separate from :func:`_is_numeric_physical_value` so zero-based quantities
+    (for example DC offset) do not silently acquire a fabricated reference.
+    """
+    text = _coerce_text(value)
+    if not text or _is_relative_uncertainty_text(text):
+        return False
+    # ``parse_value_with_unit`` intentionally extracts a numeric token from
+    # larger text (which is useful for ranges and free-form certificate
+    # fields).  That permissiveness is unsafe here: ``GALILEO-L5`` would be
+    # parsed as the number 5 and incorrectly used as a VSWR reference.  A
+    # dimensionless base must therefore be a complete numeric token.
+    if not re.fullmatch(
+        r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)"
+        r"(?:\s*(?:[eE]\s*[-+]?\d+|[×xX*]\s*10\s*"
+        r"(?:\^?\s*[-+]?\d+|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+)))?",
+        text.strip(),
+    ):
+        return False
+    parsed, _ = parse_value_with_unit(text)
+    if parsed is None:
+        return False
+    return not extract_unit_token(text)
+
+
 def _resolve_uncertainty_reference_value(
     *,
     param: Dict[str, Any],
@@ -482,6 +513,11 @@ def _resolve_uncertainty_reference_value(
         "frequency_accuracy",
         "reference_oscillator",
     } else ""
+    # VSWR is a ratio rather than a physical-unit quantity.  Its KB Urel is
+    # nevertheless relative to the certificate's measured/reference value;
+    # permit a unitless numeric base only for this explicitly dimensionless
+    # capability target.  Do not broaden this exception to all unitless rows.
+    allow_dimensionless_base = capability_target == "vswr_accuracy"
 
     # JJF 2197: Urel is explicitly relative to the same-row set value.
     if selected_axis == "relative_frequency_offset":
@@ -526,12 +562,18 @@ def _resolve_uncertainty_reference_value(
         candidates += ((condition_value, "条件频率"),)
 
     for value, label in candidates:
-        if _is_numeric_physical_value(value, expected_dimension):
+        if (
+            _is_numeric_physical_value(value, expected_dimension)
+            or (allow_dimensionless_base and _is_numeric_dimensionless_value(value))
+        ):
             return value, label
 
     # A measured physical quantity is the last permitted fallback.  Do not
     # use the error field: it is the quantity being compared, not its base.
-    if _is_numeric_physical_value(measure_val, expected_dimension):
+    if (
+        _is_numeric_physical_value(measure_val, expected_dimension)
+        or (allow_dimensionless_base and _is_numeric_dimensionless_value(measure_val))
+    ):
         return _coerce_text(measure_val), "测量值"
     return "", "标准值/参考值"
 

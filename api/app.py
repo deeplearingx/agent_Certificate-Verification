@@ -14,6 +14,16 @@ from pydantic import BaseModel, Field
 from langchain_app.core import PipelineHooks, load_shared_embedder, run_verification
 from langchain_app.utils import AppConfig, get_app_config
 
+# MinerU may block inside a native/CUDA call without raising an exception.
+# The API process therefore enables the killable parser worker by default;
+# operators can still opt out explicitly for a controlled local benchmark.
+os.environ.setdefault("DOC_VERIFICATION_MINERU_SUBPROCESS", "1")
+os.environ.setdefault("DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS", "180")
+# Reuse only an MD cache whose sidecar proves the uploaded PDF has the same
+# SHA-256 and byte size.  This keeps Streamlit regression runs deterministic
+# without allowing same-named certificates to cross-contaminate one another.
+os.environ.setdefault("DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH", "1")
+
 
 APP = FastAPI(
     title="Document Verification API",

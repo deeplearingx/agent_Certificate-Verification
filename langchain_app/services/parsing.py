@@ -7,14 +7,20 @@ Parsing services for LangGraph mainline.
 from __future__ import annotations
 
 import contextlib
+import atexit
 import importlib
 import importlib.util
 import io
 import json
+import subprocess
 import os
+import queue
 import re
 import shutil
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Optional
 import hashlib
@@ -56,6 +62,13 @@ _PDF_MD_METHOD = "auto"
 _PDF_MD_LMDEPLOY_BACKEND = "pytorch"
 _MINERU_KEEP_DEBUG_ARTIFACTS_ENV = "MINERU_KEEP_DEBUG_ARTIFACTS"
 _REUSE_STALE_SOURCE_CACHE_ENV = "DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH"
+_MINERU_SUBPROCESS_ENV = "DOC_VERIFICATION_MINERU_SUBPROCESS"
+_MINERU_SUBPROCESS_TIMEOUT_ENV = "DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS"
+_MINERU_STARTUP_TIMEOUT_ENV = "DOC_VERIFICATION_MINERU_STARTUP_TIMEOUT_SECONDS"
+
+_MINERU_WORKER_LOCK = threading.RLock()
+_MINERU_WORKER_PROCESS: Optional[subprocess.Popen] = None
+_MINERU_WORKER_RESPONSES: Optional[queue.Queue] = None
 
 
 def _sha256_file(path: Path) -> str:
@@ -175,6 +188,32 @@ def _mineru_debug_artifacts_enabled() -> bool:
         "yes",
         "on",
     }
+
+
+def _mineru_subprocess_enabled() -> bool:
+    """Whether MinerU should run in a killable child process."""
+    return str(os.getenv(_MINERU_SUBPROCESS_ENV, "") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _mineru_subprocess_timeout_seconds() -> float:
+    raw_value = os.getenv(_MINERU_SUBPROCESS_TIMEOUT_ENV, "180")
+    try:
+        return max(1.0, float(raw_value))
+    except (TypeError, ValueError):
+        return 180.0
+
+
+def _mineru_startup_timeout_seconds() -> float:
+    raw_value = os.getenv(_MINERU_STARTUP_TIMEOUT_ENV, "300")
+    try:
+        return max(1.0, float(raw_value))
+    except (TypeError, ValueError):
+        return 300.0
 
 
 def _mineru_debug_artifact_root(config: AppConfig) -> Path:
@@ -528,6 +567,213 @@ def _apply_default_mineru_runtime_env(backend: str) -> None:
         os.environ["MINERU_PROCESSING_WINDOW_SIZE"] = "16"
 
 
+def _stop_mineru_worker() -> None:
+    """Terminate the persistent MinerU worker and clear its reader state."""
+    global _MINERU_WORKER_PROCESS, _MINERU_WORKER_RESPONSES
+    process = _MINERU_WORKER_PROCESS
+    _MINERU_WORKER_PROCESS = None
+    _MINERU_WORKER_RESPONSES = None
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for stream in (process.stdin, process.stdout, process.stderr):
+        try:
+            if stream is not None:
+                stream.close()
+        except OSError:
+            pass
+
+
+def _read_mineru_worker_output(process, responses: queue.Queue) -> None:
+    stream = process.stdout
+    if stream is None:
+        responses.put(None)
+        return
+    try:
+        for line in stream:
+            responses.put(line)
+    finally:
+        responses.put(None)
+
+
+def _read_mineru_worker_message(
+    responses: queue.Queue,
+    timeout_seconds: float,
+) -> Optional[dict]:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("MinerU worker did not return a response before the deadline")
+        try:
+            line = responses.get(timeout=remaining)
+        except queue.Empty as exc:
+            raise TimeoutError("MinerU worker did not return a response before the deadline") from exc
+        if line is None:
+            return None
+        try:
+            value = json.loads(str(line))
+        except (TypeError, ValueError):
+            # Import-time libraries may print a warning before the worker's
+            # JSON readiness/response line.  Those diagnostics are not a
+            # protocol message and can safely be skipped.
+            continue
+        if isinstance(value, dict):
+            return value
+
+
+def _ensure_mineru_worker(
+    *,
+    root_dir: Path,
+    env: dict[str, str],
+) -> tuple[subprocess.Popen, queue.Queue]:
+    global _MINERU_WORKER_PROCESS, _MINERU_WORKER_RESPONSES
+    if (
+        _MINERU_WORKER_PROCESS is not None
+        and _MINERU_WORKER_PROCESS.poll() is None
+        and _MINERU_WORKER_RESPONSES is not None
+    ):
+        return _MINERU_WORKER_PROCESS, _MINERU_WORKER_RESPONSES
+
+    _stop_mineru_worker()
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        str(root_dir)
+        if not existing_pythonpath
+        else str(root_dir) + os.pathsep + existing_pythonpath
+    )
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "langchain_app.services.mineru_worker",
+            "--server",
+        ],
+        cwd=str(root_dir),
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
+    )
+    responses: queue.Queue = queue.Queue()
+    threading.Thread(
+        target=_read_mineru_worker_output,
+        args=(process, responses),
+        daemon=True,
+        name="mineru-worker-reader",
+    ).start()
+    _MINERU_WORKER_PROCESS = process
+    _MINERU_WORKER_RESPONSES = responses
+    try:
+        ready = _read_mineru_worker_message(responses, _mineru_startup_timeout_seconds())
+    except Exception:
+        _stop_mineru_worker()
+        raise
+    if not ready or ready.get("ready") is not True:
+        _stop_mineru_worker()
+        raise RuntimeError(f"MinerU worker failed to start: {ready or 'process exited'}")
+    return process, responses
+
+
+atexit.register(_stop_mineru_worker)
+
+
+def _run_pdf_md_parse_in_subprocess(
+    pdf_md_module,
+    *,
+    path_list,
+    output_dir: str,
+    lang: str,
+    backend: str,
+    method: str,
+    hooks=None,
+    **kwargs,
+) -> str:
+    """Run MinerU in a persistent, killable child process."""
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+    log_path = output_path / ".mineru_worker.log"
+    root_dir = Path(__file__).resolve().parents[2]
+    module_name = str(getattr(pdf_md_module, "__name__", "pdf_md") or "pdf_md")
+    request = {
+        "root_dir": str(root_dir),
+        "module_name": module_name,
+        "path_list": [str(Path(value)) for value in path_list],
+        "output_dir": str(output_path),
+        "lang": lang,
+        "backend": backend,
+        "method": method,
+        "kwargs": kwargs,
+        "log_path": str(log_path),
+    }
+    env = os.environ.copy()
+    timeout_seconds = _mineru_subprocess_timeout_seconds()
+    with _MINERU_WORKER_LOCK:
+        try:
+            process, responses = _ensure_mineru_worker(root_dir=root_dir, env=env)
+            if process.stdin is None:
+                raise RuntimeError("MinerU worker stdin is unavailable")
+            process.stdin.write(json.dumps(request, ensure_ascii=False) + "\n")
+            process.stdin.flush()
+            if hooks:
+                hooks.emit_info(
+                    f"MinerU 已启用持久子进程隔离，单次解析超时阈值 {timeout_seconds:g} 秒"
+                )
+            response = _read_mineru_worker_message(responses, timeout_seconds)
+        except TimeoutError as exc:
+            _stop_mineru_worker()
+            if hooks:
+                hooks.emit_warning(
+                    f"MinerU 子进程超过 {timeout_seconds:g} 秒未返回，已终止并回退 PyMuPDF 文本解析"
+                )
+            partial_log = ""
+            try:
+                partial_log = log_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+            detail = partial_log[-4000:] if partial_log else str(exc)
+            raise TimeoutError(
+                f"MinerU subprocess timed out after {timeout_seconds:g} seconds"
+                + (f"; tail={detail}" if detail else "")
+            ) from exc
+        except Exception:
+            _stop_mineru_worker()
+            raise
+
+    if not response or response.get("ok") is not True:
+        detail = str(
+            (response or {}).get("error")
+            or "worker returned no success response"
+        )
+        if response and response.get("raw"):
+            detail = f"{detail}; raw={response['raw']}"
+        try:
+            log_text = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+        if log_text:
+            detail = f"{detail}; tail={log_text[-4000:]}"
+        _stop_mineru_worker()
+        raise RuntimeError(f"MinerU subprocess failed: {detail}")
+    try:
+        return log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def _count_pdf_pages(pdf_path: Path) -> int:
     try:
         import fitz  # pymupdf
@@ -743,6 +989,18 @@ def _run_pdf_md_parse_with_capture(
     hooks=None,
     **kwargs,
 ) -> str:
+    if _mineru_subprocess_enabled():
+        return _run_pdf_md_parse_in_subprocess(
+            pdf_md_module,
+            path_list=path_list,
+            output_dir=output_dir,
+            lang=lang,
+            backend=backend,
+            method=method,
+            hooks=hooks,
+            **kwargs,
+        )
+
     stdout_buffer = io.StringIO()
     stderr_buffer = io.StringIO()
     feed = _MineruProgressFeed(hooks=hooks)

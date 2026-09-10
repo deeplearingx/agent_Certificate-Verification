@@ -5,9 +5,14 @@ table, but must not be selected merely because a historical aggregate PDF
 folder is named ``通用计数器``.
 """
 
+from types import SimpleNamespace
+
 from langchain_app.checks.parameter.rule_sets.adapters import (
     DEFAULT_PARAMETER_ADAPTER,
     resolve_instrument_parameter_adapter,
+)
+from langchain_app.checks.parameter.rule_sets.counter_matching import (
+    counter_candidate_is_compatible,
 )
 from langchain_app.checks.parameter.rule_sets.router import (
     resolve_parameter_rule_context,
@@ -165,3 +170,28 @@ def test_oscilloscope_kb_override_is_consumed_by_shared_selector_semantics(monke
     assert capability.capability_target == "power_accuracy"
     assert capability.semantic_subtype == "oscilloscope_vertical_scale"
     assert capability.condition_axis == "vertical_scale"
+
+
+def test_counter_adapter_keeps_structured_relative_frequency_candidate():
+    """Crystal KB rows may carry quantity semantics instead of a subtype label.
+
+    The shared selector already routes the row to ``reference_oscillator``;
+    the counter adapter must not discard it merely because the source text
+    does not repeat ``relative_frequency_deviation``.
+    """
+    param = {
+        "__parameter_contract": {
+            "semantic_target": "reference_oscillator",
+            "semantic_subtype": "relative_frequency_deviation",
+        }
+    }
+    candidate = SimpleNamespace(
+        capability_target="reference_oscillator",
+        primary_quantity="relative_frequency",
+        result_quantity="relative_frequency",
+        semantic_subtype="",
+        measured="晶振",
+        source={"measure_range_text": "1MHz,2MHz,5MHz,10MHz"},
+    )
+
+    assert counter_candidate_is_compatible(param, candidate) is True
