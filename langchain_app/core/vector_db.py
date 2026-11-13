@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import chromadb
 from chromadb.config import Settings
@@ -286,6 +286,24 @@ class VectorDatabase:
     def invalidate_cache(self) -> None:
         """Force re-read from Chroma on next fallback search."""
         self._fallback_cache = None
+
+    def search_by_metadata(
+        self, predicate: Callable[[str, Dict[str, Any]], bool], k: int = 5,
+    ) -> List[Document]:
+        """Read matching reference rows without embeddings or top-k truncation first.
+
+        This is an exact metadata lookup, not a degraded similarity search. Read
+        failures propagate to the caller; no fabricated similarity score is added.
+        """
+        if k <= 0:
+            return []
+        matches = []
+        for text, metadata in self._load_records():
+            if predicate(text, metadata):
+                matches.append(Document(page_content=text, metadata=dict(metadata)))
+                if len(matches) >= k:
+                    break
+        return matches
 
     def count(self) -> int:
         """Return document count in the collection. Returns -1 if unavailable."""

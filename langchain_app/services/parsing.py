@@ -201,11 +201,11 @@ def _mineru_subprocess_enabled() -> bool:
 
 
 def _mineru_subprocess_timeout_seconds() -> float:
-    raw_value = os.getenv(_MINERU_SUBPROCESS_TIMEOUT_ENV, "180")
+    raw_value = os.getenv(_MINERU_SUBPROCESS_TIMEOUT_ENV, "600")
     try:
         return max(1.0, float(raw_value))
     except (TypeError, ValueError):
-        return 180.0
+        return 600.0
 
 
 def _mineru_startup_timeout_seconds() -> float:

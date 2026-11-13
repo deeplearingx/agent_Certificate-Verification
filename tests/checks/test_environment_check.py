@@ -1,4 +1,5 @@
 import json
+import pytest
 
 from langchain_core.documents import Document
 
@@ -248,3 +249,53 @@ def test_environment_check_reviews_when_no_same_basis_temperature_requirement(tm
     assert "温度环境知识库未返回有效记录" in report
     assert "JJG 965-2013 通信用光功率计检定规程" not in report
     assert "LLM辅助" not in report
+
+
+def test_environment_reads_existing_columns_and_reviews_missing_delta(tmp_path, monkeypatch):
+    path = tmp_path / "legacy.json"
+    path.write_text(json.dumps({"properties": {"证书列表": {"items": {"properties": {
+        "仪器名称": "光功率计", "温度": "21~23℃", "相对湿度": "60%",
+        "校准依据": ["JJG 965-2013"],
+    }}}}}, ensure_ascii=False), encoding="utf-8")
+    docs = [Document(page_content="光功率计", metadata={
+        "依据": "JJG965-2013通信用光功率计检定规程", "温度": "18℃～28℃",
+        "相对湿度": "≤75%", "备注": "字段：依据",
+    })]
+    monkeypatch.setattr(environment_module, "create_temperature_retrieval_service", lambda cfg: _StubTempService(docs))
+    monkeypatch.setattr(environment_module, "verify_with_llm",
+                        lambda *args: pytest.fail("Missing requirements must not be invented by LLM"))
+    report = environment_module.check_environment(str(path))
+    assert "光功率计" in report
+    assert "| 温度 | 18℃～28℃ | 21.0~23.0℃ | PASS |" in report
+    assert "| 湿度 | ≤75% | 60.0 % | PASS |" in report
+    assert "| 温差 | 未提供要求 | 2.0 | REVIEW |" in report
+    assert "FAIL" not in report
+
+
+@pytest.mark.parametrize("value,required,item,expected", [
+    (60, "≤75%", "湿度", True), (76, "≤75%", "湿度", False),
+    (75, "<75%", "湿度", False), (20, "≥18℃", "温度", True),
+    (1, "2℃", "温差", True), (3, "2℃", "温差", False),
+    (23, "23℃", "温度", True), (5, "23℃", "温度", False),
+])
+def test_common_reference_limits(value, required, item, expected):
+    result = environment_module._check_value_in_range(value, required, item, "")
+    assert result["deterministic"]
+    assert result["pass"] is expected
+
+
+def test_entire_certificate_temperature_range_must_be_inside_requirement():
+    result = environment_module._check_value_in_range(20, "18~28℃", "温度", "℃", cert_upper=30)
+    assert result["deterministic"] and not result["pass"]
+    assert environment_module.extract_numbers_from_str("20-25℃") == [20, 25]
+
+
+def test_instrument_note_cannot_override_different_environment_basis():
+    entries = [environment_module._normalize_temperature_entry({
+        "仪器名称": "光功率计", "依据": "JJG965-2013", "温度": "18~28℃",
+        "备注": "字段：仪器名称",
+    })]
+    filtered, _ = environment_module._filter_entries_by_reference_note(
+        entries, [None], instrument_name="光功率计", model_name="OLP15", criterion="JJG 840-2015",
+    )
+    assert not filtered

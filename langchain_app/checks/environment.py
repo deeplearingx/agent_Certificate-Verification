@@ -21,6 +21,7 @@ from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import TemperatureRetrievalService, create_temperature_retrieval_service
 from langchain_app.retrieval.types import DiagnosticCode
+from langchain_app.retrieval.reference_metadata import normalize_reference_metadata
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
 from langchain_app.checks.basic_reference_match import basis_matches, entry_matches_note, pick_first
 
@@ -42,12 +43,14 @@ def extract_numbers_from_str(s: str):
     """提取字符串中的数值（支持范围如 20～25）"""
     if not s:
         return []
+    s = re.sub(r"(?<=\d)-(?=\d)", "~", s)
     s = s.replace("～", " ").replace("~", " ").replace("至", " ")
     matches = re.findall(r"-?\d+\.?\d*", s)
     return [float(x) for x in matches] if matches else []
 
 
-def _normalize_temperature_entry(metadata: Dict[str, Any]) -> Dict[str, str]:
+def _normalize_temperature_entry(metadata: Dict[str, Any], page_content: str = "") -> Dict[str, str]:
+    metadata = normalize_reference_metadata(metadata, page_content)
     return {
         "INSTRUMENT_NAME": str(metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", "") or "").strip(),
         "型号规格": str(metadata.get("型号规格", "") or metadata.get("型号", "") or metadata.get("MODEL_TYPE", "") or "").strip(),
@@ -126,7 +129,9 @@ def _filter_entries_by_reference_note(
     zipped = [
         (entry, dist)
         for entry, dist in zip(entries, distances)
-        if (
+        if basis_matches(
+            criterion, pick_first(entry, "依据", "FILE_CODE", "FILE_NAME", "文件编号", "文件名称"),
+        ) and (
             entry_matches_note(
                 entry,
                 instrument_name=instrument_name,
@@ -165,7 +170,7 @@ def _parse_range(text: str) -> Optional[tuple[float, float]]:
         return (center - delta, center + delta)
 
     # "20~25" or "20-25"
-    m = re.match(r"^\s*([-+]?\d+\.?\d*)\s*~?\s*([-+]?\d+\.?\d*)\s*$", s)
+    m = re.match(r"^\s*([-+]?\d+\.?\d*)\s*(?:~|-)\s*([-+]?\d+\.?\d*)\s*$", s)
     if m:
         a, b = float(m.group(1)), float(m.group(2))
         return (min(a, b), max(a, b))
@@ -184,6 +189,7 @@ def _check_value_in_range(
     required_text: str,
     item_name: str,
     unit: str,
+    cert_upper: Optional[float] = None,
 ) -> dict:
     """确定性比较单个环境条件值是否在要求范围内。
 
@@ -191,11 +197,32 @@ def _check_value_in_range(
         {"pass": bool, "required": str, "actual": str, "deterministic": bool,
          "detail": str} 其中 deterministic=False 表示无法用代码判断。
     """
+    if not required_text or str(required_text).strip() in {"/", "—"}:
+        return {"pass": False, "required": "未提供要求", "actual": str(cert_value) if cert_value is not None else "未知",
+                "deterministic": False, "detail": f"知识库未提供{item_name}要求，需人工复核"}
     if cert_value is None:
         return {"pass": False, "required": required_text, "actual": "未知",
-                "deterministic": True, "detail": f"证书未提供{item_name}值"}
+                "deterministic": False, "detail": f"证书未提供{item_name}值，需人工复核"}
 
-    req_range = _parse_range(required_text)
+    # Common knowledge-base limits such as ≤75%, <80%, or ≥15℃.
+    compact = re.sub(r"\s+", "", required_text).replace("％", "%")
+    compact = compact.replace("℃", "").replace("°C", "").replace("%", "")
+    upper_value = cert_upper if cert_upper is not None else cert_value
+    bound = re.fullmatch(r"(≤|<=|<|≥|>=|>)([-+]?\d+(?:\.\d+)?)", compact)
+    if bound:
+        op, limit = bound.group(1), float(bound.group(2))
+        passed = {"≤": upper_value <= limit, "<=": upper_value <= limit,
+                  "<": upper_value < limit, "≥": cert_value >= limit,
+                  ">=": cert_value >= limit, ">": cert_value > limit}[op]
+        return {"pass": passed, "required": required_text,
+                "actual": f"{cert_value}~{upper_value} {unit}" if cert_upper is not None else f"{cert_value} {unit}",
+                "deterministic": True,
+                "detail": f"证书{item_name}{'符合' if passed else '超出'}知识库限制{required_text}"}
+
+    if item_name == "温差" and re.fullmatch(r"[±+]?\d+(?:\.\d+)?", compact):
+        req_range = (0.0, abs(float(compact.lstrip("±"))))
+    else:
+        req_range = _parse_range(required_text)
     if req_range is None:
         return {"pass": False, "required": required_text,
                 "actual": f"{cert_value} {unit}",
@@ -203,14 +230,15 @@ def _check_value_in_range(
                 "detail": f"要求值'{required_text}'格式无法解析，需人工判断"}
 
     lower, upper = req_range
-    in_range = lower <= cert_value <= upper
+    in_range = lower <= cert_value <= upper_value <= upper
+    actual = f"{cert_value}~{upper_value}{unit}" if cert_upper is not None else f"{cert_value}{unit}"
     detail = (
-        f"证书值{cert_value}{unit}在要求范围[{lower}, {upper}]{unit}内"
+        f"证书值{actual}在要求范围[{lower}, {upper}]{unit}内"
         if in_range
-        else f"证书值{cert_value}{unit}超出要求范围[{lower}, {upper}]{unit}"
+        else f"证书值{actual}超出要求范围[{lower}, {upper}]{unit}"
     )
     return {"pass": in_range, "required": required_text,
-            "actual": f"{cert_value} {unit}",
+            "actual": actual,
             "deterministic": True, "detail": detail}
 
 
@@ -320,9 +348,8 @@ def check_environment(
     criteria_list = props.get("校准依据", [])
 
     current_temp_vals = extract_numbers_from_str(temp_text)
-    current_temp_val = current_temp_vals[0] if current_temp_vals else None
+    current_temp_val = min(current_temp_vals) if current_temp_vals else None
     current_hum_vals = extract_numbers_from_str(humidity_text)
-    current_hum_val = current_hum_vals[0] if current_hum_vals else None
 
     temp_service = create_temperature_retrieval_service(cfg)
     client = llm_client
@@ -342,7 +369,10 @@ def check_environment(
     report.add_section("# 第二步：环境条件核验")
 
     for criterion in criteria_list:
-        code_match = re.match(r"([A-Z]{2,}\s*\d{3,4}-\d{4})", criterion)
+        code_match = re.match(
+            r"((?:JJG|JJF|GJB)\s*(?:[（(][^）)]*[）)]\s*)?\d+(?:\.\d+)?(?:[-－—]\d{4})?)",
+            criterion, flags=re.IGNORECASE,
+        )
 
         if not code_match:
             report.add_section(f"⚠️ 未识别的依据格式：{criterion}")
@@ -374,11 +404,17 @@ def check_environment(
         # Phase 5: collect hit distances for traceability
         entry_distances = []
         for hit in temp_response:
-            db_entries.append(_normalize_temperature_entry(hit.metadata))
+            db_entries.append(_normalize_temperature_entry(hit.metadata, hit.page_content))
             entry_distances.append(hit.distance)
 
+        db_entries, entry_distances = _filter_entries_by_org(db_entries, entry_distances, cfg)
+        db_entries, entry_distances = _filter_entries_by_reference_note(
+            db_entries, entry_distances, instrument_name=instrument_name,
+            model_name=model_name, criterion=criterion,
+        )
+
         # Phase 2: METADATA_INCOMPLETE → REVIEW，不送入确定性比较或 LLM
-        if diag.code == DiagnosticCode.METADATA_INCOMPLETE:
+        if diag.code == DiagnosticCode.METADATA_INCOMPLETE and db_entries:
             report.add_section(f"## 依据 {code} 向量数据库检索结果：")
             report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {_retrieval_source_label(temp_response.collection)} | **诊断码:** {diag.code.value}")
             if diag.fallback_used:
@@ -400,18 +436,6 @@ def check_environment(
             )
             continue
 
-        # Filter entries by org (configurable) and keep only meaningful ones
-        db_entries, entry_distances = _filter_entries_by_org(
-            db_entries, entry_distances, cfg
-        )
-        db_entries, entry_distances = _filter_entries_by_reference_note(
-            db_entries,
-            entry_distances,
-            instrument_name=instrument_name,
-            model_name=model_name,
-            criterion=criterion,
-        )
-
         if not db_entries:
             report.add_section(f"## 依据 {code} 向量数据库检索结果：")
             report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {_retrieval_source_label(temp_response.collection)} | **诊断码:** {diag.code.value}")
@@ -422,7 +446,13 @@ def check_environment(
             report.add_section("|  |  |  |  |  |  |  |")
             report.add_section("")
 
-            if diag.code == DiagnosticCode.LOW_SIMILARITY:
+            if diag.code == DiagnosticCode.NO_SAME_BASIS:
+                report.add_section(
+                    f"## 依据 {code} 核验结果：\n"
+                    f"> **REVIEW / 无对应依据记录:** 当前温度知识库没有与 {code} 对应的有效要求，需人工复核。\n"
+                    + _render_environment_unavailable_table() + "\n"
+                )
+            elif diag.code == DiagnosticCode.LOW_SIMILARITY:
                 report.add_section(
                     f"## 依据 {code} 核验结果：\n"
                     f"> **REVIEW / 低相似度:** 温度知识库未返回足够相似的要求记录。\n"
@@ -461,41 +491,29 @@ def check_environment(
         hum_req = first_entry.get("相对湿度要求", "")
         range_req = first_entry.get("最大温度变化范围", "")
 
-        temp_result = _check_value_in_range(current_temp_val, temp_req, "温度", "℃")
-        hum_result = _check_value_in_range(current_hum_val, hum_req, "湿度", "%")
+        temp_result = _check_value_in_range(
+            current_temp_val, temp_req, "温度", "℃",
+            cert_upper=max(current_temp_vals) if len(current_temp_vals) > 1 else None,
+        )
+        hum_result = _check_value_in_range(
+            min(current_hum_vals) if current_hum_vals else None, hum_req, "湿度", "%",
+            cert_upper=max(current_hum_vals) if len(current_hum_vals) > 1 else None,
+        )
         # 温差：如有证书温差值则比较，否则跳过
         range_cert = extract_numbers_from_str(temp_text)
         range_cert_val = (max(range_cert) - min(range_cert)) if len(range_cert) >= 2 else None
         range_result = _check_value_in_range(range_cert_val, range_req, "温差", "℃")
 
-        all_deterministic = all(
-            r.get("deterministic", False)
-            for r in (temp_result, hum_result, range_result)
+        results = (temp_result, hum_result, range_result)
+        deterministic_table = _render_deterministic_environment_table(*results)
+        fail_note = "> **FAIL** 证书环境条件明确超出要求范围\n" if any(
+            r.get("deterministic") and not r.get("pass") for r in results
+        ) else ""
+        report.add_section(
+            f"\n## 依据 {code} 核验结果（确定性比较）：\n{fail_note}{deterministic_table}\n"
         )
-        all_pass = all(
-            r.get("pass", False)
-            for r in (temp_result, hum_result, range_result)
-        )
-
-        if all_deterministic and all_pass:
-            # 确定性比较全通过 → 直接 PASS，不调 LLM
-            deterministic_table = _render_deterministic_environment_table(
-                temp_result, hum_result, range_result
-            )
-            report.add_section(
-                f"\n## 依据 {code} 核验结果（确定性比较）：\n{deterministic_table}\n"
-            )
-        elif all_deterministic and not all_pass:
-            # 确定性比较明确超限 → FAIL（证据完整）
-            deterministic_table = _render_deterministic_environment_table(
-                temp_result, hum_result, range_result
-            )
-            report.add_section(
-                f"\n## 依据 {code} 核验结果（确定性比较）：\n"
-                f"> **FAIL** 证书环境条件明确超出要求范围\n{deterministic_table}\n"
-            )
-        else:
-            # 存在无法解析的复杂条件 → 调 LLM 做辅助判断
+        if any("格式无法解析" in r.get("detail", "") for r in results):
+            # 只有实际存在的复杂要求才调用模型；缺字段本身只标记待复核。
             llm_result = verify_with_llm(client, criterion, temp_text, humidity_text, db_entries)
             report.add_section(f"\n## 依据 {code} 核验结果（LLM辅助）：\n{llm_result}\n")
 

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
+from langchain_app.checks.basic_reference_match import basis_matches
+from langchain_app.retrieval.reference_metadata import normalize_reference_metadata
 from langchain_app.retrieval.types import (
     Diagnostic,
     DiagnosticCode,
@@ -61,7 +63,7 @@ class TemperatureRetrievalService:
         搜索温度条件要求
 
         策略（按文档规范 4.4 节）：
-          1. 优先用依据号做精确过滤（$contains on FILE_CODE）
+          1. 优先对完整集合中的依据字段做规范号匹配（兼容旧字段）
           2. 若精确过滤有结果，直接返回（依据号优先原则）
           3. 若无可，回退到仪器名称+依据的向量检索（仪器辅助召回）
 
@@ -88,30 +90,33 @@ class TemperatureRetrievalService:
                 db_dir=self.db_dir, collection=self.collection_name, topk=k,
             )
 
-        # 1. 依据号优先精确过滤（规范 4.4）
+        # 1. 直接读取依据字段，不依赖向量模型或不受支持的元数据 $contains。
         if basis_code:
             try:
-                filter_docs = self.db.similarity_search(
-                    query, k,
-                    filter_condition={"FILE_CODE": {"$contains": basis_code}},
+                filter_docs = self.db.search_by_metadata(
+                    lambda text, metadata: basis_matches(
+                        basis_code, normalize_reference_metadata(metadata, text)["依据"],
+                    ), k=k,
                 )
                 if filter_docs:
-                    if self.db.last_search_used_fallback:
-                        diagnostic = Diagnostic(
-                            code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
-                            message=f"向量模型不可用，依据号 '{basis_code}' 精确过滤降级为词法匹配",
-                            fallback_used=True,
-                        )
-                    else:
-                        diagnostic = Diagnostic(code=DiagnosticCode.OK,
-                                                message=f"依据号 '{basis_code}' 精确过滤命中")
+                    diagnostic = self._diagnose_documents(filter_docs)
+                    if diagnostic.code == DiagnosticCode.OK:
+                        diagnostic.message = f"依据号 '{basis_code}' 元数据精确匹配命中"
                     return response_from_documents(
                         query, filter_docs,
                         db_dir=self.db_dir, collection=self.collection_name, topk=k,
                         diagnostic=diagnostic,
                     )
+                if self.db.count() != 0:
+                    return response_from_documents(
+                        query, [], db_dir=self.db_dir, collection=self.collection_name, topk=k,
+                        diagnostic=Diagnostic(
+                            code=DiagnosticCode.NO_SAME_BASIS,
+                            message=f"当前温度知识库没有与依据号 '{basis_code}' 对应的记录",
+                        ),
+                    )
             except Exception:
-                pass  # 过滤失败则回退到常规搜索
+                pass  # 读取失败仍尝试常规搜索，由后续路径报告故障
 
         # 2. 检查集合是否为空
         try:
@@ -140,16 +145,8 @@ class TemperatureRetrievalService:
                 else:
                     diagnostic = Diagnostic(code=DiagnosticCode.OK)
                 # 检查关键元数据字段是否全部缺失（所有条目都没有温度/湿度/温差数据）
-                _key_temp_fields = ("温度要求", "相对湿度要求", "最大温度变化范围")
-                all_incomplete = all(
-                    not any(str(doc.metadata.get(f, "") or "").strip() for f in _key_temp_fields)
-                    for doc in docs
-                )
-                if all_incomplete:
-                    diagnostic = Diagnostic(
-                        code=DiagnosticCode.METADATA_INCOMPLETE,
-                        message="温度知识条目关键字段全部缺失（温度要求/湿度要求/温差）",
-                    )
+                if not self.db.last_search_used_fallback:
+                    diagnostic = self._diagnose_documents(docs)
             else:
                 diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
                                         message="未匹配到温度要求记录")
@@ -165,6 +162,17 @@ class TemperatureRetrievalService:
             topk=k,
             diagnostic=diagnostic,
         )
+
+    @staticmethod
+    def _diagnose_documents(docs: List[Document]) -> Diagnostic:
+        fields = ("温度要求", "相对湿度要求", "最大温度变化范围")
+        if all(not any(normalize_reference_metadata(doc.metadata, doc.page_content)[f]
+                       for f in fields) for doc in docs):
+            return Diagnostic(
+                code=DiagnosticCode.METADATA_INCOMPLETE,
+                message="温度知识条目关键字段全部缺失（温度要求/湿度要求/温差）",
+            )
+        return Diagnostic(code=DiagnosticCode.OK)
 
     def search_with_score(
         self,

@@ -102,6 +102,8 @@ def build_records(
             metadata["中类名称"] = category
         if major_cat:
             metadata["大类名称"] = major_cat
+        if note:
+            metadata["备注"] = note
 
         business_key = f"temp_{seq}_{instrument}"
         records.append((business_key, text, metadata))

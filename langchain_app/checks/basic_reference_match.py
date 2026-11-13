@@ -38,9 +38,11 @@ def clean_match_text(value: Any) -> str:
 def basis_codes(value: Any) -> set[str]:
     text = str(value or "").upper()
     codes: set[str] = set()
-    pattern = r"\b(JJG|JJF|GJB)\s*(?:[（(][^）)]*[）)])?\s*(\d+(?:\.\d+)?)"
+    pattern = r"\b(JJG|JJF|GJB)\s*(?:[（(]([^）)]*)[）)])?\s*(\d+(?:\.\d+)?)"
     for match in re.finditer(pattern, text):
-        codes.add(f"{match.group(1)}{match.group(2)}")
+        region = clean_match_text(match.group(2))
+        qualifier = f"({region})" if region else ""
+        codes.add(f"{match.group(1)}{qualifier}{match.group(3)}")
     return codes
 
 
@@ -57,7 +59,12 @@ def model_matches(cert_model: Any, kb_model: Any) -> bool:
         return False
     if kb in {"所有型号", "ALL", "/"}:
         return True
-    return cert == kb or kb in cert or cert in kb
+    # A model token must not match merely because it is a numeric prefix of
+    # another model (e.g. OLP1 versus OLP15).
+    return cert == kb or any(
+        re.search(rf"(?<![A-Z0-9]){re.escape(needle)}(?![A-Z0-9])", haystack)
+        for needle, haystack in ((kb, cert), (cert, kb))
+    )
 
 
 def instrument_matches(cert_instrument: Any, kb_instrument: Any) -> bool:

@@ -3,12 +3,22 @@ from langchain_app.checks.cycle import (
     _basis_matches,
     _cycle_entry_matches_note,
 )
+from langchain_app.checks.basic_reference_match import model_matches
+
+
+def test_models_with_same_numeric_prefix_are_not_interchangeable():
+    assert not model_matches("OLP15", "OLP1")
+    assert not model_matches("OLP1", "OLP15")
+    assert model_matches("OLP15 Model/Type", "OLP15")
+    assert model_matches("OLP15", "OLP15/OLP18")
 
 
 def test_basis_match_ignores_year_suffix():
     assert _basis_matches("JJG 965-2013 通信用光功率计检定规程", "JJG 965")
     assert _basis_matches("JJG965", "JJG 965-2013")
     assert not _basis_matches("JJG 840-2015", "JJG 965-2013")
+    assert not _basis_matches("JJF1019-2021", "JJF(浙)1019-2008")
+    assert _basis_matches("JJF（浙）1019-2008", "JJF(浙)1019")
 
 
 def test_huawei_note_model_and_basis_must_both_match():

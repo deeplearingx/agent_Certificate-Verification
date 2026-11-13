@@ -24,7 +24,7 @@ from api.knowledge_catalog import describe_catalog
 # The API process therefore enables the killable parser worker by default;
 # operators can still opt out explicitly for a controlled local benchmark.
 os.environ.setdefault("DOC_VERIFICATION_MINERU_SUBPROCESS", "1")
-os.environ.setdefault("DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS", "180")
+os.environ.setdefault("DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS", "600")
 # Reuse only an MD cache whose sidecar proves the uploaded PDF has the same
 # SHA-256 and byte size.  This keeps Streamlit regression runs deterministic
 # without allowing same-named certificates to cross-contaminate one another.
@@ -272,6 +272,10 @@ def _mark_task_timeout(task_id: str) -> None:
         task["status"] = "failed"
         task["current_step"] = "timeout"
         task["updated_at"] = _utc_now()
+        task["finished_at"] = task["updated_at"]
+        # The list endpoint reads SQLite, not TASKS. Persist the terminal state
+        # here even when the verification thread never reaches its finally block.
+        task_store.save(Path(task["pdf_path"]).parent.parent, task)
 
 
 def _build_config_for_task(task_id: str) -> AppConfig:

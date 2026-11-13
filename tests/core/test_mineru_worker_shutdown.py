@@ -8,6 +8,15 @@ import time
 from langchain_app.services import parsing
 
 
+def test_parser_budget_allows_complex_pdfs_and_honors_override(monkeypatch):
+    monkeypatch.delenv("DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS", raising=False)
+    assert parsing._mineru_subprocess_timeout_seconds() == 600
+    monkeypatch.setenv("DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS", "240")
+    assert parsing._mineru_subprocess_timeout_seconds() == 240
+    monkeypatch.setenv("DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS", "invalid")
+    assert parsing._mineru_subprocess_timeout_seconds() == 600
+
+
 def test_shutdown_does_not_wait_for_a_pipe_held_by_a_descendant(monkeypatch):
     """Model a reader holding stdout's lock after the worker has exited."""
     entered = threading.Event()

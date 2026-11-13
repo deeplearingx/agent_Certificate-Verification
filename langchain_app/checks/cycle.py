@@ -22,6 +22,7 @@ from langchain_app.utils import get_app_config, AppConfig, coerce_app_config
 from langchain_app.core import LLMClient, VerificationReport
 from langchain_app.retrieval import CycleRetrievalService, create_cycle_retrieval_service
 from langchain_app.retrieval.types import DiagnosticCode
+from langchain_app.retrieval.reference_metadata import normalize_reference_metadata
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
 from langchain_app.checks.basic_reference_match import (
     basis_codes as _shared_basis_codes,
@@ -513,7 +514,7 @@ def check_cycle_reasonableness(
             else:
                 db_entries = []
                 for hit in huawei_response:
-                    metadata = hit.metadata
+                    metadata = normalize_reference_metadata(hit.metadata, hit.page_content)
                     db_entries.append({
                         "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
                         "型号规格": metadata.get("型号规格", "") or metadata.get("MODEL_TYPE", ""),
@@ -553,7 +554,7 @@ def check_cycle_reasonableness(
             else:
                 db_entries = []
                 for hit in general_response:
-                    metadata = hit.metadata
+                    metadata = normalize_reference_metadata(hit.metadata, hit.page_content)
                     db_entries.append({
                         "仪器名称": metadata.get("仪器名称", "") or metadata.get("INSTRUMENT_NAME", ""),
                         "型号规格": metadata.get("型号规格", "") or metadata.get("MODEL_TYPE", ""),
@@ -606,19 +607,23 @@ def check_cycle_reasonableness(
                 "_retrieval_collection", "_retrieval_db_dir",
             ) if result.get(k)}
 
-            # 默认值也用确定性比较（可以比较则不调 LLM）
-            result = _try_deterministic_then_llm(default_entry, "默认标准(兜底)")
-            result["policy_fallback"] = True
+            # 无正式依据时只展示默认值对比；不让模型补造适用周期。
+            comparison = _compare_cycle_periods(report_cycle, default_cycle, "默认标准(兜底)")
+            result = {
+                "find": 1, "policy_fallback": True, "deterministic": True,
+                "reason": "未匹配到适用的知识库周期记录；默认周期仅供参考，需人工复核。",
+                "table": _render_cycle_deterministic_table([comparison]) if comparison else "",
+            }
+            # 默认周期不是该仪器的正式依据；即便数值不同也只能待复核。
+            result["table"] = re.sub(
+                r"\|\s*(?:PASS|FAIL)\s*\|", "| REVIEW |", result.get("table", ""),
+            )
 
             # 恢复前置检索异常信息
             for k, v in _prev_errors.items():
                 result[k] = v
 
-            if result.get("find", 0) == 1:
-                all_db_entries.extend(default_entry)
-            else:
-                result["find"] = 1
-                all_db_entries.extend(default_entry)
+            all_db_entries.extend(default_entry)
 
             # Phase 5: retrieval traceability for policy fallback
             if "_retrieval_code" not in result:

@@ -164,6 +164,46 @@ def test_cycle_policy_fallback_with_default(tmp_path, monkeypatch):
     assert "REVIEW" in report
 
 
+def test_cycle_default_mismatch_cannot_fail_without_matched_reference(tmp_path, monkeypatch):
+    json_path = _make_json(tmp_path, {
+        "仪器名称": "未知仪器", "建议校准周期": "6个月",
+        "校准依据": ["JJF 1957-2021"], "委托单位": "普通客户",
+    })
+    monkeypatch.setattr(cycle_module, "create_cycle_retrieval_service", lambda cfg: _StubCycleService())
+    report = cycle_module.check_cycle_reasonableness(json_path)
+    assert "政策兜底" in report and "REVIEW" in report
+    assert "| FAIL |" not in report and "| PASS |" not in report
+
+
+def test_cycle_missing_period_and_reference_cannot_be_invented_by_llm(tmp_path, monkeypatch):
+    json_path = _make_json(tmp_path, {
+        "仪器名称": "未知仪器", "校准依据": ["JJF 1957-2021"], "委托单位": "普通客户",
+    })
+    monkeypatch.setattr(cycle_module, "create_cycle_retrieval_service", lambda cfg: _StubCycleService())
+    monkeypatch.setattr(cycle_module, "verify_cycle_with_llm",
+                        lambda *args: pytest.fail("No reference must remain REVIEW"))
+    report = cycle_module.check_cycle_reasonableness(json_path)
+    assert "政策兜底" in report and "需人工复核" in report
+
+
+def test_cycle_uses_instrument_name_stored_as_document_text(tmp_path, monkeypatch):
+    json_path = _make_json(tmp_path, {
+        "仪器名称": "光功率计", "建议校准周期": "12个月",
+        "校准依据": ["JJG 965-2013"], "委托单位": "普通客户",
+    })
+    doc = Document(page_content="光功率计", metadata={
+        "依据": "JJG965-2013", "建议校准周期": "1年", "备注": "字段：仪器名称",
+    })
+    stub = _StubCycleService(general_map={
+        "光功率计 JJG 965-2013": response_from_documents("test", [doc]),
+    })
+    monkeypatch.setattr(cycle_module, "create_cycle_retrieval_service", lambda cfg: stub)
+    report = cycle_module.check_cycle_reasonableness(json_path)
+    assert "光功率计 / JJG965-2013" in report
+    assert "政策兜底" not in report
+    assert "| PASS |" in report
+
+
 # ── 华为库优先 ──────────────────────────────────────────
 
 def test_cycle_huawei_priority(tmp_path, monkeypatch):

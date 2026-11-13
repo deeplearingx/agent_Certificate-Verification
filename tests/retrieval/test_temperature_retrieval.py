@@ -40,6 +40,12 @@ class _FakeDb:
             return self.filter_result
         return self.docs
 
+    def search_by_metadata(self, predicate, k=5):
+        if self.search_error:
+            raise self.search_error
+        candidates = self.filter_result if self.filter_result is not None else self.docs
+        return [doc for doc in candidates if predicate(doc.page_content, doc.metadata)][:k]
+
     @property
     def last_search_used_fallback(self):
         return self._last_search_used_fallback
@@ -143,7 +149,7 @@ def test_temperature_unexpected_error(service):
 # ── basis_code 精确过滤优先（规范 4.4） ─────────────────
 
 def test_temperature_basis_code_exact_filter(service):
-    """提供 basis_code → 先用 $contains 精确过滤，命中则返回（不走向量检索）。"""
+    """提供 basis_code → 按规范号读取元数据，命中则无需向量检索。"""
     filtered = [
         Document(page_content="JJG 1234-2020 温度要求", metadata={
             "仪器名称": "测试仪器A",
@@ -168,11 +174,11 @@ def test_temperature_basis_code_exact_filter(service):
     )
     # 应返回精确过滤结果
     assert resp.diagnostic.code == DiagnosticCode.OK
-    assert fake_db.last_filter_condition == {"FILE_CODE": {"$contains": "JJG 1234-2020"}}
+    assert fake_db.last_filter_condition is None
 
 
-def test_temperature_basis_code_fallback_to_vector(service):
-    """basis_code 精确过滤无结果 → 回退到常规向量检索。"""
+def test_temperature_missing_basis_does_not_use_unrelated_vector_hits(service):
+    """集合中没有同依据记录时，不把相似仪器当成可用要求。"""
     filtered = []
     fallback_docs = [
         Document(page_content="温度要求 20±5", metadata={
@@ -189,9 +195,8 @@ def test_temperature_basis_code_fallback_to_vector(service):
     resp = service.search_temperature_requirements(
         "测试仪器B", criterion="JJG 5678-2020", k=3, basis_code="JJG 9999-2020",
     )
-    # basis_code 无结果 → 回退到向量检索 → OK
-    assert resp.diagnostic.code == DiagnosticCode.OK
-    assert len(list(resp)) == 1
+    assert resp.diagnostic.code == DiagnosticCode.NO_SAME_BASIS
+    assert not resp.hits
 
 
 # ── 工厂函数 ────────────────────────────────────────────
@@ -229,8 +234,8 @@ def test_temperature_embedding_unavailable(service):
     assert len(list(resp)) == 1
 
 
-def test_temperature_basis_code_embedding_unavailable(service):
-    """依据号精确过滤时向量搜索降级 → EMBEDDING_UNAVAILABLE + fallback_used=True。"""
+def test_temperature_exact_metadata_lookup_needs_no_embedding(service):
+    """精确读取元数据不依赖向量模型，不应误报为降级或系统异常。"""
     filtered = [
         Document(page_content="JJG 1234-2020 温度要求", metadata={
             "仪器名称": "测试仪器A",
@@ -247,5 +252,24 @@ def test_temperature_basis_code_embedding_unavailable(service):
     resp = service.search_temperature_requirements(
         "测试仪器", criterion="JJG 1234-2020", k=3, basis_code="JJG 1234-2020",
     )
-    assert resp.diagnostic.code == DiagnosticCode.EMBEDDING_UNAVAILABLE
-    assert resp.diagnostic.fallback_used is True
+    assert resp.diagnostic.code == DiagnosticCode.OK
+    assert resp.diagnostic.fallback_used is False
+
+
+def test_temperature_legacy_columns_are_not_incomplete(service):
+    service.db = _FakeDb(docs=[Document(page_content="光功率计", metadata={
+        "依据": "JJG965-2013通信用光功率计检定规程",
+        "温度": "18℃～28℃", "相对湿度": "≤75%",
+        "Unnamed: 6": "温度变化不超过±1℃",
+    })])
+    resp = service.search_temperature_requirements("光功率计", basis_code="JJG 965-2013")
+    assert resp.diagnostic.code == DiagnosticCode.OK
+    assert len(resp) == 1
+
+
+def test_temperature_exact_hit_with_missing_requirements_still_reviews(service):
+    service.db = _FakeDb(docs=[Document(page_content="光功率计", metadata={
+        "依据": "JJG965-2013", "温度": "/", "相对湿度": "nan",
+    })])
+    resp = service.search_temperature_requirements("光功率计", basis_code="JJG 965-2013")
+    assert resp.diagnostic.code == DiagnosticCode.METADATA_INCOMPLETE

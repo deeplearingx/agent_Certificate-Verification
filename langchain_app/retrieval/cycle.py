@@ -5,9 +5,12 @@
 """
 
 from pathlib import Path
+import re
 from typing import List, Dict, Any, Optional
 from langchain_core.documents import Document
 from langchain_app.core import VectorDatabase
+from langchain_app.checks.basic_reference_match import basis_codes, entry_matches_note
+from langchain_app.retrieval.reference_metadata import normalize_reference_metadata
 from langchain_app.retrieval.types import (
     Diagnostic,
     DiagnosticCode,
@@ -103,25 +106,11 @@ class CycleRetrievalService:
             pass
 
         try:
-            docs = self.general_db.similarity_search(query, k)
+            docs = self._search_reference_rows(self.general_db, query, k)
+            exact_match = bool(docs)
+            if not docs and not basis_codes(query):
+                docs = self.general_db.similarity_search(query, k)
         except Exception as exc:
-            docs = self._search_with_fallback(
-                self.general_db_dir,
-                ["general_cycle_data", "general_cycle"],
-                query, k,
-            )
-            if docs:
-                return response_from_documents(
-                    query, docs,
-                    db_dir=self.general_db_dir,
-                    collection=self.general_collection_name,
-                    topk=k,
-                    diagnostic=Diagnostic(
-                        code=DiagnosticCode.OK,
-                        message=f"向量搜索异常，已降级为词法匹配: {exc}",
-                        fallback_used=True,
-                    ),
-                )
             return response_from_documents(
                 query, [],
                 db_dir=self.general_db_dir,
@@ -129,13 +118,13 @@ class CycleRetrievalService:
                 topk=k,
                 diagnostic=Diagnostic(
                     code=DiagnosticCode.UNEXPECTED_ERROR,
-                    message=f"向量搜索和词法降级均失败: {exc}",
+                    message=f"当前通用周期集合读取失败: {exc}",
                 ),
             )
 
         if docs:
             # 规范 §4.3: 向量搜索不可用时，词法降级应标记 REVIEW/EMBEDDING_UNAVAILABLE
-            if self.general_db.last_search_used_fallback:
+            if not exact_match and self.general_db.last_search_used_fallback:
                 diagnostic = Diagnostic(
                     code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
                     message="向量模型不可用，已降级为词法匹配",
@@ -144,8 +133,10 @@ class CycleRetrievalService:
             else:
                 diagnostic = Diagnostic(code=DiagnosticCode.OK)
         else:
-            diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
-                                    message="未匹配到通用周期记录")
+            diagnostic = Diagnostic(
+                code=DiagnosticCode.NO_SAME_BASIS if basis_codes(query) else DiagnosticCode.LOW_SIMILARITY,
+                message="未匹配到与证书仪器/型号/依据规则一致的通用周期记录",
+            )
 
         return response_from_documents(
             query, docs,
@@ -196,25 +187,11 @@ class CycleRetrievalService:
             pass
 
         try:
-            docs = self.huawei_db.similarity_search(query, k)
+            docs = self._search_reference_rows(self.huawei_db, query, k)
+            exact_match = bool(docs)
+            if not docs and not basis_codes(query):
+                docs = self.huawei_db.similarity_search(query, k)
         except Exception as exc:
-            docs = self._search_with_fallback(
-                self.huawei_db_dir,
-                ["huawei_cycle_data", "huawei_cycle"],
-                query, k,
-            )
-            if docs:
-                return response_from_documents(
-                    query, docs,
-                    db_dir=self.huawei_db_dir,
-                    collection=self.huawei_collection_name,
-                    topk=k,
-                    diagnostic=Diagnostic(
-                        code=DiagnosticCode.OK,
-                        message=f"向量搜索异常，已降级为词法匹配: {exc}",
-                        fallback_used=True,
-                    ),
-                )
             return response_from_documents(
                 query, [],
                 db_dir=self.huawei_db_dir,
@@ -222,13 +199,13 @@ class CycleRetrievalService:
                 topk=k,
                 diagnostic=Diagnostic(
                     code=DiagnosticCode.UNEXPECTED_ERROR,
-                    message=f"向量搜索和词法降级均失败: {exc}",
+                    message=f"当前华为周期集合读取失败: {exc}",
                 ),
             )
 
         if docs:
             # 规范 §4.3: 向量搜索不可用时，词法降级应标记 REVIEW/EMBEDDING_UNAVAILABLE
-            if self.huawei_db.last_search_used_fallback:
+            if not exact_match and self.huawei_db.last_search_used_fallback:
                 diagnostic = Diagnostic(
                     code=DiagnosticCode.EMBEDDING_UNAVAILABLE,
                     message="向量模型不可用，已降级为词法匹配",
@@ -237,8 +214,10 @@ class CycleRetrievalService:
             else:
                 diagnostic = Diagnostic(code=DiagnosticCode.OK)
         else:
-            diagnostic = Diagnostic(code=DiagnosticCode.LOW_SIMILARITY,
-                                    message="未匹配到华为周期记录")
+            diagnostic = Diagnostic(
+                code=DiagnosticCode.NO_SAME_BASIS if basis_codes(query) else DiagnosticCode.LOW_SIMILARITY,
+                message="未匹配到与证书仪器/型号/依据规则一致的华为周期记录",
+            )
 
         return response_from_documents(
             query, docs,
@@ -297,37 +276,16 @@ class CycleRetrievalService:
             "huawei": self.huawei_db.get_collection_info()
         }
 
-    def _search_with_fallback(self, db_dir: str, collection_names: List[str], query: str, k: int) -> List[Document]:
-        """Fallback to whichever collection name exists in the persisted DB."""
-        import chromadb
-        from chromadb.config import Settings
-
-        client = chromadb.PersistentClient(path=db_dir, settings=Settings(anonymized_telemetry=False))
-        for collection_name in collection_names:
-            try:
-                collection = client.get_collection(collection_name)
-            except Exception:
-                continue
-
-            try:
-                data = collection.get(limit=k, offset=0, include=["documents", "metadatas"])
-            except Exception:
-                continue
-
-            documents = data.get("documents") or []
-            metadatas = data.get("metadatas") or []
-            if not documents:
-                continue
-
-            scored = []
-            for doc_text, metadata in zip(documents, metadatas):
-                text = f"{doc_text or ''} {metadata or {}}"
-                score = 1.0 if query and query in text else 0.5
-                scored.append((Document(page_content=doc_text or "", metadata=metadata or {}), score))
-            scored.sort(key=lambda item: item[1], reverse=True)
-            return [doc for doc, _ in scored[:k]]
-
-        return []
+    @staticmethod
+    def _search_reference_rows(db: VectorDatabase, query: str, k: int) -> List[Document]:
+        """Apply reference-table rules before truncating to top-k candidates."""
+        name_or_model = re.split(r"\s+(?=JJ[FG]|GJB)", query, maxsplit=1)[0]
+        return db.search_by_metadata(
+            lambda text, metadata: entry_matches_note(
+                normalize_reference_metadata(metadata, text),
+                instrument_name=name_or_model, model_name=name_or_model, criterion=query,
+            ), k=k,
+        )
 
 
 # ==================== 工厂函数 ====================
