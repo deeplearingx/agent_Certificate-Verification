@@ -577,7 +577,22 @@ def _stop_mineru_worker() -> None:
         return
     try:
         if process.poll() is None:
-            process.terminate()
+            if sys.platform.startswith("win"):
+                # MinerU starts multiprocessing children which inherit stdout.
+                # Stopping only their parent leaves the output reader blocked.
+                try:
+                    subprocess.run(
+                        ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if process.poll() is None:
+                process.terminate()
             try:
                 process.wait(timeout=5)
             except subprocess.TimeoutExpired:
@@ -585,12 +600,18 @@ def _stop_mineru_worker() -> None:
                 process.wait(timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         pass
-    for stream in (process.stdin, process.stdout, process.stderr):
-        try:
-            if stream is not None:
-                stream.close()
-        except OSError:
-            pass
+    def close_streams() -> None:
+        # TextIOWrapper.close() can wait indefinitely for another thread's
+        # readline lock if a surviving child still holds the pipe open. Never
+        # let stream cleanup prevent the task's timeout/fallback from running.
+        for stream in (process.stdin, process.stdout, process.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except OSError:
+                pass
+
+    threading.Thread(target=close_streams, daemon=True, name="mineru-worker-cleanup").start()
 
 
 def _read_mineru_worker_output(process, responses: queue.Queue) -> None:
