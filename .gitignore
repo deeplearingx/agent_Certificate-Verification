@@ -21,6 +21,9 @@ __pycache__/
 .pytest_*/
 .mypy_cache/
 .ruff_cache/
+frontend/node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
 .coverage
 htmlcov/
 
@@ -89,6 +92,9 @@ d*/
 *.json
 !tests/**/*.json
 !config/**/*.json
+!frontend/package.json
+!frontend/package-lock.json
+!frontend/tsconfig.json
 
 # Superseded root migration notes; formal docs live under docs/.
 /FIXES_SUMMARY.md

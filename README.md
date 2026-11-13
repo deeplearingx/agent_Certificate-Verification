@@ -237,7 +237,25 @@ uvicorn api.app:APP --host 0.0.0.0 --port 8000
 - `POST /api/v1/tasks/{task_id}/cancel`：取消任务。
 - `GET /api/v1/tasks/{task_id}/report`：获取报告。
 
-### 3. 直接运行 Streamlit UI（推荐）
+### 3. 运行 React 工作台（推荐）
+
+先启动 FastAPI，然后在另一个终端运行：
+
+```bash
+cd frontend
+npm ci
+npm run dev
+```
+
+打开 `http://localhost:5173`。开发服务器将 `/api` 请求转发到 `http://127.0.0.1:8000`。生产环境可使用 `docker compose -f docker-compose.prod.yml up --build`，由 Nginx 提供 React 页面并转发 API。
+
+工作台包含数据总览、上传与任务、证书记录、证书详情和知识库同步。任务、五项核验原始结果与报告元数据保存在 `local_pdf/tasks.sqlite3`，上传的 PDF 与报告仍保存在原有数据目录。总览在一个页面显示核验结论、需关注证书画像、每日趋势、仪器类别与核验项、参数点数与处理耗时，以及依据库状态；画像中的每份证书只归入一个主要问题类别。当前五项结果仍由 Markdown 中的明确状态标记保守归类；无法可靠归类的记录单列为“待归类”，不会把“任务完成”直接显示为“证书通过”。历史文件若未经过新版任务接口，不会自动进入分析库。证书原文的逐项 PDF 坐标定位尚未提供。
+
+新增接口：`GET /api/v1/tasks`、`GET /api/v1/analytics?start=YYYY-MM-DD&end=YYYY-MM-DD&instrument=...`、`GET /api/v1/overview`、`GET /api/v1/tasks/{task_id}/pdf`、`GET /api/v1/tasks/{task_id}/checks`、`POST /api/v1/tasks/{task_id}/review`、`GET /api/v1/tasks/{task_id}/reviews`、`GET /api/v1/knowledge-base/status`。人工处理记录包含填写的处理人、理由和时间；当前没有登录鉴权，处理人字段不能替代可信身份审计。
+
+知识库页面提供四类 Excel 增量同步，以及 CNAS PDF 的两步入库：先调用 `POST /api/v1/knowledge-base/cnas/parse` 上传并预览结构化结果，再调用 `POST /api/v1/knowledge-base/cnas/sync` 确认同步。解析中间文件保存在配置的 CNAS 中间文件目录，提交同步时会验证格式、溯源和解析器版本；同一解析任务不能重复同步。知识库状态与检索诊断分别由 `GET /api/v1/knowledge-base/status` 和 `GET /api/v1/knowledge-base/search` 提供。
+
+### 4. 直接运行旧版 Streamlit UI
 
 ```bash
 streamlit run langchain_app/app.py --server.port 8502
@@ -246,7 +264,7 @@ streamlit run langchain_app/app.py --server.port 8502
 `langchain_app/app.py` 是前后端一体的 Streamlit 应用，直接加载模型和核验流程，
 无需额外启动后端。
 
-### 4. Docker 运行
+### 5. Docker 运行
 
 本地 compose：
 

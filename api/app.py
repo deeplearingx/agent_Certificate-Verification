@@ -2,17 +2,23 @@ from __future__ import annotations
 
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Lock, Timer
 from typing import Any, Optional
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from langchain_app.core import PipelineHooks, load_shared_embedder, run_verification
 from langchain_app.utils import AppConfig, get_app_config
+from api import task_store
+from api import cnas_uploads
+from api.analytics import build_analytics
+from api.knowledge_catalog import describe_catalog
 
 # MinerU may block inside a native/CUDA call without raising an exception.
 # The API process therefore enables the killable parser worker by default;
@@ -39,6 +45,7 @@ TASKS: dict[str, dict[str, Any]] = {}
 EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="verify-api")
 EMBEDDER_LOCK = Lock()
 EMBEDDER_CACHE: dict[str, Any] = {}
+CNAS_SYNC_LOCK = Lock()
 
 
 class HealthResponse(BaseModel):
@@ -68,6 +75,27 @@ class TaskStatusResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     report_path: Optional[str] = None
+    review_status: Optional[str] = None
+    review_note: Optional[str] = None
+    reviewed_at: Optional[str] = None
+
+
+class TaskListResponse(BaseModel):
+    items: list[TaskStatusResponse]
+    total: int
+
+
+class VerificationSettingsResponse(BaseModel):
+    model: str
+    temperature: float
+    max_tokens: int
+    topk: int
+
+
+class ReviewRequest(BaseModel):
+    status: str
+    note: str = ""
+    reviewer: str = ""
 
 
 class ReportResponse(BaseModel):
@@ -104,15 +132,26 @@ def _serialize_task(task: dict[str, Any]) -> TaskStatusResponse:
         warnings=list(task.get("warnings", [])),
         errors=list(task.get("errors", [])),
         report_path=task.get("report_path"),
+        review_status=task.get("review_status"),
+        review_note=task.get("review_note"),
+        reviewed_at=task.get("reviewed_at"),
     )
 
 
 def _get_task(task_id: str) -> dict[str, Any]:
     with TASK_LOCK:
         task = TASKS.get(task_id)
-        if not task:
-            raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+    if task:
         return task
+    task = task_store.get(get_app_config().ensure_directories().local_pdf_dir, task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail=f"Task not found: {task_id}")
+    if task["status"] in {"pending", "running", "cancelling"}:
+        task["status"] = "failed"
+        task["current_step"] = "interrupted"
+        task["errors"].append("API 服务重启，任务已中断；请重新提交。")
+        task_store.save(get_app_config().ensure_directories().local_pdf_dir, task)
+    return task
 
 
 def _create_task_record(task_id: str, pdf_path: Path, original_name: str, config: AppConfig) -> str:
@@ -131,12 +170,18 @@ def _create_task_record(task_id: str, pdf_path: Path, original_name: str, config
         "logs": [],
         "warnings": [],
         "errors": [],
+        "checks": {},
+        "finished_at": None,
         "stop_event": Event(),
         "config_overrides": {},
         "config_root": str(config.root_dir),
+        "review_status": None,
+        "review_note": None,
+        "reviewed_at": None,
     }
     with TASK_LOCK:
         TASKS[task_id] = record
+    task_store.save(config.local_pdf_dir, record)
     return task_id
 
 
@@ -148,11 +193,14 @@ def _update_task(task_id: str, **changes: Any) -> None:
         # late lifecycle updates from that worker so the API cannot report a
         # contradictory state such as ``failed`` + ``Verification completed``.
         if task.get("status") == "failed" and any(
-            key in changes for key in ("status", "progress", "current_step", "report", "report_path")
+            key in changes for key in ("status", "progress", "current_step", "report", "report_path", "checks")
         ):
             return
         task.update(changes)
         task["updated_at"] = _utc_now()
+        if changes.get("status") in {"completed", "failed", "cancelled"} and not task.get("finished_at"):
+            task["finished_at"] = task["updated_at"]
+        task_store.save(Path(task["pdf_path"]).parent.parent, task)
 
 
 def _append_task_message(task_id: str, key: str, message: str) -> None:
@@ -163,6 +211,7 @@ def _append_task_message(task_id: str, key: str, message: str) -> None:
         if len(bucket) > 200:
             del bucket[:-200]
         task["updated_at"] = _utc_now()
+        task_store.save(Path(task["pdf_path"]).parent.parent, task)
 
 
 def _task_hooks(task_id: str) -> PipelineHooks:
@@ -267,6 +316,7 @@ def _run_verification_task(task_id: str) -> None:
             hooks=_task_hooks(task_id),
             stop_event=stop_event,
             embedder=embedder,
+            on_result=lambda state: _update_task(task_id, checks=state.get_all_results()),
         )
 
         with TASK_LOCK:
@@ -368,6 +418,60 @@ def health() -> HealthResponse:
     )
 
 
+@APP.get("/api/v1/tasks", response_model=TaskListResponse)
+def list_tasks(limit: int = 50, offset: int = 0, search: str = "", active: bool = False) -> TaskListResponse:
+    with TASK_LOCK:
+        active_ids = set(TASKS)
+    task_store.mark_interrupted(get_app_config().ensure_directories().local_pdf_dir, active_ids)
+    items, total = task_store.list_tasks(
+        get_app_config().ensure_directories().local_pdf_dir,
+        limit=max(1, min(limit, 200)), offset=max(0, offset), search=search.strip(),
+        statuses=("pending", "running", "cancelling") if active else (),
+    )
+    return TaskListResponse(items=[_serialize_task(item) for item in items], total=total)
+
+
+@APP.get("/api/v1/verification-settings", response_model=VerificationSettingsResponse)
+def verification_settings() -> VerificationSettingsResponse:
+    config = get_app_config()
+    return VerificationSettingsResponse(
+        model=config.model, temperature=config.temperature,
+        max_tokens=config.max_tokens, topk=config.topk,
+    )
+
+
+@APP.get("/api/v1/overview")
+def overview() -> dict[str, Any]:
+    root = get_app_config().ensure_directories().local_pdf_dir
+    with TASK_LOCK:
+        active_ids = set(TASKS)
+    task_store.mark_interrupted(root, active_ids)
+    items, total = task_store.list_tasks(root, limit=8)
+    counts = {state: 0 for state in ("pending", "running", "completed", "failed", "cancelled", "cancelling")}
+    counts.update(task_store.status_counts(root))
+    return {"total": total, "counts": counts, "recent": [_serialize_task(item).model_dump() for item in items]}
+
+
+@APP.get("/api/v1/analytics")
+def analytics(start: Optional[str] = None, end: Optional[str] = None, instrument: str = "") -> dict[str, Any]:
+    today = datetime.now(timezone(timedelta(hours=8))).date()
+    try:
+        end_date = date.fromisoformat(end) if end else today
+        start_date = date.fromisoformat(start) if start else end_date - timedelta(days=29)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="日期格式应为 YYYY-MM-DD") from exc
+    if start_date > end_date or (end_date - start_date).days > 366:
+        raise HTTPException(status_code=400, detail="日期范围应为 1 至 367 天")
+    root = get_app_config().ensure_directories().local_pdf_dir
+    with TASK_LOCK:
+        active_ids = set(TASKS)
+    task_store.mark_interrupted(root, active_ids)
+    return build_analytics(
+        task_store.analytics_rows(root),
+        start=start_date.isoformat(), end=end_date.isoformat(), instrument=instrument.strip(),
+    )
+
+
 @APP.post("/api/v1/tasks/verify", response_model=TaskCreateResponse, status_code=202)
 async def submit_verification_task(
     file: UploadFile = File(...),
@@ -462,6 +566,55 @@ def get_task_report(task_id: str) -> ReportResponse:
     )
 
 
+@APP.get("/api/v1/tasks/{task_id}/pdf")
+def get_task_pdf(task_id: str) -> FileResponse:
+    task = _get_task(task_id)
+    path = Path(task["pdf_path"])
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="PDF source not found")
+    return FileResponse(path, media_type="application/pdf", filename=task["filename"], content_disposition_type="inline")
+
+
+@APP.get("/api/v1/tasks/{task_id}/checks")
+def get_task_checks(task_id: str) -> dict[str, Optional[str]]:
+    return _get_task(task_id).get("checks") or {}
+
+
+@APP.post("/api/v1/tasks/{task_id}/review", response_model=TaskStatusResponse)
+def review_task(task_id: str, request: ReviewRequest) -> TaskStatusResponse:
+    if request.status not in {"confirmed", "rejected", "needs_followup"}:
+        raise HTTPException(status_code=400, detail="Invalid review status")
+    if not request.note.strip():
+        raise HTTPException(status_code=400, detail="Review note is required")
+    if not request.reviewer.strip():
+        raise HTTPException(status_code=400, detail="Reviewer is required")
+    task = _get_task(task_id)
+    if task["status"] != "completed":
+        raise HTTPException(status_code=409, detail="Only completed tasks can be reviewed")
+    with TASK_LOCK:
+        live = TASKS.get(task_id)
+        if live:
+            live.update(review_status=request.status, review_note=request.note.strip(), reviewed_at=_utc_now())
+            live["updated_at"] = _utc_now()
+            task = live
+        else:
+            task.update(review_status=request.status, review_note=request.note.strip(), reviewed_at=_utc_now())
+            task["updated_at"] = _utc_now()
+        task_store.save(Path(task["pdf_path"]).parent.parent, task)
+        task_store.add_review(
+            Path(task["pdf_path"]).parent.parent, task_id=task_id,
+            status=request.status, note=request.note.strip(), reviewer=request.reviewer.strip(),
+            created_at=task["reviewed_at"],
+        )
+    return _serialize_task(task)
+
+
+@APP.get("/api/v1/tasks/{task_id}/reviews")
+def get_task_reviews(task_id: str) -> list[dict[str, Any]]:
+    task = _get_task(task_id)
+    return task_store.list_reviews(Path(task["pdf_path"]).parent.parent, task_id)
+
+
 # ── 知识库同步 ────────────────────────────────────────
 
 _KB_CONFIG: dict[str, dict[str, str]] = {
@@ -500,6 +653,55 @@ _KB_CONFIG: dict[str, dict[str, str]] = {
 }
 
 
+_CNAS_KB_CONFIG = {
+    "db_dir_env": "CNAS_DB_DIR",
+    "db_dir_default": "vector_db/cnas_calibration",
+    "collection": "calibration_data",
+    "label": "CNAS能力",
+}
+
+
+@APP.get("/api/v1/knowledge-base/status")
+def knowledge_base_status() -> list[dict[str, Any]]:
+    return describe_catalog(
+        get_app_config().root_dir, {**_KB_CONFIG, "cnas": _CNAS_KB_CONFIG}
+    )
+
+
+@APP.get("/api/v1/knowledge-base/search")
+def search_knowledge_base(kb_type: str, query: str, limit: int = 5) -> dict[str, Any]:
+    specs = {**_KB_CONFIG, "cnas": _CNAS_KB_CONFIG}
+    if kb_type not in specs:
+        raise HTTPException(status_code=400, detail="未知知识库类型")
+    query = query.strip()
+    if not query or len(query) > 200:
+        raise HTTPException(status_code=400, detail="请输入不超过 200 字的检索内容")
+    catalog = next(item for item in knowledge_base_status() if item["type"] == kb_type)
+    if not catalog["usable"]:
+        raise HTTPException(status_code=409, detail="该知识库尚无可检索条目")
+    config = get_app_config()
+    spec = specs[kb_type]
+    configured = Path(os.getenv(spec["db_dir_env"], spec["db_dir_default"]))
+    directory = configured if configured.is_absolute() else config.root_dir / configured
+    try:
+        from langchain_app.core.vector_db import VectorDatabase
+
+        db = VectorDatabase(
+            collection_name=catalog["collection"],
+            persist_directory=str(directory),
+            embedding_function=_get_shared_embedder(str(config.embed_model_path)),
+        )
+        matches = db.similarity_search_with_score(query, k=max(1, min(limit, 10)))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"知识库检索失败：{exc}") from exc
+    hits = []
+    for document, score in matches:
+        metadata = document.metadata or {}
+        source = next((str(metadata[key]) for key in ("source_file", "FILE_CODE", "file_code", "依据") if metadata.get(key)), "未标注来源")
+        hits.append({"content": document.page_content[:900], "source": source, "distance": round(float(score), 4)})
+    return {"type": kb_type, "query": query, "used_fallback": db.last_search_used_fallback, "hits": hits}
+
+
 class SyncResponse(BaseModel):
     success: bool
     kb_version: str
@@ -511,6 +713,116 @@ class SyncResponse(BaseModel):
     duration_seconds: float = 0.0
     total_after_sync: int = 0
     needs_rebuild: bool = False
+
+
+class CnasSyncRequest(BaseModel):
+    parse_id: str
+    kb_version: str = ""
+
+
+@APP.post("/api/v1/knowledge-base/cnas/parse")
+async def parse_cnas_upload(
+    file: UploadFile = File(...),
+    force_reparse: bool = Form(default=False),
+) -> dict[str, Any]:
+    if not file.filename or not file.filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="仅支持 PDF 文件")
+    config = get_app_config()
+    parse_id = str(uuid4())
+    upload_dir = config.local_pdf_dir / "_cnas_uploads" / parse_id
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    filename = _safe_filename(file.filename)
+    pdf_path = upload_dir / filename
+    pdf_path.write_bytes(await file.read())
+    if pdf_path.stat().st_size == 0:
+        raise HTTPException(status_code=400, detail="PDF 文件为空")
+    try:
+        from langchain_app.services.cnas_parser import build_cnas_preview, parse_cnas_pdf_detailed
+
+        parsed = await run_in_threadpool(
+            parse_cnas_pdf_detailed, pdf_path, config, lang="ch",
+            force_reparse=force_reparse, use_cache=True, persist_intermediate=True,
+        )
+        preview = build_cnas_preview(parsed.records)
+        if not preview["total"] or parsed.intermediate_path is None:
+            raise ValueError("未解析到可入库的 CNAS 能力记录")
+        intermediate = parsed.intermediate_path.resolve()
+        trusted_dir = Path(config.cnas_intermediate_dir or config.local_json_dir / "cnas").resolve()
+        if not intermediate.is_relative_to(trusted_dir):
+            raise ValueError("解析中间文件路径不在配置目录内")
+        cnas_uploads.save_manifest(config.local_pdf_dir, parse_id, {
+            "filename": filename, "intermediate_path": str(intermediate),
+        })
+        return {
+            "parse_id": parse_id, "filename": filename, "preview": preview,
+            "backend": parsed.backend, "cache_hit": parsed.cache_hit,
+            "warnings": [str(item) for item in (parsed.quality or {}).get("warnings", [])],
+        }
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"CNAS PDF 解析失败：{exc}") from exc
+
+
+@APP.post("/api/v1/knowledge-base/cnas/sync", response_model=SyncResponse)
+async def sync_cnas_upload(request: CnasSyncRequest) -> SyncResponse:
+    config = get_app_config()
+    try:
+        manifest = cnas_uploads.load_manifest(config.local_pdf_dir, request.parse_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    intermediate = Path(manifest["intermediate_path"]).resolve()
+    trusted_dir = Path(config.cnas_intermediate_dir or config.local_json_dir / "cnas").resolve()
+    if not intermediate.is_relative_to(trusted_dir):
+        raise HTTPException(status_code=400, detail="无效的 CNAS 中间文件路径")
+
+    def execute_sync():
+        from langchain_app.services.cnas_intermediate import cnas_intermediate_is_stale, load_cnas_records
+        from langchain_app.retrieval.sync.sync_api import run_sync
+
+        with CNAS_SYNC_LOCK:
+            latest = cnas_uploads.load_manifest(config.local_pdf_dir, request.parse_id)
+            if latest.get("synced_at"):
+                raise ValueError("该解析结果已同步，请重新上传 PDF 发起新任务")
+            parsed = load_cnas_records(intermediate)
+            stale, reason = cnas_intermediate_is_stale(parsed.provenance, config)
+            if stale:
+                raise ValueError(reason)
+            if not parsed.records:
+                raise ValueError("中间文件没有可入库的记录")
+            cfg = _CNAS_KB_CONFIG
+            configured = Path(os.getenv(cfg["db_dir_env"], cfg["db_dir_default"]))
+            directory = configured if configured.is_absolute() else config.root_dir / configured
+            result = run_sync(
+                config, db_dir=str(directory), collection=cfg["collection"],
+                source_records=parsed.records, kb_version=request.kb_version.strip() or None,
+                source_type="cnas",
+                source_file=str(parsed.provenance.get("source_pdf_name") or manifest["filename"]),
+            )
+            if result.success:
+                cnas_uploads.save_manifest(config.local_pdf_dir, request.parse_id, {
+                    **latest, "synced_at": _utc_now(),
+                })
+            return result
+
+    try:
+        result = await run_in_threadpool(execute_sync)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"CNAS 同步失败：{exc}") from exc
+    return SyncResponse(
+        success=result.success, kb_version=result.kb_version,
+        kb_type="cnas", collection=_CNAS_KB_CONFIG["collection"],
+        changes={
+            "adds": len(result.changes.adds),
+            "updates": len(result.changes.updates),
+            "deletes": len(result.changes.deletes),
+        } if result.changes else {},
+        validation_warnings=result.validation_warnings,
+        error_message=result.error_message,
+        duration_seconds=result.duration_seconds,
+        total_after_sync=result.total_after_sync,
+        needs_rebuild=result.needs_rebuild,
+    )
 
 
 @APP.post("/api/v1/knowledge-base/sync", response_model=SyncResponse)
@@ -548,7 +860,7 @@ async def sync_knowledge_base(
         # 保存上传文件
         upload_dir = config.local_pdf_dir / "_kb_uploads"
         upload_dir.mkdir(parents=True, exist_ok=True)
-        upload_path = upload_dir / file.filename
+        upload_path = upload_dir / _safe_filename(file.filename)
         upload_path.write_bytes(await file.read())
 
         # 从 Excel 构建记录

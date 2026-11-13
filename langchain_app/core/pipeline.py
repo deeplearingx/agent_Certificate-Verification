@@ -142,6 +142,7 @@ def run_verification(
     stop_event=None,
     embedder: Optional[Any] = None,
     llm_client: Optional[Any] = None,
+    on_result: Optional[Callable[[Any], None]] = None,
 ) -> Optional[str]:
     """
     Run the LangGraph verification flow and return the final report.
@@ -169,6 +170,8 @@ def run_verification(
     )
 
     final_state = run_verification_graph(initial_state)
+    if on_result is not None:
+        on_result(final_state)
     if final_state.final_report:
         return final_state.final_report
 

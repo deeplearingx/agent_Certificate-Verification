@@ -36,17 +36,13 @@ services:
       - ./output:/app/output
     restart: unless-stopped
 
-  streamlit:
+  frontend:
     build:
       context: .
-      dockerfile: Dockerfile.streamlit
-    container_name: document-verification-streamlit-prod
-    environment:
-      STREAMLIT_API_BASE_URL: http://nginx
+      dockerfile: frontend/Dockerfile
+    container_name: document-verification-frontend-prod
     expose:
-      - "8501"
-    depends_on:
-      - api
+      - "80"
     restart: unless-stopped
 
   nginx:
@@ -54,7 +50,7 @@ services:
     container_name: document-verification-nginx
     depends_on:
       - api
-      - streamlit
+      - frontend
     ports:
       - "80:80"
     volumes:

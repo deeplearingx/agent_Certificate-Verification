@@ -1,0 +1,67 @@
+export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'cancelling'
+export type Task = {
+  task_id: string; status: TaskStatus; filename: string; created_at: string; updated_at: string;
+  progress: number; current_step: string | null; logs: string[]; warnings: string[]; errors: string[];
+  report_path: string | null; review_status: string | null; review_note: string | null; reviewed_at: string | null;
+}
+export type TaskList = { items: Task[]; total: number }
+export type VerificationSettings = { model: string; temperature: number; max_tokens: number; topk: number }
+export type Overview = { total: number; counts: Record<string, number>; recent: Task[] }
+export type AnalyticsOutcome = 'PASS' | 'REVIEW' | 'FAIL' | 'ERROR' | 'UNKNOWN'
+export type Analytics = {
+  start: string; end: string; total: number; outcomes: Record<AnalyticsOutcome, number>;
+  daily: Array<{ date: string; total: number } & Record<AnalyticsOutcome, number>>;
+  issues: Array<{ check: string; status: AnalyticsOutcome; name: string; value: number }>;
+  portrait: Array<{ key: string; label: string; status: AnalyticsOutcome; count: number; checks: Record<string, AnalyticsOutcome> }>;
+  matrix: Array<{ instrument: string; check: string; rate: number | null; count: number }>;
+  instruments: string[];
+  scatter: Array<{ task_id: string; filename: string; points: number; seconds: number; outcome: AnalyticsOutcome }>;
+  attention: Array<{ task_id: string; filename: string; outcome: AnalyticsOutcome; instrument: string; created_at: string }>;
+  check_counts: Record<string, Record<AnalyticsOutcome, number>>;
+}
+export type SyncResponse = {
+  success: boolean; kb_version: string; kb_type: string; collection: string;
+  changes: Record<string, number>; validation_warnings: string[]; error_message: string;
+  duration_seconds: number; total_after_sync: number; needs_rebuild: boolean;
+}
+export type KnowledgeHistory = { timestamp: string | null; kb_version: string | null; success: boolean; adds: number; updates: number; deletes: number; total: number; error_message: string }
+export type KnowledgeStatus = { type: string; label: string; available: boolean; usable: boolean; count: number | null; collection: string; version: string | null; updated_at: string | null; history: KnowledgeHistory[] }
+export type KnowledgeSearch = { type: string; query: string; used_fallback: boolean; hits: Array<{ content: string; source: string; distance: number }> }
+export type KnowledgeSyncOptions = { sheetName: string; idColumn: string; textColumn: string }
+export type CnasParseResult = { parse_id: string; filename: string; backend: string; cache_hit: boolean; warnings: string[]; preview: { total: number; instrument_count: number; instruments: string[]; records_preview: Array<Record<string, string>> } }
+export type ReviewEvent = { status: string; note: string; reviewer: string; created_at: string }
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(path, init)
+  if (!response.ok) {
+    let message = `请求失败（${response.status}）`
+    try { const body = await response.json(); message = body.detail || body.error_message || message } catch { /* response may be plain text */ }
+    throw new Error(message)
+  }
+  return response.json() as Promise<T>
+}
+
+export const api = {
+  tasks: (search = '', limit = 50, offset = 0) => request<TaskList>(`/api/v1/tasks?search=${encodeURIComponent(search)}&limit=${limit}&offset=${offset}`),
+  activeTasks: () => request<TaskList>('/api/v1/tasks?active=true&limit=200'),
+  verificationSettings: () => request<VerificationSettings>('/api/v1/verification-settings'),
+  task: (id: string) => request<Task>(`/api/v1/tasks/${id}`),
+  overview: () => request<Overview>('/api/v1/overview'),
+  analytics: (start: string, end: string, instrument = '') => request<Analytics>(`/api/v1/analytics?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&instrument=${encodeURIComponent(instrument)}`),
+  report: (id: string) => request<{ report: string }>(`/api/v1/tasks/${id}/report`),
+  checks: (id: string) => request<Record<string, string | null>>(`/api/v1/tasks/${id}/checks`),
+  create: (file: File, settings: VerificationSettings) => { const data = new FormData(); data.append('file', file); data.append('model', settings.model); data.append('temperature', String(settings.temperature)); data.append('max_tokens', String(settings.max_tokens)); data.append('topk', String(settings.topk)); return request<{ task_id: string }>('/api/v1/tasks/verify', { method: 'POST', body: data }) },
+  cancel: (id: string) => request<{ status: string }>(`/api/v1/tasks/${id}/cancel`, { method: 'POST' }),
+  review: (id: string, status: string, note: string, reviewer: string) => request<Task>(`/api/v1/tasks/${id}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status, note, reviewer }) }),
+  reviews: (id: string) => request<ReviewEvent[]>(`/api/v1/tasks/${id}/reviews`),
+  sync: (file: File, kbType: string, version: string, options: KnowledgeSyncOptions) => { const data = new FormData(); data.append('file', file); data.append('kb_type', kbType); if (version) data.append('kb_version', version); data.append('sheet_name', options.sheetName); data.append('id_column', options.idColumn); data.append('text_column', options.textColumn); return request<SyncResponse>('/api/v1/knowledge-base/sync', { method: 'POST', body: data }) },
+  parseCnas: (file: File, forceReparse = false) => { const data = new FormData(); data.append('file', file); data.append('force_reparse', String(forceReparse)); return request<CnasParseResult>('/api/v1/knowledge-base/cnas/parse', { method: 'POST', body: data }) },
+  syncCnas: (parseId: string, version: string) => request<SyncResponse>('/api/v1/knowledge-base/cnas/sync', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ parse_id: parseId, kb_version: version }) }),
+  knowledgeStatus: () => request<KnowledgeStatus[]>('/api/v1/knowledge-base/status'),
+  knowledgeSearch: (kbType: string, query: string) => request<KnowledgeSearch>(`/api/v1/knowledge-base/search?kb_type=${encodeURIComponent(kbType)}&query=${encodeURIComponent(query)}&limit=5`),
+}
+
+export const statusLabel: Record<TaskStatus, string> = {
+  pending: '排队中', running: '核验中', completed: '已完成', failed: '执行失败', cancelled: '已取消', cancelling: '取消中',
+}
+export const formatDate = (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false })
