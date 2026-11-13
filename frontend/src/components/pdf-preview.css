@@ -1,0 +1,13 @@
+.pdf-panel {
+  min-width: 0;
+}
+
+.pdf-view {
+  /* Keep the render width unchanged when the loaded page needs scrolling. */
+  scrollbar-gutter: stable;
+}
+
+.pdf-view > .react-pdf__Document {
+  min-width: 0;
+  flex-shrink: 0;
+}

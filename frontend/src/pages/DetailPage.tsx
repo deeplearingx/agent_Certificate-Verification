@@ -1,35 +1,24 @@
-import { useRef, useState } from 'react'
+import { useState } from 'react'
 import { Alert, Button, Collapse, Empty, Input, Progress, Select, Skeleton, Tabs, message } from 'antd'
 import { ArrowLeftOutlined, DownloadOutlined } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { Document, Page, pdfjs } from 'react-pdf'
 import { Link, useParams } from 'react-router'
 import { api, formatDate } from '../api'
 import TaskState from '../components/TaskState'
-import 'react-pdf/dist/Page/TextLayer.css'
-import 'react-pdf/dist/Page/AnnotationLayer.css'
+import PdfPreview from '../components/PdfPreview'
 
-pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
 const reviewLabels: Record<string, string> = { confirmed: '确认结论', rejected: '驳回结论', needs_followup: '待补充资料' }
 const checkLabels: Record<string, string> = { integrity: '信息完整性', environment: '环境条件', location: '校准地点', cycle: '校准周期', parameter: '参数与不确定度' }
 
 export default function DetailPage() {
   const { id = '' } = useParams()
   const queryClient = useQueryClient()
-  const [page, setPage] = useState(1)
-  const [numPages, setNumPages] = useState(0)
   const [reviewStatus, setReviewStatus] = useState('needs_followup')
   const [note, setNote] = useState('')
   const [reviewer, setReviewer] = useState('')
   const [saving, setSaving] = useState(false)
-  const [pdfWidth, setPdfWidth] = useState(500)
-  const observer = useRef<ResizeObserver | null>(null)
-  const setPdfContainer = (element: HTMLDivElement | null) => {
-    observer.current?.disconnect()
-    if (element) { observer.current = new ResizeObserver(entries => setPdfWidth(Math.min(entries[0].contentRect.width - 24, 720))); observer.current.observe(element) }
-  }
   const { data: task, error, isLoading } = useQuery({ queryKey: ['task', id], queryFn: () => api.task(id), refetchInterval: query => ['pending', 'running', 'cancelling'].includes(query.state.data?.status || '') ? 2500 : false })
   const { data: report, error: reportError } = useQuery({ queryKey: ['report', id], queryFn: () => api.report(id), enabled: task?.status === 'completed' || task?.status === 'cancelled' })
   const { data: checks } = useQuery({ queryKey: ['checks', id], queryFn: () => api.checks(id), enabled: task?.status === 'completed' || task?.status === 'cancelled' })
@@ -54,7 +43,7 @@ export default function DetailPage() {
       {task.status === 'failed' && <Alert type="error" showIcon message="核验任务执行失败" description={task.errors.join('；') || '请查看执行日志'} className="space-bottom" />}
       {['pending', 'running', 'cancelling'].includes(task.status) && <section className="panel progress-panel"><div><strong>正在处理证书</strong><p>{task.current_step || '等待开始'}</p></div><Progress percent={task.progress} status="active" /></section>}
       <div className="detail-grid">
-        <section className="panel pdf-panel"><div className="section-title"><div><h2>证书原文</h2><p>按页浏览上传的 PDF</p></div></div><div className="pdf-tools"><Button disabled={page <= 1} onClick={() => setPage(v => v - 1)}>上一页</Button><span>第 {page} / {numPages || '—'} 页</span><Button disabled={page >= numPages} onClick={() => setPage(v => v + 1)}>下一页</Button></div><div className="pdf-view" ref={setPdfContainer}><Document file={`/api/v1/tasks/${id}/pdf`} loading={<Skeleton active />} error={<Alert type="error" message="PDF 加载失败，请尝试在新窗口打开" />} onLoadSuccess={({ numPages: count }) => setNumPages(count)}><Page pageNumber={page} width={pdfWidth} /></Document></div></section>
+        <PdfPreview key={id} taskId={id} />
         <div className="detail-right">
           <section className="panel check-panel"><div className="section-title"><div><h2>五项核验结果</h2><p>按流程查看各项原始输出；具体结论以内容和完整报告为准</p></div></div><Collapse ghost items={Object.entries(checkLabels).map(([key, label]) => ({ key, label, children: checks?.[key] ? <div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{checks[key]}</ReactMarkdown></div> : <Empty description="该项暂无独立结果" /> }))} /></section>
           <section className="panel report-panel"><div className="section-title"><div><h2>核验报告</h2><p>机器生成的原始报告；请核对证书原文与依据</p></div></div>{reportError && <Alert type="error" message={(reportError as Error).message} />}{report?.report ? <Tabs items={[{ key: 'preview', label: '阅读报告', children: <div className="markdown-body"><ReactMarkdown remarkPlugins={[remarkGfm]}>{report.report}</ReactMarkdown></div> }, { key: 'raw', label: '原始文本', children: <pre className="raw-report">{report.report}</pre> }]} /> : <Empty description={task.status === 'completed' ? '报告暂不可用' : '报告将在核验完成后显示'} />}</section>
