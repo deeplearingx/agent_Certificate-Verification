@@ -101,7 +101,7 @@ function AttentionQueue({ data }: { data: Analytics }) {
 
 function TrendChart({ data }: { data: Analytics }) {
   return <div className="analysis-chart">
-    <ReactEChartsCore echarts={echarts} style={{ height: 176 }} notMerge option={{
+    <ReactEChartsCore echarts={echarts} style={{ height: 188 }} notMerge option={{
       animation: false,
       grid: { top: 14, left: 40, right: 18, bottom: 30 },
       tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' }, valueFormatter: (value: number) => formatNumber(value) + ' 次' },
@@ -145,7 +145,7 @@ function DurationChart({ data }: { data: Analytics }) {
   const navigate = useNavigate()
   if (!data.scatter.length) return <NoData text="暂无点数与耗时数据" detail="报告提供测量点统计后，才会显示对应任务。" />
   return <div className="analysis-chart">
-    <ReactEChartsCore echarts={echarts} style={{ height: 176 }} notMerge
+    <ReactEChartsCore echarts={echarts} style={{ height: 188 }} notMerge
       onEvents={{ click: (item: { data?: { taskId: string } }) => { if (item.data?.taskId) navigate('/workbench/records/' + item.data.taskId) } }}
       option={{
         animation: false,
@@ -181,7 +181,6 @@ export default function OverviewPage() {
   return <div className={'page analytics-page' + (data?.total ? ' has-data' : '')}>
     <header className="analytics-heading">
       <div><h1>数据总览</h1><p>查看证书核验结论、问题分布与处理记录。</p></div>
-      <Link className="analytics-upload" to="/workbench/upload"><UploadOutlined /> 上传证书</Link>
     </header>
     <div className="analytics-filters">
       <span className="analytics-filter-label">统计范围</span>
@@ -191,6 +190,7 @@ export default function OverviewPage() {
         { label: '全部仪器', value: '' }, ...instruments.map(value => ({ label: value, value })),
       ]} />
       <span className="analytics-timezone">按提交日期 · 北京时间</span>
+      <Link className="analytics-upload" to="/workbench/upload"><UploadOutlined /> 上传证书</Link>
     </div>
     {error && <Alert type={data ? 'warning' : 'error'} showIcon
       message={data ? '刷新失败，当前显示上次加载的数据' : '数据总览暂时无法加载'}
