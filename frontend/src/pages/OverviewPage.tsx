@@ -101,7 +101,7 @@ function AttentionQueue({ data }: { data: Analytics }) {
 
 function TrendChart({ data }: { data: Analytics }) {
   return <div className="analysis-chart">
-    <ReactEChartsCore echarts={echarts} style={{ height: 226 }} notMerge option={{
+    <ReactEChartsCore echarts={echarts} style={{ height: 176 }} notMerge option={{
       animation: false,
       grid: { top: 14, left: 40, right: 18, bottom: 30 },
       tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' }, valueFormatter: (value: number) => formatNumber(value) + ' 次' },
@@ -145,7 +145,7 @@ function DurationChart({ data }: { data: Analytics }) {
   const navigate = useNavigate()
   if (!data.scatter.length) return <NoData text="暂无点数与耗时数据" detail="报告提供测量点统计后，才会显示对应任务。" />
   return <div className="analysis-chart">
-    <ReactEChartsCore echarts={echarts} style={{ height: 226 }} notMerge
+    <ReactEChartsCore echarts={echarts} style={{ height: 176 }} notMerge
       onEvents={{ click: (item: { data?: { taskId: string } }) => { if (item.data?.taskId) navigate('/workbench/records/' + item.data.taskId) } }}
       option={{
         animation: false,
@@ -178,7 +178,7 @@ export default function OverviewPage() {
   const instruments = [...new Set([...(instrument ? [instrument] : []), ...(data?.instruments ?? [])])]
   const leadingIssues = [...(data?.portrait ?? [])].sort((a, b) => b.count - a.count).slice(0, 3)
 
-  return <div className="page analytics-page">
+  return <div className={'page analytics-page' + (data?.total ? ' has-data' : '')}>
     <header className="analytics-heading">
       <div><h1>数据总览</h1><p>查看证书核验结论、问题分布与处理记录。</p></div>
       <Link className="analytics-upload" to="/workbench/upload"><UploadOutlined /> 上传证书</Link>
@@ -223,7 +223,7 @@ export default function OverviewPage() {
             <TrendChart data={data} />
           </section>
         </div>
-        <section className="panel">
+        <section className="panel analysis-duration-panel">
           <PanelTitle title="测量点与任务耗时" note="每个点对应一次任务，点击可查看证书原文和核验报告。" />
           <DurationChart data={data} />
         </section>

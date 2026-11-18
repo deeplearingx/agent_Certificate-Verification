@@ -223,11 +223,16 @@ python main_pipeline.py local_pdf/sample.pdf
 final_reports/Report_<pdf_stem>.md
 ```
 
-### 2. FastAPI 后端（可选）
+### 2. 启动 FastAPI 后端
+
+在项目根目录打开第一个终端，激活已安装项目依赖的 conda 环境。本机可使用 `cer-ver`：
 
 ```bash
-uvicorn api.app:APP --host 0.0.0.0 --port 8000
+conda activate cer-ver
+python -m uvicorn api.app:APP --host 127.0.0.1 --port 8000
 ```
+
+保持终端运行，可访问 `http://127.0.0.1:8000/api/v1/health` 检查后端状态。首次启动前，请按 `.env.example` 准备项目根目录的 `.env` 及所需模型、知识库文件。
 
 主要接口：
 
@@ -239,7 +244,7 @@ uvicorn api.app:APP --host 0.0.0.0 --port 8000
 
 ### 3. 运行 React 工作台（推荐）
 
-先启动 FastAPI，然后在另一个终端运行：
+后端运行后，在项目根目录打开第二个终端：
 
 ```bash
 cd frontend
@@ -247,7 +252,7 @@ npm ci
 npm run dev
 ```
 
-打开 `http://localhost:5173`。开发服务器将 `/api` 请求转发到 `http://127.0.0.1:8000`。生产环境可使用 `docker compose -f docker-compose.prod.yml up --build`，由 Nginx 提供 React 页面并转发 API。
+`npm ci` 只需在首次安装或依赖锁文件更新后执行；平时只运行 `npm run dev`。打开 `http://localhost:5190`。前端固定使用 5190，端口被占用时会报错，不会自动切换到其他端口。开发服务器将 `/api` 请求转发到 `http://127.0.0.1:8000`。生产环境可使用 `docker compose -f docker-compose.prod.yml up --build`，由 Nginx 提供 React 页面并转发 API。
 
 工作台包含数据总览、上传与任务、证书记录、证书详情和知识库同步。任务、五项核验原始结果与报告元数据保存在 `local_pdf/tasks.sqlite3`，上传的 PDF 与报告仍保存在原有数据目录。总览在一个页面显示核验结论、需关注证书画像、每日趋势、仪器类别与核验项、参数点数与处理耗时，以及依据库状态；画像中的每份证书只归入一个主要问题类别。当前五项结果仍由 Markdown 中的明确状态标记保守归类；无法可靠归类的记录单列为“待归类”，不会把“任务完成”直接显示为“证书通过”。历史文件若未经过新版任务接口，不会自动进入分析库。证书原文的逐项 PDF 坐标定位尚未提供。
 
