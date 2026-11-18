@@ -15,9 +15,9 @@ const queryClient = new QueryClient({ defaultOptions: { queries: { retry: 1, ref
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ConfigProvider locale={zhCN} theme={{ token: {
-      colorPrimary: '#a82932', colorPrimaryHover: '#bd3540', colorPrimaryActive: '#8d2029',
-      colorText: '#202c31', colorTextSecondary: '#5b686c', colorBorder: '#d9dedc',
-      colorBgLayout: '#f3f4f1', colorBgContainer: '#ffffff', borderRadius: 4,
+      colorPrimary: '#0e6977', colorPrimaryHover: '#167d8b', colorPrimaryActive: '#0b5360',
+      colorText: '#1a3042', colorTextSecondary: '#526575', colorBorder: '#dae3e9',
+      colorBgLayout: '#f1f5f8', colorBgContainer: '#ffffff', borderRadius: 6,
       fontSize: 15,
       fontFamily: '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif',
     } }}>

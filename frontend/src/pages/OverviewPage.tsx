@@ -1,91 +1,167 @@
 import { useState } from 'react'
-import { Alert, Button, DatePicker, Empty, Select, Skeleton } from 'antd'
-import { ArrowRightOutlined } from '@ant-design/icons'
+import { Alert, Button, DatePicker, Select, Skeleton, Tooltip } from 'antd'
+import { ArrowRightOutlined, FileSearchOutlined, RightOutlined, UploadOutlined } from '@ant-design/icons'
 import { useQuery } from '@tanstack/react-query'
 import ReactEChartsCore from 'echarts-for-react/lib/core'
 import * as echarts from 'echarts/core'
-import { BarChart, HeatmapChart, LineChart, ScatterChart } from 'echarts/charts'
-import { GridComponent, TooltipComponent, VisualMapPiecewiseComponent } from 'echarts/components'
+import { BarChart, ScatterChart } from 'echarts/charts'
+import { GridComponent, TooltipComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import dayjs, { type Dayjs } from 'dayjs'
 import { Link, useNavigate } from 'react-router'
-import { api, type Analytics, type AnalyticsOutcome } from '../api'
+import { api, formatDate, type Analytics, type AnalyticsOutcome } from '../api'
+import { formatNumber, formatPercent, outcomeKeys, outcomes, verificationChecks } from '../verification'
 import './overview.css'
 
-echarts.use([BarChart, HeatmapChart, LineChart, ScatterChart, GridComponent, TooltipComponent, VisualMapPiecewiseComponent, CanvasRenderer])
+echarts.use([BarChart, ScatterChart, GridComponent, TooltipComponent, CanvasRenderer])
 
-const labels: Record<AnalyticsOutcome, string> = { PASS: '通过', REVIEW: '需复核', FAIL: '不通过', ERROR: '系统异常', UNKNOWN: '待归类' }
-const colors: Record<AnalyticsOutcome, string> = { PASS: '#22715b', REVIEW: '#91601e', FAIL: '#b73c43', ERROR: '#755a8e', UNKNOWN: '#596d69' }
-const checks: Record<string, string> = { integrity: '完整性', environment: '环境', location: '地点', cycle: '周期', parameter: '参数' }
+const attentionOutcomes = ['REVIEW', 'FAIL', 'ERROR'] as const
+const heatBands = [
+  { key: 'missing', label: '未归类' },
+  { key: 'clear', label: '0%' },
+  { key: 'low', label: '＞0%–＜20%' },
+  { key: 'medium', label: '20%–＜40%' },
+  { key: 'high', label: '≥40%' },
+] as const
 
 function PanelTitle({ title, note }: { title: string; note: string }) {
   return <div className="section-title"><div><h2>{title}</h2><p>{note}</p></div></div>
 }
-function NoData({ text }: { text: string }) { return <div className="analysis-empty"><Empty description={text} /></div> }
-function Chart({ option, height = '100%', onClick }: { option: object; height?: number | string; onClick?: (data: { taskId?: string }) => void }) {
-  return <ReactEChartsCore echarts={echarts} option={option} notMerge style={{ height }} onEvents={onClick ? { click: (item: { data?: { taskId?: string } }) => item.data && onClick(item.data) } : undefined} />
+
+function NoData({ text, detail }: { text: string; detail?: string }) {
+  return <div className="analysis-empty"><FileSearchOutlined aria-hidden="true" /><strong>{text}</strong>{detail && <p>{detail}</p>}</div>
 }
 
-function RiskChart({ data }: { data: Analytics }) {
-  if (!data.portrait.length) return <NoData text="当前范围内没有需关注证书" />
-  return <div className="portrait-visual">{(['REVIEW', 'FAIL', 'ERROR'] as const).map(status => {
-    const items = data.portrait.filter(item => item.status === status)
-    if (!items.length) return null
-    const rows = [items]
-    const groupCount = items.reduce((sum, item) => sum + item.count, 0)
-    return <div className={`portrait-group ${status.toLowerCase()}`} style={{ flexGrow: groupCount }} key={status}>
-      {rows.map((row, index) => <div className="portrait-row" key={index}>{row.map(item => <div className="portrait-tile" key={item.key} style={{ flexGrow: Math.max(item.count, 1) }}>
-        <span className="portrait-label">{item.label}</span><div className="portrait-count"><strong>{item.count}</strong><span>次任务</span></div>
-        <span className="portrait-share">占需关注任务 {Math.round(item.count / data.portrait.reduce((sum, entry) => sum + entry.count, 0) * 100)}%</span>
-        <span className="portrait-checks" aria-label="组内各核验项出现最多的状态">{Object.entries(checks).map(([key, label]) => <span className="portrait-check" key={key} title={`${label}：${labels[item.checks[key]] || '待归类'}（组内主要状态）`}><i className={`portrait-dot ${item.checks[key]?.toLowerCase() || 'unknown'}`} />{label}<small>{labels[item.checks[key]] || '待归类'}</small></span>)}</span>
-      </div>)}</div>)}
+function Status({ status }: { status: AnalyticsOutcome }) {
+  return <span className="analysis-status"><i style={{ background: outcomes[status].color }} />{outcomes[status].label}</span>
+}
+
+function VerdictSummary({ data }: { data: Analytics }) {
+  return <section className="verdict-summary" aria-labelledby="verdict-title">
+    <div className="verdict-total">
+      <h2 id="verdict-title">核验结论分布</h2>
+      <div><strong>{formatNumber(data.total)}</strong><span>次任务</span></div>
+      <p>按任务统计，包含执行异常</p>
     </div>
-  })}</div>
+    <div className="verdict-distribution">
+      <div className="verdict-scale" aria-hidden="true">
+        <div className="verdict-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+        <div className="verdict-track">
+          {outcomeKeys.map(status => data.outcomes[status] > 0 && <span key={status}
+            style={{ flexGrow: data.outcomes[status], flexBasis: 0, background: outcomes[status].light }}
+          />)}
+        </div>
+      </div>
+      <ul className="verdict-legend" aria-label="各核验结论的任务数和占比">
+        {outcomeKeys.map(status => <li key={status}>
+          <span><i style={{ background: outcomes[status].light }} />{outcomes[status].label}</span>
+          <div><strong>{formatNumber(data.outcomes[status])}</strong><small>{data.total ? formatPercent(data.outcomes[status] / data.total) : '—'}</small></div>
+        </li>)}
+      </ul>
+    </div>
+  </section>
+}
+
+function CheckProfile({ data }: { data: Analytics }) {
+  return <div className="check-profile">
+    {verificationChecks.map(({ key, label }) => {
+      const counts = data.check_counts[key]
+      const total = outcomeKeys.reduce((sum, status) => sum + (counts?.[status] ?? 0), 0)
+      const flagged = attentionOutcomes.reduce((sum, status) => sum + (counts?.[status] ?? 0), 0)
+      const summary = outcomeKeys.map(status => outcomes[status].label + ' ' + formatNumber(counts?.[status] ?? 0) + ' 次').join('，')
+      return <Tooltip key={key} title={summary} trigger={['hover', 'focus']}><div className="check-profile-row" tabIndex={0} aria-label={label + '，' + summary}>
+        <span>{label}</span>
+        <div className="check-profile-track" aria-hidden="true">
+          {outcomeKeys.map(status => Boolean(counts?.[status]) && <i key={status} style={{ flexGrow: counts[status], background: outcomes[status].color }} />)}
+        </div>
+        <small aria-hidden="true"><strong>{formatNumber(flagged)}</strong> / {formatNumber(total)}</small>
+      </div></Tooltip>
+    })}
+    <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
+  </div>
+}
+
+function AttentionQueue({ data }: { data: Analytics }) {
+  const [filter, setFilter] = useState<AnalyticsOutcome>()
+  const visible = data.attention.filter(item => !filter || item.outcome === filter)
+  return <div className="attention-body">
+    <div className="attention-controls">
+      <Select aria-label="记录结论" allowClear placeholder="全部关注结论" value={filter} onChange={setFilter}
+        options={[...attentionOutcomes, 'UNKNOWN' as const].map(status => ({ value: status, label: outcomes[status].label }))} />
+      <span>最多展示最近 20 条</span>
+    </div>
+    {visible.length > 0 ? <ul className="attention-list">{visible.map(item => <li key={item.task_id}>
+      <Link to={'/workbench/records/' + item.task_id}>
+        <span className="attention-file"><strong title={item.filename}>{item.filename}</strong><small>{item.instrument} · {formatDate(item.created_at)}</small></span>
+        <Status status={item.outcome} /><RightOutlined aria-hidden="true" />
+      </Link>
+    </li>)}</ul> : <NoData text={filter ? '最近记录中没有这个结论' : '当前范围没有待关注记录'} />}
+  </div>
 }
 
 function TrendChart({ data }: { data: Analytics }) {
-  if (!data.total) return <NoData text="完成核验后将显示变化趋势" />
-  const dates = data.daily.map(item => item.date)
-  const axis = { type: 'category', data: dates, axisLabel: { hideOverlap: true, showMaxLabel: true, formatter: (value: string) => value.slice(5), fontSize: 11, color: '#52615d' }, axisTick: { show: false }, axisLine: { lineStyle: { color: '#cbd3ce' } } }
-  return <div className="trend-stack"><span>每日需复核任务占比</span><Chart option={{ animation: false, grid: { top: 7, left: 44, right: 24, bottom: 20 }, tooltip: { trigger: 'axis', valueFormatter: (value: unknown) => typeof value === 'number' ? `${value}%` : '当日无任务' }, xAxis: axis, yAxis: { type: 'value', min: 0, max: 100, interval: 50, axisLabel: { formatter: '{value}%', fontSize: 11 }, splitLine: { lineStyle: { color: '#edf0ed' } } }, series: [{ name: '需复核任务占比', type: 'line', data: data.daily.map(item => item.total ? +(item.REVIEW / item.total * 100).toFixed(1) : null), symbolSize: 7, smooth: false, connectNulls: false, lineStyle: { color: colors.REVIEW, width: 2 }, itemStyle: { color: colors.REVIEW } }] }} />
-    <span>每日核验任务数</span><Chart option={{ animation: false, grid: { top: 5, left: 44, right: 24, bottom: 20 }, tooltip: { trigger: 'axis', valueFormatter: (value: unknown) => `${value} 次` }, xAxis: axis, yAxis: { type: 'value', minInterval: 1, splitNumber: 2, axisLabel: { fontSize: 11 }, splitLine: { lineStyle: { color: '#edf0ed' } } }, series: [{ name: '核验任务数', type: 'bar', data: data.daily.map(item => item.total), barMaxWidth: 16, itemStyle: { color: '#8aabbf' } }] }} /><p className="chart-caption">无任务日期不计算比例；按任务最终归类统计。</p></div>
+  return <div className="analysis-chart">
+    <ReactEChartsCore echarts={echarts} style={{ height: 226 }} notMerge option={{
+      animation: false,
+      grid: { top: 14, left: 40, right: 18, bottom: 30 },
+      tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' }, valueFormatter: (value: number) => formatNumber(value) + ' 次' },
+      xAxis: { type: 'category', data: data.daily.map(item => item.date), axisTick: { show: false }, axisLabel: { formatter: (date: string) => date.slice(5), hideOverlap: true } },
+      yAxis: { type: 'value', minInterval: 1, splitNumber: 4, splitLine: { lineStyle: { color: '#e7edf1', type: 'dashed' } } },
+      series: outcomeKeys.map(status => ({
+        name: outcomes[status].label, type: 'bar', stack: 'tasks', barMaxWidth: 24,
+        data: data.daily.map(item => item[status]), itemStyle: { color: outcomes[status].color },
+      })),
+    }} />
+    <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
+  </div>
 }
 
 function Heatmap({ data }: { data: Analytics }) {
-  if (!data.matrix.length) return <NoData text="暂无可分析的仪器类别与核验项" />
   const categories = [...new Set(data.matrix.map(item => item.instrument))]
-  const checkKeys = Object.keys(checks)
-  return <><div className="heatmap-scroll"><Chart option={{
-    animation: false,
-    grid: { top: 8, left: 78, right: 12, bottom: 25 },
-    visualMap: {
-      type: 'piecewise', show: false, seriesIndex: 0, dimension: 2,
-      pieces: [
-        { lt: 0, color: '#edf0ed' },
-        { value: 0, color: '#dce9e2' },
-        { gt: 0, lt: 20, color: '#ebc9b9' },
-        { gte: 20, lt: 40, color: '#d99079' },
-        { gte: 40, color: '#a83b43' },
-      ],
-    },
-    tooltip: { formatter: (item: { data: { value: number[]; rate: number | null } }) => `${echarts.format.encodeHTML(categories[item.data.value[1]])} / ${checks[checkKeys[item.data.value[0]]]}<br/>需关注比例：${item.data.rate === null ? '数据不足' : `${item.data.rate}%`}<br/>已归类：${item.data.value[3]} 次检查<br/>需关注包含需复核、不通过及系统异常` },
-    xAxis: { type: 'category', data: checkKeys.map(key => checks[key]), axisTick: { show: false }, axisLine: { show: false }, axisLabel: { interval: 0, fontSize: 11, color: '#52615d' } },
-    yAxis: { type: 'category', inverse: true, data: categories, axisTick: { show: false }, axisLine: { show: false }, axisLabel: { width: 76, overflow: 'truncate', fontSize: 11, color: '#52615d' } },
-    series: [{ type: 'heatmap', data: data.matrix.map(item => ({ value: [checkKeys.indexOf(item.check), categories.indexOf(item.instrument), item.rate ?? -1, item.count], rate: item.rate, label: { color: item.rate !== null && item.rate >= 40 ? '#fff' : '#263331' } })), label: { show: true, formatter: (item: { data: { rate: number | null } }) => item.data.rate === null ? '—' : `${item.data.rate}%`, color: '#263331', fontSize: 12 }, itemStyle: { borderColor: '#fff', borderWidth: 3 } }],
-  }} /></div><div className="heatmap-legend">{[['#edf0ed', '未归类'], ['#dce9e2', '0%'], ['#ebc9b9', '＜20%'], ['#d99079', '20%–＜40%'], ['#a83b43', '≥40%']].map(([color, label]) => <span key={label}><i style={{ background: color }} />{label}</span>)}</div><p className="chart-caption">颜色表示需关注比例，包含需复核，不等同于不通过率。</p></>
+  const cells = new Map(data.matrix.map(item => [item.instrument + ':' + item.check, item]))
+  return <div className="matrix-body">
+    <div className="matrix-scroll" tabIndex={0} aria-label="仪器类别与核验项热力图">
+      <table className="analysis-matrix">
+        <thead><tr><th scope="col">仪器类别</th>{verificationChecks.map(check => <th scope="col" key={check.key}>{check.short}</th>)}</tr></thead>
+        <tbody>{categories.map(category => <tr key={category}>
+          <th scope="row">{category}</th>
+          {verificationChecks.map(check => {
+            const item = cells.get(category + ':' + check.key)
+            const rate = item?.rate ?? null
+            const band = rate === null ? 'missing' : rate === 0 ? 'clear' : rate < 20 ? 'low' : rate < 40 ? 'medium' : 'high'
+            return <td key={check.key}><div className={'matrix-cell ' + band}>
+              <strong>{rate === null ? '—' : rate + '%'}</strong>
+              <small>{formatNumber(item?.count ?? 0)} 次已归类</small>
+            </div></td>
+          })}
+        </tr>)}</tbody>
+      </table>
+    </div>
+    <div className="analysis-legend heat-legend">{heatBands.map(band => <span key={band.key}><i className={band.key} />{band.label}</span>)}</div>
+  </div>
 }
 
 function DurationChart({ data }: { data: Analytics }) {
   const navigate = useNavigate()
-  if (!data.scatter.length) return <NoData text="暂无参数点数与耗时数据" />
-  return <><Chart onClick={item => item.taskId && navigate(`/workbench/records/${item.taskId}`)} option={{
-    animation: false,
-    grid: { top: 12, left: 60, right: 24, bottom: 36 },
-    tooltip: { formatter: (item: { data: { value: number[]; filename: string; outcome: AnalyticsOutcome } }) => `${echarts.format.encodeHTML(item.data.filename)}<br/>报告归类：${labels[item.data.outcome]}<br/>已识别测量点：${item.data.value[0]} 个${item.data.value[0] === 0 ? '（未提取到点位）' : ''}<br/>任务耗时：${item.data.value[1]} 秒` },
-    xAxis: { type: 'value', name: '已识别测量点数', nameLocation: 'middle', nameGap: 24, min: 0, minInterval: 1, splitLine: { lineStyle: { color: '#edf0ed' } } },
-    yAxis: { type: 'value', name: '任务耗时（秒）', nameLocation: 'middle', nameGap: 43, min: 0, splitNumber: 4, splitLine: { lineStyle: { color: '#edf0ed' } } },
-    series: [{ type: 'scatter', clip: false, symbolSize: 12, data: data.scatter.map(item => ({ value: [item.points, item.seconds], taskId: item.task_id, filename: item.filename, outcome: item.outcome, itemStyle: { color: colors[item.outcome], borderColor: '#fff', borderWidth: 1 } })) }],
-  }} /><div className="outcome-legend">{Object.entries(labels).map(([key, label]) => <span key={key}><i style={{ background: colors[key as AnalyticsOutcome] }} />{label}</span>)}</div><p className="chart-caption">点数来自参数报告，不代表 PDF 全部点位；0 表示未提取到点位。耗时包含解析与各项核验。</p></>
+  if (!data.scatter.length) return <NoData text="暂无点数与耗时数据" detail="报告提供测量点统计后，才会显示对应任务。" />
+  return <div className="analysis-chart">
+    <ReactEChartsCore echarts={echarts} style={{ height: 226 }} notMerge
+      onEvents={{ click: (item: { data?: { taskId: string } }) => { if (item.data?.taskId) navigate('/workbench/records/' + item.data.taskId) } }}
+      option={{
+        animation: false,
+        grid: { top: 18, left: 58, right: 22, bottom: 40 },
+        tooltip: { confine: true, formatter: (item: { data: { value: number[]; filename: string; outcome: AnalyticsOutcome } }) =>
+          echarts.format.encodeHTML(item.data.filename) + '<br/>结论：' + outcomes[item.data.outcome].label
+          + '<br/>已识别测量点：' + item.data.value[0] + ' 个<br/>任务耗时：' + item.data.value[1] + ' 秒' },
+        xAxis: { type: 'value', name: '已识别测量点数', nameLocation: 'middle', nameGap: 26, min: 0, minInterval: 1, splitLine: { lineStyle: { color: '#e7edf1' } } },
+        yAxis: { type: 'value', name: '任务耗时（秒）', nameLocation: 'middle', nameGap: 42, min: 0, splitNumber: 4, splitLine: { lineStyle: { color: '#e7edf1' } } },
+        series: [{ type: 'scatter', clip: false, symbolSize: 11, cursor: 'pointer',
+          data: data.scatter.map(item => ({ value: [item.points, item.seconds], taskId: item.task_id, filename: item.filename, outcome: item.outcome, itemStyle: { color: outcomes[item.outcome].color, borderColor: '#fff', borderWidth: 1 } })),
+        }],
+      }} />
+    <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
+    <p className="analysis-caption">点数来自核验报告，0 表示未提取到点位。耗时从任务提交开始计算。</p>
+  </div>
 }
 
 export default function OverviewPage() {
@@ -93,26 +169,78 @@ export default function OverviewPage() {
   const [instrument, setInstrument] = useState('')
   const start = range[0].format('YYYY-MM-DD')
   const end = range[1].format('YYYY-MM-DD')
-  const { data, error, isLoading, refetch } = useQuery({ queryKey: ['analytics', start, end, instrument], queryFn: () => api.analytics(start, end, instrument), refetchInterval: 30000 })
+  const { data, error, isLoading, refetch } = useQuery({
+    queryKey: ['analytics', start, end, instrument],
+    queryFn: () => api.analytics(start, end, instrument),
+    refetchInterval: 30000,
+  })
   const { data: knowledge, error: knowledgeError, isLoading: knowledgeLoading } = useQuery({ queryKey: ['knowledge-status'], queryFn: api.knowledgeStatus })
-  const metrics = [
-    { label: '已核验任务', value: data?.total || 0, tone: 'neutral', note: '重复提交分别计数' },
-    { label: '通过', value: data?.outcomes.PASS || 0, tone: 'green', note: '五项均归类为通过' },
-    { label: '需复核', value: data?.outcomes.REVIEW || 0, tone: 'amber', note: '存在待人工判定项' },
-    { label: '不通过', value: data?.outcomes.FAIL || 0, tone: 'red', note: '报告包含不通过项' },
-    { label: '系统异常', value: data?.outcomes.ERROR || 0, tone: 'violet', note: '任务或规则执行异常' },
-    { label: '待归类', value: data?.outcomes.UNKNOWN || 0, tone: 'muted', note: '报告不足以确定完整结论' },
-  ]
-  const heading = <div className="page-heading analytics-heading compact-heading"><div className="heading-inline"><h1>数据总览</h1><p>核验数据可视化分析</p></div>
-    <div className="analytics-filters"><DatePicker.RangePicker value={range} format="YYYY-MM-DD" allowClear={false} aria-label="统计日期范围" onChange={value => { if (value?.[0] && value?.[1]) setRange([value[0], value[1]]) }} /><Select value={instrument} onChange={setInstrument} aria-label="仪器类别" options={[{ label: '全部仪器', value: '' }, ...(data?.instruments || []).map(value => ({ label: value, value }))]} /></div></div>
-  if (error && !data) return <div className="page analytics-page analytics-error">{heading}<Alert type="error" showIcon message="数据总览暂时无法加载" description={(error as Error).message.includes('Not Found') ? '当前运行的后端尚未提供分析接口。请停止并重新启动后端，再点击重试。' : (error as Error).message} action={<Button size="small" onClick={() => void refetch()}>重试</Button>} /></div>
-  return <div className={`page analytics-page${error && data ? ' analytics-stale' : ''}`}>
-    {heading}
-    {error && data && <Alert type="warning" showIcon message="自动刷新失败，当前显示上次成功加载的数据" action={<Button size="small" onClick={() => void refetch()}>重试</Button>} />}
-    {isLoading && !data ? <Skeleton active /> : <>
-      <div className="metric-grid analytics-metrics">{metrics.map(item => <div className={`metric-card ${item.tone}`} key={item.label}><span className="metric-label">{item.label}</span><strong>{item.value}</strong><small>{item.note}</small></div>)}</div>
-      <div className="analytics-main-grid"><section className="panel portrait-panel"><PanelTitle title="需关注任务 · 主要问题分布" note={`共 ${(data?.outcomes.REVIEW || 0) + (data?.outcomes.FAIL || 0) + (data?.outcomes.ERROR || 0)} 次需关注任务；按一个主要问题归类`} />{data && <RiskChart data={data} />}<p className="chart-caption">同一任务可能存在多项问题；各项标记为组内出现最多的状态。</p></section><section className="panel"><PanelTitle title="核验变化" note="按提交日期统计；日期采用北京时间" />{data && <TrendChart data={data} />}</section></div>
-      <div className="analytics-secondary-grid"><section className="panel"><PanelTitle title="仪器类别 × 核验项" note="需关注检查次数占已归类检查次数的比例" />{data && <Heatmap data={data} />}</section><section className="panel"><PanelTitle title="已识别点数与任务耗时" note="每个点代表一次任务；点击打开原文与报告" />{data && <DurationChart data={data} />}</section><section className="panel knowledge-summary"><PanelTitle title="依据库存储状态" note="存储检测不代表条目完整或匹配可靠" /><div className="knowledge-status-list">{knowledge?.map(item => <div className="knowledge-status-row" key={item.type}><span>{item.label}</span><strong className={item.available ? 'available' : 'unavailable'}>{!item.available ? '未检测到存储' : item.usable ? '可读取条目' : item.count === 0 ? '暂无条目' : '存储待检查'}</strong><small>版本 {item.version || '未记录'} · {item.count === null ? '条目数未知' : `${item.count} 条`}</small></div>)}{knowledgeLoading && <Skeleton active paragraph={{ rows: 3 }} />}{knowledgeError && <NoData text="依据库状态加载失败，请稍后重试" />}{knowledge && !knowledge.length && <NoData text="暂无依据库存储信息" />}</div><div className="knowledge-summary-foot"><Link to="/workbench/knowledge">进入知识库 <ArrowRightOutlined /></Link></div></section></div>
+  const instruments = [...new Set([...(instrument ? [instrument] : []), ...(data?.instruments ?? [])])]
+  const leadingIssues = [...(data?.portrait ?? [])].sort((a, b) => b.count - a.count).slice(0, 3)
+
+  return <div className="page analytics-page">
+    <header className="analytics-heading">
+      <div><h1>数据总览</h1><p>查看证书核验结论、问题分布与处理记录。</p></div>
+      <Link className="analytics-upload" to="/workbench/upload"><UploadOutlined /> 上传证书</Link>
+    </header>
+    <div className="analytics-filters">
+      <span className="analytics-filter-label">统计范围</span>
+      <DatePicker.RangePicker value={range} format="YYYY-MM-DD" allowClear={false}
+        onChange={value => { if (value?.[0] && value[1]) setRange([value[0], value[1]]) }} />
+      <Select value={instrument} onChange={setInstrument} aria-label="仪器类别" options={[
+        { label: '全部仪器', value: '' }, ...instruments.map(value => ({ label: value, value })),
+      ]} />
+      <span className="analytics-timezone">按提交日期 · 北京时间</span>
+    </div>
+    {error && <Alert type={data ? 'warning' : 'error'} showIcon
+      message={data ? '刷新失败，当前显示上次加载的数据' : '数据总览暂时无法加载'}
+      description={data ? undefined : error.message}
+      action={<Button size="small" onClick={() => void refetch()}>重试</Button>} />}
+    {isLoading && <Skeleton active />}
+    {data && <>
+      <VerdictSummary data={data} />
+      {data.total > 0 ? <>
+        <div className="analytics-grid analysis-triage">
+          <section className="panel">
+            <PanelTitle title="五项核验分布" note="右侧显示需关注次数 / 检查总次数。聚焦或悬停可看各结论计数。" />
+            <CheckProfile data={data} />
+            {leadingIssues.length > 0 && <div className="leading-issues"><h3>最常见的主要问题</h3><ul>{leadingIssues.map(issue => <li key={issue.key}>
+              <i style={{ background: outcomes[issue.status].color }} />{issue.label}<strong>{formatNumber(issue.count)} 次</strong>
+            </li>)}</ul></div>}
+          </section>
+          <section className="panel">
+            <PanelTitle title="待关注记录" note="查看需复核、不通过、系统异常及待归类的近期任务。" />
+            <AttentionQueue data={data} />
+          </section>
+        </div>
+        <div className="analytics-grid analysis-diagnostics">
+          <section className="panel">
+            <PanelTitle title="仪器类别 × 核验项" note="需关注检查占已归类检查的比例。需关注包含需复核、不通过及系统异常。" />
+            {data.matrix.length > 0 ? <Heatmap data={data} /> : <NoData text="暂无仪器与核验项分布" />}
+          </section>
+          <section className="panel">
+            <PanelTitle title="每日核验趋势" note="各颜色表示核验结论，柱形总高度表示当日任务数。" />
+            <TrendChart data={data} />
+          </section>
+        </div>
+        <section className="panel">
+          <PanelTitle title="测量点与任务耗时" note="每个点对应一次任务，点击可查看证书原文和核验报告。" />
+          <DurationChart data={data} />
+        </section>
+      </> : <section className="panel analytics-empty-state">
+        <NoData text="当前范围内暂无核验数据" detail="可调整筛选范围，或上传证书开始核验。" />
+        <Link to="/workbench/records">查看证书记录 <ArrowRightOutlined /></Link>
+      </section>}
     </>}
+    <section className="panel knowledge-summary">
+      <div className="section-title"><div><h2>核验依据库</h2><p>存储和条目读取状态</p></div><Link to="/workbench/knowledge">进入知识库 <ArrowRightOutlined /></Link></div>
+      {knowledgeLoading && <div className="knowledge-status-list"><Skeleton active paragraph={{ rows: 1 }} /></div>}
+      {knowledgeError && <NoData text="依据库状态加载失败" />}
+      {knowledge && !knowledgeError && (knowledge.length > 0 ? <ul className="knowledge-status-list">{knowledge.map(item => <li className="knowledge-status-row" key={item.type}>
+        <strong>{item.label}</strong>
+        <span className={item.usable ? 'available' : 'unavailable'}>{!item.available ? '未检测到存储' : item.usable ? '条目可读取' : item.count === 0 ? '暂无条目' : '存储待检查'}</span>
+        <small>版本 {item.version || '未记录'} · {item.count === null ? '条目数未知' : formatNumber(item.count) + ' 条'}</small>
+      </li>)}</ul> : <NoData text="暂无依据库信息" />)}
+    </section>
   </div>
 }
