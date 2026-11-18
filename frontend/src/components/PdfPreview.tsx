@@ -8,7 +8,7 @@ import './pdf-preview.css'
 pdfjs.GlobalWorkerOptions.workerSrc = new URL('pdfjs-dist/build/pdf.worker.min.mjs', import.meta.url).toString()
 
 // Keep report queries and review-form edits from updating the PDF viewer.
-export default memo(function PdfPreview({ taskId }: { taskId: string }) {
+export default memo(function PdfPreview({ taskId, filename }: { taskId: string; filename?: string }) {
   const [page, setPage] = useState(1)
   const [numPages, setNumPages] = useState(0)
   const [width, setWidth] = useState<number | null>(null)
@@ -32,11 +32,12 @@ export default memo(function PdfPreview({ taskId }: { taskId: string }) {
   }, [])
 
   return <section className="panel pdf-panel">
-    <div className="section-title"><div><h2>证书原文</h2><p>按页浏览上传的 PDF</p></div></div>
-    <div className="pdf-tools">
-      <Button disabled={page <= 1} onClick={() => setPage(value => value - 1)}>上一页</Button>
-      <span>第 {page} / {numPages || '—'} 页</span>
-      <Button disabled={!numPages || page >= numPages} onClick={() => setPage(value => value + 1)}>下一页</Button>
+    <div className="section-title"><div><h2>证书原文</h2><p title={filename}>按页浏览{filename ? ` · ${filename}` : '上传的 PDF'}</p></div>
+      <div className="pdf-tools">
+        <Button size="small" disabled={page <= 1} onClick={() => setPage(value => value - 1)}>上一页</Button>
+        <span>第 {page} / {numPages || '—'} 页</span>
+        <Button size="small" disabled={!numPages || page >= numPages} onClick={() => setPage(value => value + 1)}>下一页</Button>
+      </div>
     </div>
     <div className="pdf-view" ref={setContainer}>
       {width !== null ? <Document

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -17,7 +19,7 @@ from langchain_app.core import PipelineHooks, load_shared_embedder, run_verifica
 from langchain_app.utils import AppConfig, get_app_config
 from api import task_store
 from api import cnas_uploads
-from api.analytics import build_analytics
+from api.analytics import CHECKS, build_analytics, classify_check, overall_outcome
 from api.knowledge_catalog import describe_catalog
 
 # MinerU may block inside a native/CUDA call without raising an exception.
@@ -75,6 +77,9 @@ class TaskStatusResponse(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
     report_path: Optional[str] = None
+    certificate_no: Optional[str] = None
+    outcome: str = "UNKNOWN"
+    check_outcomes: dict[str, str] = Field(default_factory=dict)
     review_status: Optional[str] = None
     review_note: Optional[str] = None
     reviewed_at: Optional[str] = None
@@ -110,6 +115,10 @@ class CancelResponse(BaseModel):
     status: str
 
 
+class DeleteTasksRequest(BaseModel):
+    task_ids: list[str] = Field(default_factory=list)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -120,6 +129,7 @@ def _safe_filename(filename: str) -> str:
 
 
 def _serialize_task(task: dict[str, Any]) -> TaskStatusResponse:
+    checks = task.get("checks") or {}
     return TaskStatusResponse(
         task_id=task["task_id"],
         status=task["status"],
@@ -132,10 +142,110 @@ def _serialize_task(task: dict[str, Any]) -> TaskStatusResponse:
         warnings=list(task.get("warnings", [])),
         errors=list(task.get("errors", [])),
         report_path=task.get("report_path"),
+        certificate_no=task.get("certificate_no"),
+        outcome=overall_outcome(checks),
+        check_outcomes={key: classify_check(key, checks.get(key)) for key in CHECKS},
         review_status=task.get("review_status"),
         review_note=task.get("review_note"),
         reviewed_at=task.get("reviewed_at"),
     )
+
+
+_CERTIFICATE_NO_IN_TEXT = re.compile(r"证书编号\s*\**\s*[：:]\s*([^\s|，,；;）)\]]+)")
+_INVALID_CERTIFICATE_NOS = {"", "unknown", "n/a", "na", "none", "null", "/", "-", "—", "未知"}
+_BACKFILL_LOCK = Lock()
+_BACKFILLED_ROOTS: set[str] = set()
+
+
+def _normalize_certificate_no(value: Any) -> str:
+    if isinstance(value, (list, tuple)):
+        value = value[0] if value else ""
+    text = " ".join(str(value).split()) if value is not None else ""
+    if text.casefold() in _INVALID_CERTIFICATE_NOS:
+        return ""
+    return text
+
+
+def _certificate_no_from_json(json_path: Path) -> str:
+    try:
+        from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
+
+        _, props = load_and_normalize_certificate_json(json_path)
+    except Exception:
+        return ""
+    return _normalize_certificate_no((props or {}).get("证书编号"))
+
+
+def _certificate_no_from_report(report_text: str) -> str:
+    for match in _CERTIFICATE_NO_IN_TEXT.finditer(report_text or ""):
+        value = _normalize_certificate_no(match.group(1))
+        if value:
+            return value
+    return ""
+
+
+def _resolve_certificate_no(report: str, state: Optional[Any] = None) -> str:
+    """Prefer the JSON parsed during this run; the report text is only a fallback."""
+    json_path = getattr(state, "json_path", None)
+    if json_path:
+        path = Path(json_path)
+        if path.is_file():
+            value = _certificate_no_from_json(path)
+            if value:
+                return value
+    return _certificate_no_from_report(report)
+
+
+def _backfill_certificate_numbers(root: Path) -> None:
+    """Fill the certificate number of records created before this column existed."""
+    key = str(Path(root).resolve())
+    with _BACKFILL_LOCK:
+        if key in _BACKFILLED_ROOTS:
+            return
+        _BACKFILLED_ROOTS.add(key)
+    for task_id, report in task_store.list_reports_missing_certificate_no(root):
+        value = _certificate_no_from_report(report)
+        if value:
+            task_store.set_certificate_no(root, task_id, value)
+
+
+def _remove_record_files(root: Path, record: dict[str, Any], keep_report: Optional[Path] = None) -> None:
+    report_path = record.get("report_path")
+    if report_path:
+        path = Path(report_path)
+        protected = keep_report is not None and path.resolve() == keep_report
+        # Several records may share ``Report_<stem>.md`` when filenames repeat.
+        if not protected and task_store.report_path_in_use(root, report_path, [record["task_id"]]):
+            protected = True
+        if not protected:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+    pdf_path = record.get("pdf_path")
+    if pdf_path:
+        task_dir = Path(pdf_path).parent
+        # Only remove the per-task upload directory created on submit; legacy
+        # records may point at files shared with other tasks.
+        if task_dir.name == record.get("task_id") and task_dir.is_dir():
+            shutil.rmtree(task_dir, ignore_errors=True)
+
+
+def _replace_duplicate_records(task_id: str, certificate_no: str, config: AppConfig) -> int:
+    """Delete earlier finished records with the same certificate number."""
+    root = config.local_pdf_dir
+    _backfill_certificate_numbers(root)
+    duplicates = task_store.find_by_certificate_no(root, certificate_no, exclude_task_id=task_id)
+    if not duplicates:
+        return 0
+    task = _get_task(task_id)
+    keep_report = Path(task["report_path"]).resolve() if task.get("report_path") else None
+    removed = task_store.delete_tasks(root, [item["task_id"] for item in duplicates])
+    for item in removed:
+        with TASK_LOCK:
+            TASKS.pop(item["task_id"], None)
+        _remove_record_files(root, item, keep_report)
+    return len(removed)
 
 
 def _get_task(task_id: str) -> dict[str, Any]:
@@ -172,6 +282,7 @@ def _create_task_record(task_id: str, pdf_path: Path, original_name: str, config
         "errors": [],
         "checks": {},
         "finished_at": None,
+        "certificate_no": None,
         "stop_event": Event(),
         "config_overrides": {},
         "config_root": str(config.root_dir),
@@ -187,7 +298,11 @@ def _create_task_record(task_id: str, pdf_path: Path, original_name: str, config
 
 def _update_task(task_id: str, **changes: Any) -> None:
     with TASK_LOCK:
-        task = TASKS[task_id]
+        task = TASKS.get(task_id)
+        # A concurrent upload of the same certificate may have already replaced
+        # this record; late updates from its worker must not recreate it.
+        if task is None:
+            return
         # A timed-out worker may continue inside a native parser call for a
         # while after the watchdog has exposed the terminal failure.  Ignore
         # late lifecycle updates from that worker so the API cannot report a
@@ -205,7 +320,9 @@ def _update_task(task_id: str, **changes: Any) -> None:
 
 def _append_task_message(task_id: str, key: str, message: str) -> None:
     with TASK_LOCK:
-        task = TASKS[task_id]
+        task = TASKS.get(task_id)
+        if task is None:
+            return
         bucket = task.setdefault(key, [])
         bucket.append(str(message))
         if len(bucket) > 200:
@@ -314,13 +431,19 @@ def _run_verification_task(task_id: str) -> None:
 
     try:
         embedder = _get_shared_embedder(str(config.embed_model_path))
+        final_state: dict[str, Any] = {}
+
+        def _capture_result(state: Any) -> None:
+            final_state["value"] = state
+            _update_task(task_id, checks=state.get_all_results())
+
         report = run_verification(
             pdf_file_path=pdf_path,
             config=config,
             hooks=_task_hooks(task_id),
             stop_event=stop_event,
             embedder=embedder,
-            on_result=lambda state: _update_task(task_id, checks=state.get_all_results()),
+            on_result=_capture_result,
         )
 
         with TASK_LOCK:
@@ -342,7 +465,26 @@ def _run_verification_task(task_id: str) -> None:
             raise RuntimeError("Verification finished without producing a report.")
 
         _save_report(task_id, config, pdf_path, report)
+        with TASK_LOCK:
+            if TASKS.get(task_id, {}).get("status") == "failed":
+                return
         _update_task(task_id, status="completed", current_step="completed", progress=100)
+
+        certificate_no = _resolve_certificate_no(report, final_state.get("value"))
+        if certificate_no:
+            _update_task(task_id, certificate_no=certificate_no)
+            try:
+                replaced = _replace_duplicate_records(task_id, certificate_no, config)
+            except Exception as exc:
+                replaced = 0
+                _append_task_message(task_id, "warnings", f"同编号历史记录替换失败: {exc}")
+            if replaced:
+                _append_task_message(
+                    task_id, "logs",
+                    f"证书编号 {certificate_no} 已有 {replaced} 条历史核验记录，已替换为本次结果。",
+                )
+        else:
+            _append_task_message(task_id, "warnings", "未能识别证书编号，本次记录未参与重复替换。")
     except Exception as exc:
         with TASK_LOCK:
             if TASKS.get(task_id, {}).get("status") == "failed":
@@ -426,9 +568,11 @@ def health() -> HealthResponse:
 def list_tasks(limit: int = 50, offset: int = 0, search: str = "", active: bool = False) -> TaskListResponse:
     with TASK_LOCK:
         active_ids = set(TASKS)
-    task_store.mark_interrupted(get_app_config().ensure_directories().local_pdf_dir, active_ids)
+    root = get_app_config().ensure_directories().local_pdf_dir
+    task_store.mark_interrupted(root, active_ids)
+    _backfill_certificate_numbers(root)
     items, total = task_store.list_tasks(
-        get_app_config().ensure_directories().local_pdf_dir,
+        root,
         limit=max(1, min(limit, 200)), offset=max(0, offset), search=search.strip(),
         statuses=("pending", "running", "cancelling") if active else (),
     )
@@ -549,6 +693,41 @@ def cancel_task(task_id: str) -> CancelResponse:
     task["stop_event"].set()
     _update_task(task_id, status="cancelling", current_step="cancelling")
     return CancelResponse(task_id=task_id, status="cancelling")
+
+
+def _delete_task_records(task_ids: list[str], config: AppConfig) -> dict[str, Any]:
+    root = config.local_pdf_dir
+    missing: list[str] = []
+    blocked: list[str] = []
+    for task_id in task_ids:
+        record = task_store.get(root, task_id)
+        if record is None:
+            missing.append(task_id)
+        elif record["status"] in {"pending", "running", "cancelling"}:
+            blocked.append(task_id)
+    if blocked:
+        raise HTTPException(status_code=409, detail=f"任务 {blocked[0]} 正在运行，请先取消后再删除")
+    if missing and len(missing) == len(task_ids):
+        raise HTTPException(status_code=404, detail=f"Task not found: {missing[0]}")
+    removed = task_store.delete_tasks(root, [task_id for task_id in task_ids if task_id not in missing])
+    for item in removed:
+        with TASK_LOCK:
+            TASKS.pop(item["task_id"], None)
+        _remove_record_files(root, item)
+    return {"deleted": [item["task_id"] for item in removed], "missing": missing}
+
+
+@APP.delete("/api/v1/tasks/{task_id}")
+def delete_task(task_id: str) -> dict[str, Any]:
+    return _delete_task_records([task_id], get_app_config().ensure_directories())
+
+
+@APP.post("/api/v1/tasks/delete")
+def delete_tasks(request: DeleteTasksRequest) -> dict[str, Any]:
+    task_ids = [task_id for task_id in dict.fromkeys(request.task_ids) if task_id]
+    if not task_ids:
+        raise HTTPException(status_code=400, detail="至少选择一个任务")
+    return _delete_task_records(task_ids, get_app_config().ensure_directories())
 
 
 @APP.get("/api/v1/tasks/{task_id}/report", response_model=ReportResponse)

@@ -36,6 +36,10 @@ function Status({ status }: { status: AnalyticsOutcome }) {
   return <span className="analysis-status"><i style={{ background: outcomes[status].color }} />{outcomes[status].label}</span>
 }
 
+function OutcomeLegend() {
+  return <div className="analysis-legend footer-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
+}
+
 function VerdictSummary({ data }: { data: Analytics }) {
   return <section className="verdict-summary" aria-labelledby="verdict-title">
     <div className="verdict-total">
@@ -77,7 +81,6 @@ function CheckProfile({ data }: { data: Analytics }) {
         <small aria-hidden="true"><strong>{formatNumber(flagged)}</strong> / {formatNumber(total)}</small>
       </div></Tooltip>
     })}
-    <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
   </div>
 }
 
@@ -92,7 +95,7 @@ function AttentionQueue({ data }: { data: Analytics }) {
     </div>
     {visible.length > 0 ? <ul className="attention-list">{visible.map(item => <li key={item.task_id}>
       <Link to={'/workbench/records/' + item.task_id}>
-        <span className="attention-file"><strong title={item.filename}>{item.filename}</strong><small>{item.instrument} · {formatDate(item.created_at)}</small></span>
+        <span className="attention-file"><strong title={item.certificate_no || item.filename}>{item.certificate_no || item.filename}</strong><small>{item.instrument} · {formatDate(item.created_at)}</small></span>
         <Status status={item.outcome} /><RightOutlined aria-hidden="true" />
       </Link>
     </li>)}</ul> : <NoData text={filter ? '最近记录中没有这个结论' : '当前范围没有待关注记录'} />}
@@ -101,7 +104,7 @@ function AttentionQueue({ data }: { data: Analytics }) {
 
 function TrendChart({ data }: { data: Analytics }) {
   return <div className="analysis-chart">
-    <ReactEChartsCore echarts={echarts} style={{ height: 188 }} notMerge option={{
+    <div className="chart-fill"><ReactEChartsCore echarts={echarts} style={{ width: '100%', height: '100%' }} notMerge option={{
       animation: false,
       grid: { top: 14, left: 40, right: 18, bottom: 30 },
       tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' }, valueFormatter: (value: number) => formatNumber(value) + ' 次' },
@@ -111,7 +114,7 @@ function TrendChart({ data }: { data: Analytics }) {
         name: outcomes[status].label, type: 'bar', stack: 'tasks', barMaxWidth: 24,
         data: data.daily.map(item => item[status]), itemStyle: { color: outcomes[status].color },
       })),
-    }} />
+    }} /></div>
     <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
   </div>
 }
@@ -145,7 +148,7 @@ function DurationChart({ data }: { data: Analytics }) {
   const navigate = useNavigate()
   if (!data.scatter.length) return <NoData text="暂无点数与耗时数据" detail="报告提供测量点统计后，才会显示对应任务。" />
   return <div className="analysis-chart">
-    <ReactEChartsCore echarts={echarts} style={{ height: 188 }} notMerge
+    <div className="chart-fill"><ReactEChartsCore echarts={echarts} style={{ width: '100%', height: '100%' }} notMerge
       onEvents={{ click: (item: { data?: { taskId: string } }) => { if (item.data?.taskId) navigate('/workbench/records/' + item.data.taskId) } }}
       option={{
         animation: false,
@@ -158,9 +161,9 @@ function DurationChart({ data }: { data: Analytics }) {
         series: [{ type: 'scatter', clip: false, symbolSize: 11, cursor: 'pointer',
           data: data.scatter.map(item => ({ value: [item.points, item.seconds], taskId: item.task_id, filename: item.filename, outcome: item.outcome, itemStyle: { color: outcomes[item.outcome].color, borderColor: '#fff', borderWidth: 1 } })),
         }],
-      }} />
-    <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
+      }} /></div>
     <p className="analysis-caption">点数来自核验报告，0 表示未提取到点位。耗时从任务提交开始计算。</p>
+    <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
   </div>
 }
 
@@ -189,7 +192,7 @@ export default function OverviewPage() {
       <Select value={instrument} onChange={setInstrument} aria-label="仪器类别" options={[
         { label: '全部仪器', value: '' }, ...instruments.map(value => ({ label: value, value })),
       ]} />
-      <span className="analytics-timezone">按提交日期 · 北京时间</span>
+      <span className="analytics-timezone">按提交日期</span>
       <Link className="analytics-upload" to="/workbench/upload"><UploadOutlined /> 上传证书</Link>
     </div>
     {error && <Alert type={data ? 'warning' : 'error'} showIcon
@@ -201,12 +204,13 @@ export default function OverviewPage() {
       <VerdictSummary data={data} />
       {data.total > 0 ? <>
         <div className="analytics-grid analysis-triage">
-          <section className="panel">
+          <section className="panel legend-bottom">
             <PanelTitle title="五项核验分布" note="右侧显示需关注次数 / 检查总次数。聚焦或悬停可看各结论计数。" />
             <CheckProfile data={data} />
             {leadingIssues.length > 0 && <div className="leading-issues"><h3>最常见的主要问题</h3><ul>{leadingIssues.map(issue => <li key={issue.key}>
               <i style={{ background: outcomes[issue.status].color }} />{issue.label}<strong>{formatNumber(issue.count)} 次</strong>
             </li>)}</ul></div>}
+            <OutcomeLegend />
           </section>
           <section className="panel">
             <PanelTitle title="待关注记录" note="查看需复核、不通过、系统异常及待归类的近期任务。" />
@@ -214,16 +218,16 @@ export default function OverviewPage() {
           </section>
         </div>
         <div className="analytics-grid analysis-diagnostics">
-          <section className="panel">
+          <section className="panel legend-bottom">
             <PanelTitle title="仪器类别 × 核验项" note="需关注检查占已归类检查的比例。需关注包含需复核、不通过及系统异常。" />
             {data.matrix.length > 0 ? <Heatmap data={data} /> : <NoData text="暂无仪器与核验项分布" />}
           </section>
-          <section className="panel">
+          <section className="panel legend-bottom">
             <PanelTitle title="每日核验趋势" note="各颜色表示核验结论，柱形总高度表示当日任务数。" />
             <TrendChart data={data} />
           </section>
         </div>
-        <section className="panel analysis-duration-panel">
+        <section className="panel analysis-duration-panel legend-bottom">
           <PanelTitle title="测量点与任务耗时" note="每个点对应一次任务，点击可查看证书原文和核验报告。" />
           <DurationChart data={data} />
         </section>

@@ -73,6 +73,11 @@ def classify_check(key: str, content: str | None) -> str:
     return _priority(markers)
 
 
+def overall_outcome(checks: dict[str, str | None]) -> str:
+    """Single task-level conclusion derived from the five checks."""
+    return _priority([classify_check(key, (checks or {}).get(key)) for key in CHECKS])
+
+
 def instrument_type(checks: dict[str, str | None]) -> str:
     text = checks.get("integrity") or ""
     marker = re.search(r"^-\s*仪器名称[：:]\s*(.+)$", text, re.MULTILINE)
@@ -190,7 +195,7 @@ def build_analytics(rows: list[dict[str, Any]], *, start: str, end: str, instrum
         if duration is not None and points is not None:
             scatter.append({"task_id": row["task_id"], "filename": row["filename"], "points": points, "seconds": round(duration, 1), "outcome": outcome})
         if outcome in {"REVIEW", "FAIL", "ERROR", "UNKNOWN"}:
-            attention.append({"task_id": row["task_id"], "filename": row["filename"], "outcome": outcome, "instrument": category, "created_at": row["created_at"]})
+            attention.append({"task_id": row["task_id"], "filename": row["filename"], "certificate_no": row.get("certificate_no"), "outcome": outcome, "instrument": category, "created_at": row["created_at"]})
     dates = []
     cursor = datetime.fromisoformat(start).date()
     last = datetime.fromisoformat(end).date()

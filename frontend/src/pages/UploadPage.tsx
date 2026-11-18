@@ -87,7 +87,6 @@ export default function UploadPage() {
           </div>
           <p>模型、温度和输出长度用于核验中的模型调用；Top K 控制知识库检索数量。</p>
         </div>
-        <Alert type="info" showIcon message="任务执行成功表示报告已生成，不等于证书通过。" />
       </section>
     </div>
 

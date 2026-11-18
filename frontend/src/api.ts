@@ -2,7 +2,7 @@ export type TaskStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cance
 export type Task = {
   task_id: string; status: TaskStatus; filename: string; created_at: string; updated_at: string;
   progress: number; current_step: string | null; logs: string[]; warnings: string[]; errors: string[];
-  report_path: string | null; review_status: string | null; review_note: string | null; reviewed_at: string | null;
+  report_path: string | null; certificate_no: string | null; outcome: AnalyticsOutcome; check_outcomes: Record<string, AnalyticsOutcome>; review_status: string | null; review_note: string | null; reviewed_at: string | null;
 }
 export type TaskList = { items: Task[]; total: number }
 export type VerificationSettings = { model: string; temperature: number; max_tokens: number; topk: number }
@@ -16,7 +16,7 @@ export type Analytics = {
   matrix: Array<{ instrument: string; check: string; rate: number | null; count: number }>;
   instruments: string[];
   scatter: Array<{ task_id: string; filename: string; points: number; seconds: number; outcome: AnalyticsOutcome }>;
-  attention: Array<{ task_id: string; filename: string; outcome: AnalyticsOutcome; instrument: string; created_at: string }>;
+  attention: Array<{ task_id: string; filename: string; certificate_no: string | null; outcome: AnalyticsOutcome; instrument: string; created_at: string }>;
   check_counts: Record<string, Record<AnalyticsOutcome, number>>;
 }
 export type SyncResponse = {
@@ -52,6 +52,8 @@ export const api = {
   checks: (id: string) => request<Record<string, string | null>>(`/api/v1/tasks/${id}/checks`),
   create: (file: File, settings: VerificationSettings) => { const data = new FormData(); data.append('file', file); data.append('model', settings.model); data.append('temperature', String(settings.temperature)); data.append('max_tokens', String(settings.max_tokens)); data.append('topk', String(settings.topk)); return request<{ task_id: string }>('/api/v1/tasks/verify', { method: 'POST', body: data }) },
   cancel: (id: string) => request<{ status: string }>(`/api/v1/tasks/${id}/cancel`, { method: 'POST' }),
+  deleteTask: (id: string) => request<{ deleted: string[] }>(`/api/v1/tasks/${id}`, { method: 'DELETE' }),
+  deleteTasks: (ids: string[]) => request<{ deleted: string[]; missing: string[] }>('/api/v1/tasks/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task_ids: ids }) }),
   review: (id: string, status: string, note: string, reviewer: string) => request<Task>(`/api/v1/tasks/${id}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status, note, reviewer }) }),
   reviews: (id: string) => request<ReviewEvent[]>(`/api/v1/tasks/${id}/reviews`),
   sync: (file: File, kbType: string, version: string, options: KnowledgeSyncOptions) => { const data = new FormData(); data.append('file', file); data.append('kb_type', kbType); if (version) data.append('kb_version', version); data.append('sheet_name', options.sheetName); data.append('id_column', options.idColumn); data.append('text_column', options.textColumn); return request<SyncResponse>('/api/v1/knowledge-base/sync', { method: 'POST', body: data }) },
