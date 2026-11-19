@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from langchain_app.core import PipelineHooks, load_shared_embedder, run_verification
+from langchain_app.core.report_generator import separate_markdown_tables
 from langchain_app.utils import AppConfig, get_app_config
 from api import task_store
 from api import cnas_uploads
@@ -418,6 +419,7 @@ def _build_config_for_task(task_id: str) -> AppConfig:
 
 
 def _save_report(task_id: str, config: AppConfig, pdf_path: Path, report: str) -> Path:
+    report = separate_markdown_tables(report)
     report_path = config.final_reports_dir / f"Report_{pdf_path.stem}.md"
     report_path.parent.mkdir(parents=True, exist_ok=True)
     report_path.write_text(report, encoding="utf-8")
@@ -832,7 +834,7 @@ def get_task_report(task_id: str) -> ReportResponse:
     return ReportResponse(
         task_id=task_id,
         status=task["status"],
-        report=task["report"],
+        report=separate_markdown_tables(task["report"]),
         report_path=task.get("report_path"),
     )
 
@@ -848,7 +850,8 @@ def get_task_pdf(task_id: str) -> FileResponse:
 
 @APP.get("/api/v1/tasks/{task_id}/checks")
 def get_task_checks(task_id: str) -> dict[str, Optional[str]]:
-    return _get_task(task_id).get("checks") or {}
+    checks = _get_task(task_id).get("checks") or {}
+    return {name: separate_markdown_tables(text) if text else text for name, text in checks.items()}
 
 
 @APP.post("/api/v1/tasks/{task_id}/review", response_model=TaskStatusResponse)

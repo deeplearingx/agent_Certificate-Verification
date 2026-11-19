@@ -6,7 +6,41 @@ Markdown report builder used by the LangGraph mainline.
 
 from dataclasses import dataclass, field
 from datetime import datetime
+import re
 from typing import List
+
+
+_TABLE_DELIMITER = re.compile(r":?-{3,}:?")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def separate_markdown_tables(content: str) -> str:
+    """Separate unquoted GFM tables from the block immediately above them."""
+    lines = content.splitlines()
+    result: List[str] = []
+    fence_char = ""
+    fence_width = 0
+
+    for index, line in enumerate(lines):
+        fence = _FENCE.match(line)
+        if fence:
+            marker = fence.group(1)
+            if not fence_char:
+                fence_char, fence_width = marker[0], len(marker)
+            elif marker[0] == fence_char and len(marker) >= fence_width:
+                fence_char, fence_width = "", 0
+
+        header = line.strip()
+        next_line = lines[index + 1].strip() if index + 1 < len(lines) else ""
+        if (not fence_char and not fence and result and result[-1].strip()
+                and header.startswith("|") and header.endswith("|")
+                and next_line.startswith("|") and next_line.endswith("|")):
+            delimiter_cells = [cell.strip() for cell in next_line[1:-1].split("|")]
+            if delimiter_cells and all(_TABLE_DELIMITER.fullmatch(cell) for cell in delimiter_cells):
+                result.append("")
+        result.append(line)
+
+    return "\n".join(result) + ("\n" if content.endswith("\n") else "")
 
 
 @dataclass
@@ -26,7 +60,7 @@ class MarkdownReport:
         parts.extend(self.metadata)
         parts.append("---")
         parts.extend(self.sections)
-        return "\n".join(parts)
+        return separate_markdown_tables("\n".join(parts))
 
 
 def build_verification_report_header(
