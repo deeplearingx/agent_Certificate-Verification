@@ -5,7 +5,10 @@ export type Task = {
   report_path: string | null; certificate_no: string | null; outcome: AnalyticsOutcome; check_outcomes: Record<string, AnalyticsOutcome>; review_status: string | null; review_note: string | null; reviewed_at: string | null;
 }
 export type TaskList = { items: Task[]; total: number }
-export type VerificationSettings = { model: string; temperature: number; max_tokens: number; topk: number }
+export type ModelProvider = 'server' | 'deepseek' | 'qwen' | 'zhipu' | 'siliconflow'
+export type VerificationSettings = { model: string; has_api_key: boolean; selected_provider: ModelProvider; saved: Record<ModelProvider, { model: string; api_base: string; has_api_key: boolean }> }
+export type TaskVerificationOptions = { provider: ModelProvider; model: string }
+export type VerificationSettingsUpdate = { provider: ModelProvider; model: string; api_key: string; api_base: string }
 export type Overview = { total: number; counts: Record<string, number>; recent: Task[] }
 export type AnalyticsOutcome = 'PASS' | 'REVIEW' | 'FAIL' | 'ERROR' | 'UNKNOWN'
 export type Analytics = {
@@ -45,12 +48,13 @@ export const api = {
   tasks: (search = '', limit = 50, offset = 0) => request<TaskList>(`/api/v1/tasks?search=${encodeURIComponent(search)}&limit=${limit}&offset=${offset}`),
   activeTasks: () => request<TaskList>('/api/v1/tasks?active=true&limit=200'),
   verificationSettings: () => request<VerificationSettings>('/api/v1/verification-settings'),
+  saveVerificationSettings: (settings: VerificationSettingsUpdate) => request<VerificationSettings>('/api/v1/verification-settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings) }),
   task: (id: string) => request<Task>(`/api/v1/tasks/${id}`),
   overview: () => request<Overview>('/api/v1/overview'),
   analytics: (start: string, end: string, instrument = '') => request<Analytics>(`/api/v1/analytics?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&instrument=${encodeURIComponent(instrument)}`),
   report: (id: string) => request<{ report: string }>(`/api/v1/tasks/${id}/report`),
   checks: (id: string) => request<Record<string, string | null>>(`/api/v1/tasks/${id}/checks`),
-  create: (file: File, settings: VerificationSettings) => { const data = new FormData(); data.append('file', file); data.append('model', settings.model); data.append('temperature', String(settings.temperature)); data.append('max_tokens', String(settings.max_tokens)); data.append('topk', String(settings.topk)); return request<{ task_id: string }>('/api/v1/tasks/verify', { method: 'POST', body: data }) },
+  create: (file: File, settings: TaskVerificationOptions) => { const data = new FormData(); data.append('file', file); data.append('provider', settings.provider); data.append('model', settings.model); return request<{ task_id: string }>('/api/v1/tasks/verify', { method: 'POST', body: data }) },
   cancel: (id: string) => request<{ status: string }>(`/api/v1/tasks/${id}/cancel`, { method: 'POST' }),
   deleteTask: (id: string) => request<{ deleted: string[] }>(`/api/v1/tasks/${id}`, { method: 'DELETE' }),
   deleteTasks: (ids: string[]) => request<{ deleted: string[]; missing: string[] }>('/api/v1/tasks/delete', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ task_ids: ids }) }),

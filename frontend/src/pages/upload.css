@@ -2,17 +2,27 @@
 .verification-panel{padding-bottom:16px}.verification-checks{list-style:none;margin:0;padding:11px 21px 5px;display:grid;gap:0}.verification-checks li{display:grid;grid-template-columns:26px 1fr;align-items:center;gap:10px;min-height:37px;position:relative}.verification-checks li:not(:last-child)::after{content:'';position:absolute;left:12px;top:30px;width:1px;height:8px;background:#dce2dd}.verification-number{width:24px;height:24px;display:grid;place-items:center;border-radius:50%;background:#e9ece8;color:#3b5352;font-size:11px;font-weight:700}.verification-checks li>div{display:grid;gap:1px;min-width:0}.verification-checks strong{font-size:11px;color:#344244}.verification-checks small{font-size:10px;color:#7c8985;line-height:1.25}
 .verification-settings{margin:8px 20px 0;border-top:1px solid var(--line);padding-top:11px}.verification-settings-title{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:10px}.verification-settings-title strong{font-size:11px;color:#354244}.verification-settings-title span{font-size:9px;color:#83908c}.verification-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:9px 12px}.verification-fields label{display:grid;gap:4px;font-size:10px;color:#53615e;font-weight:650;min-width:0}.verification-fields .ant-input,.verification-fields .ant-input-number{width:100%;min-width:0}.verification-fields .ant-input-number-input{font-size:11px}.verification-settings p{margin:8px 0 0;color:#86918d;font-size:9px;line-height:1.4}.verification-panel>.ant-alert{margin:11px 20px 0;border-radius:2px;background:#f6f7f4;border-color:#e2e6e1;color:#4d5d5b;font-size:10px}.upload-settings-error{margin:12px 21px 0;width:calc(100% - 42px)}
 .executing-panel{overflow:hidden}.executing-actions{display:flex;align-items:center;gap:13px}.executing-panel>.ant-empty{margin:25px 12px}.executing-panel .ant-table-wrapper{padding:0 12px}.executing-panel .ant-table-thead>tr>th{background:#f5f6f3;color:#53615f;font-size:11px;padding:10px 12px}.executing-panel .ant-table-tbody>tr>td{font-size:11px;padding:9px 12px;cursor:pointer}.executing-panel .ant-table-tbody>tr.selected-execution>td{background:#f6f8f5}.execution-progress{display:flex;align-items:center;gap:6px;min-width:130px}.execution-progress .ant-progress{flex:1;min-width:75px;margin:0}.execution-progress>span{color:#687673;font-size:10px;min-width:28px;text-align:right}.execution-detail{border-top:1px solid var(--line);margin:10px 12px 0;padding:13px 4px 18px}.execution-detail-heading{display:flex;justify-content:space-between;gap:12px;align-items:center;margin-bottom:15px;font-size:11px;color:#344244}.execution-detail-heading span{font-size:10px;color:#697c78}.execution-detail .ant-steps-item-title{font-size:10px!important;line-height:1.3}.execution-detail .ant-steps-item-description{font-size:9px}.execution-log{margin-top:16px;max-height:150px;overflow:auto;border:1px solid var(--line);background:#f9faf8;padding:10px 12px;color:#586764;font-size:10px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}.execution-log div+div{border-top:1px solid #e9ede9;padding-top:3px;margin-top:3px}
-@media(max-width:1100px){.task-upload-grid{grid-template-columns:1fr}.verification-fields{grid-template-columns:repeat(4,minmax(0,1fr))}.verification-panel{min-width:0}}
+@media(max-width:1100px){.task-upload-grid{grid-template-columns:1fr}.verification-fields{grid-template-columns:repeat(2,minmax(0,1fr))}.verification-panel{min-width:0}}
 @media(max-width:720px){.verification-fields{grid-template-columns:repeat(2,minmax(0,1fr))}.executing-actions{gap:6px}.executing-actions .ant-btn{font-size:10px}.execution-detail .ant-steps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}.execution-detail .ant-steps-item{padding:0!important}.execution-detail .ant-steps-item-tail{display:none}}
 
 .verification-checks li{min-height:43px}
 .verification-checks li:not(:last-child)::after{top:33px;height:10px}
+.verification-checks{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px;row-gap:4px}
+.verification-checks li{min-width:0;min-height:52px}
+.verification-checks li:not(:last-child)::after{display:none}
 .verification-number{font-size:.8125rem}
 .verification-checks strong{font-size:.875rem}
 .verification-checks small{font-size:.75rem;color:#5e6d68;line-height:1.35}
 .verification-settings-title strong{font-size:.875rem}
 .verification-settings-title span{font-size:.75rem;color:#64716e}
 .verification-fields label{font-size:.75rem}
+.verification-fields .verification-field-wide{grid-column:1 / -1}
+.verification-fields .ant-select{width:100%;min-width:0}
+.verification-fields .ant-input-password{width:100%;min-width:0}
+.verification-fields .ant-input-password .ant-input{min-width:0}
+.verification-settings-actions{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:9px}
+.verification-settings-actions span{min-width:0;color:#64716e;font-size:.75rem;line-height:1.35;overflow-wrap:anywhere}
+.verification-settings-actions .ant-btn{flex:0 0 auto}
 .verification-fields .ant-input-number-input{font-size:.875rem}
 .verification-settings p{font-size:.75rem;color:#64716e}
 .verification-panel>.ant-alert{font-size:.8125rem}
@@ -28,6 +38,7 @@
   .executing-actions .ant-btn{font-size:.75rem}
   .verification-fields{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
+@media(max-width:600px){.verification-checks{grid-template-columns:1fr;row-gap:0}.verification-checks li{min-height:43px}}
 
 /* 桌面端：页面本身不滚动，执行中的任务区固定在上传区下方并在内部滚动 */
 @media(min-width:1101px){

@@ -11,6 +11,7 @@ services:
     environment:
       PROJECT_ROOT: /app
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      MODEL_SETTINGS_ENCRYPTION_KEY: ${MODEL_SETTINGS_ENCRYPTION_KEY:-}
       DEEPSEEK_API_BASE: ${DEEPSEEK_API_BASE:-https://api.deepseek.com/v1}
       EMBED_MODEL_PATH: /app/models
       CNAS_DB_DIR: /app/vector_db/cnas_calibration
@@ -26,6 +27,7 @@ services:
     expose:
       - "8000"
     volumes:
+      - ./.runtime:/app/.runtime
       - ./models:/app/models
       - ./vector_db:/app/vector_db
       - ./local_pdf:/app/local_pdf

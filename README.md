@@ -254,6 +254,8 @@ npm run dev
 
 `npm ci` 只需在首次安装或依赖锁文件更新后执行；平时只运行 `npm run dev`。打开 `http://localhost:5190`。前端固定使用 5190，端口被占用时会报错，不会自动切换到其他端口。开发服务器将 `/api` 请求转发到 `http://127.0.0.1:8000`。生产环境可使用 `docker compose -f docker-compose.prod.yml up --build`，由 Nginx 提供 React 页面并转发 API。
 
+任务上传页的“核验设置”可选择服务端默认配置，或填写 DeepSeek、阿里云百炼、智谱 GLM、硅基流动的 API Key 与模型名称。百炼使用业务空间专用接口时可填写对应地址。温度、检索 Top K 和最大输出 Token 继续使用服务端默认值。提供商配置保存在 `.runtime/model_settings.json`，API Key 加密存储，浏览器只会收到是否已保存的状态；本机生成的加密密钥位于 `.runtime/model_settings.key`。这两个文件需一起保留，重启后端或刷新页面后才能继续使用已保存的密钥。生产环境可设置 `MODEL_SETTINGS_ENCRYPTION_KEY` 代替本机密钥文件，并应限制 `.runtime` 目录的本机访问权限。任务记录不保存 API Key。当前服务没有登录鉴权，能访问任务接口的人可以使用已保存的提供商密钥发起核验。部署本次代码后需重启后端服务。
+
 工作台包含数据总览、上传与任务、证书记录、证书详情和知识库同步。任务、五项核验原始结果与报告元数据保存在 `local_pdf/tasks.sqlite3`，上传的 PDF 与报告仍保存在原有数据目录。总览在一个页面显示核验结论、需关注证书画像、每日趋势、仪器类别与核验项、参数点数与处理耗时，以及依据库状态；画像中的每份证书只归入一个主要问题类别。当前五项结果仍由 Markdown 中的明确状态标记保守归类；无法可靠归类的记录单列为“待归类”，不会把“任务完成”直接显示为“证书通过”。历史文件若未经过新版任务接口，不会自动进入分析库。证书原文的逐项 PDF 坐标定位尚未提供。
 
 新增接口：`GET /api/v1/tasks`、`GET /api/v1/analytics?start=YYYY-MM-DD&end=YYYY-MM-DD&instrument=...`、`GET /api/v1/overview`、`GET /api/v1/tasks/{task_id}/pdf`、`GET /api/v1/tasks/{task_id}/checks`、`POST /api/v1/tasks/{task_id}/review`、`GET /api/v1/tasks/{task_id}/reviews`、`GET /api/v1/knowledge-base/status`。人工处理记录包含填写的处理人、理由和时间；当前没有登录鉴权，处理人字段不能替代可信身份审计。

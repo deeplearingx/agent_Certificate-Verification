@@ -8,6 +8,7 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event, Lock, Timer
 from typing import Any, Optional
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -19,6 +20,7 @@ from langchain_app.core import PipelineHooks, load_shared_embedder, run_verifica
 from langchain_app.utils import AppConfig, get_app_config
 from api import task_store
 from api import cnas_uploads
+from api import model_settings
 from api.analytics import CHECKS, build_analytics, classify_check, overall_outcome
 from api.knowledge_catalog import describe_catalog
 
@@ -92,9 +94,19 @@ class TaskListResponse(BaseModel):
 
 class VerificationSettingsResponse(BaseModel):
     model: str
+    has_api_key: bool
+    selected_provider: str
+    saved: dict[str, dict[str, Any]]
     temperature: float
     max_tokens: int
     topk: int
+
+
+class VerificationSettingsUpdate(BaseModel):
+    provider: str
+    model: str
+    api_key: str = ""
+    api_base: Optional[str] = None
 
 
 class ReviewRequest(BaseModel):
@@ -390,6 +402,7 @@ def _mark_task_timeout(task_id: str) -> None:
         task["current_step"] = "timeout"
         task["updated_at"] = _utc_now()
         task["finished_at"] = task["updated_at"]
+        task.get("config_overrides", {}).pop("api_key", None)
         # The list endpoint reads SQLite, not TASKS. Persist the terminal state
         # here even when the verification thread never reaches its finally block.
         task_store.save(Path(task["pdf_path"]).parent.parent, task)
@@ -489,11 +502,18 @@ def _run_verification_task(task_id: str) -> None:
         with TASK_LOCK:
             if TASKS.get(task_id, {}).get("status") == "failed":
                 return
-        _append_task_message(task_id, "errors", str(exc))
+        error_message = str(exc)
+        if config.api_key:
+            error_message = error_message.replace(config.api_key, "[redacted]")
+        _append_task_message(task_id, "errors", error_message)
         _update_task(task_id, status="failed", current_step="failed")
     finally:
         if timeout_timer is not None:
             timeout_timer.cancel()
+        with TASK_LOCK:
+            task = TASKS.get(task_id)
+            if task:
+                task.get("config_overrides", {}).pop("api_key", None)
 
 
 def _submit_verification_task(task_id: str) -> None:
@@ -502,17 +522,44 @@ def _submit_verification_task(task_id: str) -> None:
 
 def _normalize_overrides(
     *,
+    provider: str,
     api_key: Optional[str],
+    api_base: Optional[str],
     model: Optional[str],
     temperature: Optional[float],
     max_tokens: Optional[int],
     topk: Optional[int],
 ) -> dict[str, Any]:
+    provider = provider.strip().lower()
+    if provider not in {"server", "deepseek", "qwen", "zhipu", "siliconflow"}:
+        raise HTTPException(status_code=400, detail="Unsupported model provider.")
+    key = (api_key or "").strip()
+    if provider != "server" and not key:
+        raise HTTPException(status_code=400, detail="API Key is required for the selected provider.")
+    if provider != "server" and not (model or "").strip():
+        raise HTTPException(status_code=400, detail="Model name is required for the selected provider.")
+    if provider != "qwen" and api_base:
+        raise HTTPException(status_code=400, detail="A custom API address is only supported for Qwen workspaces.")
     overrides: dict[str, Any] = {}
-    if api_key:
-        overrides["api_key"] = api_key
+    if key:
+        overrides["api_key"] = key
+    if provider == "deepseek":
+        overrides["api_base"] = "https://api.deepseek.com"
+    elif provider == "qwen":
+        base = (api_base or "https://dashscope.aliyuncs.com/compatible-mode/v1").strip().rstrip("/")
+        parsed = urlsplit(base)
+        if (parsed.scheme != "https" or not parsed.hostname
+                or not (parsed.hostname == "dashscope.aliyuncs.com" or parsed.hostname.endswith(".maas.aliyuncs.com"))
+                or parsed.path != "/compatible-mode/v1"
+                or parsed.username or parsed.password or parsed.query or parsed.fragment):
+            raise HTTPException(status_code=400, detail="Use an HTTPS Aliyun Model Studio API address.")
+        overrides["api_base"] = base
+    elif provider == "zhipu":
+        overrides["api_base"] = "https://open.bigmodel.cn/api/paas/v4"
+    elif provider == "siliconflow":
+        overrides["api_base"] = "https://api.siliconflow.cn/v1"
     if model:
-        overrides["model"] = model
+        overrides["model"] = model.strip()
     if temperature is not None:
         overrides["temperature"] = temperature
     if max_tokens is not None:
@@ -544,6 +591,8 @@ def _complete_dry_run_task(task_id: str) -> None:
     _append_task_message(task_id, "logs", "Skipped heavy verification pipeline.")
     _save_report(task_id, config, pdf_path, content)
     _update_task(task_id, status="completed", current_step="completed", progress=100)
+    with TASK_LOCK:
+        task.get("config_overrides", {}).pop("api_key", None)
 
 
 @APP.get("/", response_model=HealthResponse)
@@ -582,10 +631,39 @@ def list_tasks(limit: int = 50, offset: int = 0, search: str = "", active: bool 
 @APP.get("/api/v1/verification-settings", response_model=VerificationSettingsResponse)
 def verification_settings() -> VerificationSettingsResponse:
     config = get_app_config()
+    try:
+        saved = model_settings.summary(config.root_dir, config.model, bool(config.api_key))
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return VerificationSettingsResponse(
-        model=config.model, temperature=config.temperature,
+        **saved, temperature=config.temperature,
         max_tokens=config.max_tokens, topk=config.topk,
     )
+
+
+@APP.put("/api/v1/verification-settings", response_model=VerificationSettingsResponse)
+def save_verification_settings(request: VerificationSettingsUpdate) -> VerificationSettingsResponse:
+    config = get_app_config()
+    provider = request.provider.strip().lower()
+    if provider not in model_settings.PROVIDERS:
+        raise HTTPException(status_code=400, detail="Unsupported model provider.")
+    try:
+        previous = model_settings.saved_profile(config.root_dir, provider)
+        effective_key = request.api_key.strip() or previous.get("api_key", "")
+        effective_base = request.api_base.strip() if request.api_base is not None else previous.get("api_base", "")
+        _normalize_overrides(
+            provider=provider, api_key=effective_key, api_base=effective_base,
+            model=request.model, temperature=None, max_tokens=None, topk=None,
+        )
+        if not request.model.strip():
+            raise HTTPException(status_code=400, detail="Model name is required.")
+        model_settings.save(
+            config.root_dir, provider, request.model.strip(),
+            api_key=request.api_key.strip(), api_base=effective_base,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    return verification_settings()
 
 
 @APP.get("/api/v1/overview")
@@ -623,7 +701,9 @@ def analytics(start: Optional[str] = None, end: Optional[str] = None, instrument
 @APP.post("/api/v1/tasks/verify", response_model=TaskCreateResponse, status_code=202)
 async def submit_verification_task(
     file: UploadFile = File(...),
+    provider: str = Form(default="server"),
     api_key: Optional[str] = Form(default=None),
+    api_base: Optional[str] = Form(default=None),
     model: Optional[str] = Form(default=None),
     temperature: Optional[float] = Form(default=None),
     max_tokens: Optional[int] = Form(default=None),
@@ -634,7 +714,22 @@ async def submit_verification_task(
     if not filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files are supported.")
 
-    config = get_app_config().ensure_directories()
+    config = get_app_config()
+    try:
+        previous = model_settings.saved_profile(config.root_dir, provider.strip().lower())
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    overrides = _normalize_overrides(
+        provider=provider,
+        api_key=api_key or previous.get("api_key"),
+        api_base=api_base or previous.get("api_base"),
+        model=model or previous.get("model"),
+        temperature=temperature,
+        max_tokens=max_tokens,
+        topk=topk,
+    )
+
+    config = config.ensure_directories()
     upload_bytes = await file.read()
     if not upload_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
@@ -655,13 +750,6 @@ async def submit_verification_task(
         pdf_path=pdf_path,
         original_name=filename,
         config=config,
-    )
-    overrides = _normalize_overrides(
-        api_key=api_key,
-        model=model,
-        temperature=temperature,
-        max_tokens=max_tokens,
-        topk=topk,
     )
     _update_task(record_id, config_overrides=overrides)
     if dry_run:

@@ -1,9 +1,9 @@
-import { useState } from 'react'
-import { Alert, Button, Empty, Input, InputNumber, Progress, Steps, Table, Upload, message } from 'antd'
+import { useEffect, useState } from 'react'
+import { Alert, Button, Empty, Input, Progress, Select, Steps, Table, Upload, message } from 'antd'
 import { InboxOutlined, PlayCircleOutlined } from '@ant-design/icons'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router'
-import { api, type Task, type VerificationSettings } from '../api'
+import { api, type ModelProvider, type Task } from '../api'
 import TaskState from '../components/TaskState'
 import './upload.css'
 
@@ -36,26 +36,79 @@ function currentStep(task: Task) {
 export default function UploadPage() {
   const [files, setFiles] = useState<File[]>([])
   const [submitting, setSubmitting] = useState(false)
-  const [settingsDraft, setSettingsDraft] = useState<Partial<VerificationSettings>>({})
+  const [providerDraft, setProviderDraft] = useState<ModelProvider | null>(null)
+  const [modelDraft, setModelDraft] = useState<string | null>(null)
+  const [apiKey, setApiKey] = useState('')
+  const [apiBaseDraft, setApiBaseDraft] = useState<string | null>(null)
+  const [settingsDirty, setSettingsDirty] = useState(false)
+  const [savingSettings, setSavingSettings] = useState(false)
+  const [settingsSaveError, setSettingsSaveError] = useState('')
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
   const [showLogs, setShowLogs] = useState(false)
   const queryClient = useQueryClient()
   const { data, error } = useQuery({ queryKey: ['active-tasks'], queryFn: api.activeTasks, refetchInterval: query => query.state.data?.items.length ? 2500 : 10000 })
   const { data: defaults, error: settingsError } = useQuery({ queryKey: ['verification-settings'], queryFn: api.verificationSettings })
-  const settings: VerificationSettings | null = defaults ? { ...defaults, ...settingsDraft } : null
+  const provider = providerDraft ?? defaults?.selected_provider ?? 'server'
+  const model = modelDraft ?? defaults?.saved?.[provider]?.model ?? defaults?.model ?? ''
+  const apiBase = apiBaseDraft ?? defaults?.saved?.[provider]?.api_base ?? ''
+  const hasSavedKey = provider === 'server' ? defaults?.has_api_key : defaults?.saved?.[provider]?.has_api_key
   const activeTasks = data?.items || []
   const selectedTask = activeTasks.find(item => item.task_id === selectedTaskId) || activeTasks[0]
 
+  function markSettingsDirty() {
+    setSettingsDirty(true)
+    setSettingsSaveError('')
+  }
+
+  async function saveSettings(showMessage = false): Promise<boolean> {
+    if (!defaults || savingSettings) return false
+    if (!model.trim()) {
+      if (showMessage) message.error('请填写模型名称')
+      return false
+    }
+    if (provider !== 'server' && !apiKey.trim() && !hasSavedKey) {
+      if (showMessage) message.error('请填写所选提供商的 API Key')
+      return false
+    }
+    setSavingSettings(true)
+    try {
+      const updated = await api.saveVerificationSettings({ provider, model: model.trim(), api_key: apiKey.trim(), api_base: apiBase.trim() })
+      queryClient.setQueryData(['verification-settings'], updated)
+      setProviderDraft(null)
+      setModelDraft(null)
+      setApiBaseDraft(null)
+      setApiKey('')
+      setSettingsDirty(false)
+      setSettingsSaveError('')
+      if (showMessage) message.success('核验设置已保存')
+      return true
+    } catch (cause) {
+      const reason = (cause as Error).message
+      setSettingsSaveError(reason)
+      if (showMessage) message.error(reason)
+      return false
+    } finally {
+      setSavingSettings(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!settingsDirty || savingSettings || settingsSaveError || !model.trim() || (provider !== 'server' && !apiKey.trim() && !hasSavedKey)) return
+    const timer = window.setTimeout(() => { void saveSettings() }, 900)
+    return () => window.clearTimeout(timer)
+  }, [settingsDirty, savingSettings, settingsSaveError, provider, model, apiKey, apiBase, hasSavedKey, defaults])
+
   async function submit() {
-    if (!settings) return
-    if (!settings.model.trim() || settings.temperature < 0 || settings.temperature > 2 || settings.max_tokens < 1 || settings.topk < 1 || settings.topk > 100) {
-      message.error('请检查本次核验设置')
+    if (!defaults) return
+    if (settingsDirty && !await saveSettings(true)) return
+    if (provider !== 'server' && !apiKey.trim() && !hasSavedKey) {
+      message.error('请填写所选提供商的 API Key')
       return
     }
     setSubmitting(true)
     let successes = 0
     for (const file of files) {
-      try { await api.create(file, settings); successes++ } catch (cause) { message.error(`${file.name}：${(cause as Error).message}`) }
+      try { await api.create(file, { provider, model: model.trim() }); successes++ } catch (cause) { message.error(`${file.name}：${(cause as Error).message}`) }
     }
     setFiles([])
     setSubmitting(false)
@@ -72,20 +125,21 @@ export default function UploadPage() {
         <Upload.Dragger multiple accept=".pdf,application/pdf" fileList={files.map((file, index) => ({ uid: `${index}-${file.name}`, name: file.name, status: 'done' as const }))} beforeUpload={file => { if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) { message.error('仅支持 PDF 文件'); return Upload.LIST_IGNORE } setFiles(current => [...current, file]); return false }} onRemove={file => { const index = Number(file.uid.split('-')[0]); setFiles(current => current.filter((_, itemIndex) => itemIndex !== index)); return true }} disabled={submitting}>
           <p className="ant-upload-drag-icon"><InboxOutlined /></p><p className="ant-upload-text">点击选择或拖拽 PDF 文件到这里</p><p className="ant-upload-hint">上传前请确认文件内容和名称正确</p>
         </Upload.Dragger>
-        <Button type="primary" size="large" icon={<PlayCircleOutlined />} className="submit-button" disabled={!files.length || !settings} loading={submitting} onClick={submit}>开始核验{files.length ? ` ${files.length} 份证书` : ''}</Button>
+        <Button type="primary" size="large" icon={<PlayCircleOutlined />} className="submit-button" disabled={!files.length || !defaults || savingSettings} loading={submitting} onClick={submit}>开始核验{files.length ? ` ${files.length} 份证书` : ''}</Button>
         {settingsError && <Alert className="upload-settings-error" type="error" showIcon message="核验设置加载失败，请确认后端已更新并重启" />}
       </section>
 
       <section className="panel verification-panel"><div className="section-title"><div><h2>本次核验</h2><p>以下设置将用于本次提交的全部证书</p></div></div>
         <ol className="verification-checks">{checks.map((check, index) => <li key={check.title}><span className="verification-number">{index + 1}</span><div><strong>{check.title}</strong><small>{check.description}</small></div></li>)}</ol>
-        <div className="verification-settings"><div className="verification-settings-title"><strong>核验设置</strong><span>修改后仅对新提交的任务生效</span></div>
+        <div className="verification-settings"><div className="verification-settings-title"><strong>核验设置</strong><span>{savingSettings ? '正在保存…' : settingsSaveError ? '保存失败' : settingsDirty ? '修改后自动保存' : provider !== 'server' && !hasSavedKey ? '尚未配置' : '已保存'}</span></div>
           <div className="verification-fields">
-            <label>核验模型<Input value={settings?.model || ''} disabled={!defaults || submitting} onChange={event => setSettingsDraft(current => ({ ...current, model: event.target.value }))} placeholder="使用服务端模型" /></label>
-            <label>检索 Top K<InputNumber value={settings?.topk} disabled={!defaults || submitting} onChange={value => setSettingsDraft(current => ({ ...current, topk: value ?? undefined }))} min={1} max={100} precision={0} controls className="setting-number" /></label>
-            <label>生成温度<InputNumber value={settings?.temperature} disabled={!defaults || submitting} onChange={value => setSettingsDraft(current => ({ ...current, temperature: value ?? undefined }))} min={0} max={2} step={0.1} precision={2} controls className="setting-number" /></label>
-            <label>最大输出 Token<InputNumber value={settings?.max_tokens} disabled={!defaults || submitting} onChange={value => setSettingsDraft(current => ({ ...current, max_tokens: value ?? undefined }))} min={1} max={32768} precision={0} controls className="setting-number" /></label>
+            <label>模型提供商<Select value={provider} disabled={!defaults || submitting || savingSettings} onChange={(value: ModelProvider) => { setProviderDraft(value); setModelDraft(null); setApiKey(''); setApiBaseDraft(null); markSettingsDirty() }} options={[{ value: 'server', label: '服务端默认配置' }, { value: 'deepseek', label: 'DeepSeek' }, { value: 'qwen', label: '阿里云百炼' }, { value: 'zhipu', label: '智谱 GLM' }, { value: 'siliconflow', label: '硅基流动' }]} /></label>
+            <label>模型名称<Input value={model} disabled={!defaults || submitting || savingSettings} onChange={event => { setModelDraft(event.target.value); markSettingsDirty() }} placeholder="填写提供商的模型 ID" /></label>
+            {provider !== 'server' && <label className="verification-field-wide">API Key<Input.Password value={apiKey} disabled={submitting || savingSettings} onChange={event => { setApiKey(event.target.value); markSettingsDirty() }} autoComplete="new-password" placeholder={hasSavedKey ? '已保存密钥；输入新密钥可替换' : '填写所选提供商的 API Key'} /></label>}
+            {provider === 'qwen' && <label className="verification-field-wide">接口地址（可选，业务空间专用地址时填写）<Input value={apiBase} disabled={submitting || savingSettings} onChange={event => { setApiBaseDraft(event.target.value); markSettingsDirty() }} placeholder="默认使用阿里云百炼通用接口" /></label>}
           </div>
-          <p>模型、温度和输出长度用于核验中的模型调用；Top K 控制知识库检索数量。</p>
+          <div className="verification-settings-actions"><span>{settingsSaveError ? `保存失败：${settingsSaveError}` : provider === 'server' ? `服务端密钥${hasSavedKey ? '已配置' : '未配置'}` : hasSavedKey ? 'API Key 已保存，可直接提交任务' : '尚未保存 API Key'}</span><Button size="small" disabled={!settingsDirty || savingSettings || submitting} loading={savingSettings} onClick={() => { void saveSettings(true) }}>保存设置</Button></div>
+          <p>密钥保存在后端，刷新页面或重启后端仍可使用；输入新密钥可替换。温度、检索数量与输出长度沿用服务端默认值。</p>
         </div>
       </section>
     </div>
