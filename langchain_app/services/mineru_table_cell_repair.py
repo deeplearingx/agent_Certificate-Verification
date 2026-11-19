@@ -1,23 +1,25 @@
 """Conservative PDF text-layer validation for MinerU table HTML.
 
 MinerU remains responsible for locating tables and recovering their structure.
-This module only compares the generated HTML cells with words that already
-exist in the PDF text layer.  It automatically repairs two high-confidence
-failure modes:
+For a verified frequency measurement error table, the PDF text layer supplies
+the indicated value and limit. The general validator repairs two cases:
 
 * one explicit empty HTML cell with one unambiguous PDF value; and
 * one missing/extra physical cell that shifted a complete data row.
 
-Conflicting non-empty values are reported but deliberately not overwritten.
+The general validator reports conflicting non-empty values.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from decimal import Decimal
 from difflib import SequenceMatcher
 import html
 import math
+from pathlib import Path
 import re
 import statistics
 import unicodedata
@@ -26,10 +28,29 @@ from typing import Any, Iterable, Optional
 from bs4 import BeautifulSoup, Tag
 
 
-TABLE_CELL_REPAIR_VERSION = 1
+TABLE_CELL_REPAIR_VERSION = 2
+FREQUENCY_SOURCE_UNCONFIRMED = "TABLE_FREQUENCY_SOURCE_UNCONFIRMED"
 _ROW_MATCH_THRESHOLD = 0.70
 _MIN_SAME_COLUMN_ANCHORS = 4
 _MAX_COLUMN_DISTANCE = 34.0
+_FREQUENCY_HEADER_ZH = ("通道", "标准值", "指示值", "误差", "允许误差", "结论", "u")
+_FREQUENCY_HEADER_EN = (
+    "(channel)", "(reference)", "(indicated)", "(error)", "(limit)", "(pass/fail)", "(k=2)",
+)
+_FREQUENCY_HEADER_BILINGUAL = tuple(zh + en for zh, en in zip(_FREQUENCY_HEADER_ZH, _FREQUENCY_HEADER_EN))
+_FREQUENCY_TITLE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]+)*[.、]?)?(?:频率测量误差(?:\(frequencymeasurementerror\))?|frequencymeasurementerror)"
+)
+_FREQUENCY_MD_HEADING = re.compile(r"^.*(?:频率测量误差|Frequency Measurement Error).*$", re.MULTILINE | re.IGNORECASE)
+_HTML_TABLE = re.compile(r"\s*(<table\b[^>]*>.*?</table>)", re.IGNORECASE | re.DOTALL)
+_NUMBERED_PDF_HEADING = re.compile(r"[0-9]+(?:\.[0-9]+)*[.、]?")
+_FREQUENCY_UNIT = re.compile(r"\([kmg]?hz\)")
+_DECIMAL_TEXT = r"[0-9]+(?:\.[0-9]+)?"
+_FREQUENCY_NUMBER = re.compile(rf"[+-]?{_DECIMAL_TEXT}")
+_FREQUENCY_LIMIT = re.compile(rf"±{_DECIMAL_TEXT}")
+_FREQUENCY_TARGETS = {2: "indicated", 4: "limit"}
+_FREQUENCY_CHECK_COLUMNS = (3, 5, 6)  # Error, pass/fail, and uncertainty.
+_FrequencyRowKey = tuple[str, tuple[str, ...], Decimal]
 
 
 def table_cell_repair_config() -> dict[str, Any]:
@@ -39,6 +60,7 @@ def table_cell_repair_config() -> dict[str, Any]:
         "repair_empty_cells": True,
         "repair_single_cell_row_shift": True,
         "overwrite_non_empty_conflicts": False,
+        "read_verified_frequency_table_values": True,
         "min_same_column_anchors": _MIN_SAME_COLUMN_ANCHORS,
     }
 
@@ -577,7 +599,209 @@ def _extract_words(page, bbox: tuple[float, float, float, float]) -> list[_PdfWo
     return words
 
 
-def _repair_table_html(html_text: str, pdf_words: list[_PdfWord]) -> tuple[str, list[dict], list[dict]]:
+def _frequency_data_rows(values_by_row: list[list[str]]) -> Optional[dict[_FrequencyRowKey, int]]:
+    """Read the numbered channel groups and explicit units of this table layout."""
+    rows: dict[_FrequencyRowKey, int] = {}
+    units: tuple[str, ...] = ()
+    channel = ""
+    for index, values in enumerate(values_by_row):
+        channel_cell, reference, indicated, error, limit, result, uncertainty = map(_normalize_text, values)
+        measured_fields = (reference, indicated, error, limit, uncertainty)
+        if not channel_cell and not result and all(map(_FREQUENCY_UNIT.fullmatch, measured_fields)):
+            if reference != indicated or error != limit or error != uncertainty:
+                return None
+            units = measured_fields
+            continue
+        if channel_cell:
+            if not re.fullmatch(r"[1-9][0-9]*", channel_cell):
+                return None
+            channel = channel_cell
+        if not (
+            channel and units and result in {"p", "f"}
+            and _FREQUENCY_LIMIT.fullmatch(limit)
+            and all(_FREQUENCY_NUMBER.fullmatch(value) for value in (reference, indicated, error, uncertainty))
+        ):
+            return None
+        key = (channel, units, Decimal(reference))
+        if key in rows:
+            return None
+        rows[key] = index
+    return rows or None
+
+
+def _frequency_pdf_columns(
+    words: list[_PdfWord],
+    boundaries: list[float],
+) -> Optional[list[list[_PdfWord]]]:
+    columns: list[list[_PdfWord]] = [[] for _ in _FREQUENCY_HEADER_EN]
+    for word in words:
+        column = bisect_right(boundaries, word.bbox[0])
+        if bisect_right(boundaries, word.bbox[2]) != column:
+            return None
+        columns[column].append(word)
+    for group in columns:
+        if len(group) > 1 and not (
+            len(group) == 2 and group[0].text in {"±", "+", "-", "−"}
+            and group[0].bbox[2] <= group[1].bbox[0]
+        ):
+            return None
+    return columns
+
+
+def _read_frequency_table_values(
+    rows: list[_HtmlRow],
+    pdf_lines: list[list[_PdfWord]],
+    page,
+    bbox: tuple[float, float, float, float],
+) -> Optional[tuple[list[dict], list[dict]]]:
+    """Use PDF column geometry only after identifying the same rows in both sources."""
+    if not rows or tuple(map(_normalize_text, rows[0].physical_texts)) != _FREQUENCY_HEADER_BILINGUAL:
+        return None
+    headers = [tuple(_normalize_text(word.text) for word in line) for line in pdf_lines]
+    if headers.count(_FREQUENCY_HEADER_EN) != 1:
+        return None
+    header_index = headers.index(_FREQUENCY_HEADER_EN)
+    header_words = pdf_lines[header_index]
+    header_top = min(word.y_center for word in header_words)
+    if header_index and headers[header_index - 1] == _FREQUENCY_HEADER_ZH:
+        header_top = min(word.y_center for word in pdf_lines[header_index - 1])
+    x0, _, x1, _ = bbox
+    preceding_lines = _cluster_pdf_words(_extract_words(
+        page, (max(0, x0 - 32), max(0, header_top - 50), x1, header_top - 5),
+    ))
+    if not preceding_lines or not _FREQUENCY_TITLE.fullmatch(
+        _row_compact_text(word.text for word in preceding_lines[-1])
+    ):
+        return None
+
+    # From here the title and both sets of column labels identify the target table.
+    unconfirmed = ([], [{
+        "warning_code": FREQUENCY_SOURCE_UNCONFIRMED,
+        "reason": "Check the indicated values and limits against the original PDF",
+    }])
+    width = len(header_words)
+    html_values = []
+    for row in rows[1:]:
+        if row.effective_width != width or any(
+            cell.colspan != 1
+            or (cell.rowspan != 1 and cell.start_column != 0)
+            or (cell.start_column in _FREQUENCY_TARGETS and cell.tag.find(True) is not None)
+            for cell in row.cells
+        ):
+            return unconfirmed
+        values = [""] * width
+        for cell in row.cells:
+            values[cell.start_column] = cell.text
+        html_values.append(values)
+
+    boundaries = [(left.x_center + right.x_center) / 2 for left, right in zip(header_words, header_words[1:])]
+    pdf_columns = []
+    for line in pdf_lines[header_index + 1:]:
+        columns = _frequency_pdf_columns(line, boundaries)
+        if columns is None:
+            return unconfirmed
+        pdf_columns.append(columns)
+    pdf_values = [[_join_column_words(column) for column in line] for line in pdf_columns]
+    source_rows = _frequency_data_rows(pdf_values)
+    html_rows = _frequency_data_rows(html_values)
+    if not source_rows or not html_rows or list(source_rows) != list(html_rows):
+        return unconfirmed
+    for key, html_index in html_rows.items():
+        html_row = html_values[html_index]
+        source_row = pdf_values[source_rows[key]]
+        if any(_normalize_text(html_row[i]) != _normalize_text(source_row[i]) for i in _FREQUENCY_CHECK_COLUMNS):
+            return unconfirmed
+
+    repairs = []
+    for key, html_index in html_rows.items():
+        row = rows[html_index + 1]
+        source_index = source_rows[key]
+        for cell in row.cells:
+            column = cell.start_column
+            if column not in _FREQUENCY_TARGETS:
+                continue
+            source_value = pdf_values[source_index][column]
+            if _normalize_text(cell.text) == _normalize_text(source_value):
+                continue
+            repairs.append({
+                "repair_type": "frequency_value_from_pdf_text",
+                "row": row.index,
+                "column": column,
+                "field": _FREQUENCY_TARGETS[column],
+                "channel": key[0],
+                "old_value": cell.text,
+                "new_value": source_value,
+                "source_bbox": _word_bbox_union(pdf_columns[source_index][column]),
+            })
+            _replace_cell_text(cell, source_value)
+    return repairs, []
+
+
+def repair_cached_frequency_table(pdf_path: Path, markdown: str) -> tuple[str, int, bool]:
+    """Refresh a source-matched cache using a uniquely titled table on one PDF page.
+
+    Return the Markdown, number of corrected cells and whether manual checking
+    is needed. The caller owns cache identity and publication.
+    """
+    headings = [
+        match for match in _FREQUENCY_MD_HEADING.finditer(markdown)
+        if _FREQUENCY_TITLE.fullmatch(_normalize_text(match[0].lstrip(" \t#")))
+    ]
+    if not headings:
+        return markdown, 0, False
+    if len(headings) != 1:
+        return markdown, 0, True
+    match = _HTML_TABLE.match(markdown, headings[0].end())
+    if match is None:
+        return markdown, 0, True
+    table = BeautifulSoup(match[1], "html.parser").find("table")
+    if table is None:
+        return markdown, 0, True
+
+    import fitz
+
+    with fitz.open(pdf_path) as document:
+        sections = []
+        for page in document:
+            page_bbox = tuple(page.rect)
+            lines = _cluster_pdf_words(_extract_words(page, page_bbox))
+            for index, line in enumerate(lines):
+                title = _row_compact_text(word.text for word in line)
+                if _FREQUENCY_TITLE.fullmatch(title):
+                    sections.append((page.number, lines, index))
+        if len(sections) != 1:
+            return markdown, 0, True
+        page_index, lines, index = sections[0]
+        heading = lines[index]
+        left = heading[0].bbox[0]
+        # A numbered heading at the same left margin ends this section.
+        # Without a clear end, the cache supplies no trustworthy table bounds.
+        end = next((
+            line_index for line_index in range(index + 1, len(lines))
+            if len(lines[line_index]) > 1
+            and abs(lines[line_index][0].bbox[0] - left) <= 5
+            and _NUMBERED_PDF_HEADING.fullmatch(_normalize_text(lines[line_index][0].text))
+            and re.match(r"[A-Za-z\u4e00-\u9fff]", lines[line_index][1].text)
+        ), None)
+        if end is None:
+            return markdown, 0, True
+        page = document[page_index]
+        bbox = (max(0, left - 5), heading[0].bbox[1], page.rect.x1, lines[end][0].bbox[1])
+        result = _read_frequency_table_values(_expand_html_rows(table), lines[index + 1:end], page, bbox)
+    if result is None or result[1]:
+        return markdown, 0, True
+    cell_count = len(result[0])
+    if not cell_count:
+        return markdown, 0, False
+    return markdown[:match.start(1)] + str(table) + markdown[match.end(1):], cell_count, False
+
+
+def _repair_table_html(
+    html_text: str,
+    pdf_words: list[_PdfWord],
+    page,
+    bbox: tuple[float, float, float, float],
+) -> tuple[str, list[dict], list[dict]]:
     soup = BeautifulSoup(html_text, "html.parser")
     table = soup.find("table")
     if table is None:
@@ -589,10 +813,17 @@ def _repair_table_html(html_text: str, pdf_words: list[_PdfWord]) -> tuple[str, 
     if expected_columns < 3:
         return html_text, [], []
     pdf_lines = _cluster_pdf_words(pdf_words)
+    frequency_result = _read_frequency_table_values(rows, pdf_lines, page, bbox)
+    if frequency_result is not None:
+        repairs, warnings = frequency_result
+        if not warnings:
+            return str(table) if repairs else html_text, repairs, warnings
+    else:
+        warnings = []
     matches = _match_rows(rows, pdf_lines)
     centers = _learn_column_centers(matches, expected_columns)
     if len(centers) < max(3, expected_columns - 2):
-        return html_text, [], [
+        return html_text, [], warnings + [
             {
                 "warning_code": "TABLE_CELL_ALIGNMENT_AMBIGUOUS",
                 "reason": "insufficient_column_anchors",
@@ -602,7 +833,6 @@ def _repair_table_html(html_text: str, pdf_words: list[_PdfWord]) -> tuple[str, 
         ]
 
     repairs: list[dict] = []
-    warnings: list[dict] = []
     for match in matches:
         pdf_values, pdf_bboxes = _pdf_cells_by_column(
             match.pdf_words,
@@ -637,7 +867,7 @@ def repair_mineru_table_cells_from_pdf_text(
     pdf_bytes: bytes,
     middle_json: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Repair high-confidence table-cell omissions in ``middle_json`` in place."""
+    """Read verified frequency values and repair table-cell omissions in place."""
     repairs: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
     try:
@@ -683,6 +913,8 @@ def repair_mineru_table_cells_from_pdf_text(
                 repaired_html, table_repairs, table_warnings = _repair_table_html(
                     str(span.get("html") or ""),
                     pdf_words,
+                    page,
+                    bbox,
                 )
                 if table_repairs:
                     span["html"] = repaired_html

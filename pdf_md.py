@@ -32,6 +32,7 @@ from langchain_app.services.mineru_caption_repair import (
     repair_hybrid_table_caption_bboxes,
 )
 from langchain_app.services.mineru_table_cell_repair import (
+    FREQUENCY_SOURCE_UNCONFIRMED,
     repair_mineru_table_cells_from_pdf_text,
 )
 from langchain_app.services.cnas_scope_mark_repair import (
@@ -230,6 +231,11 @@ def _repair_mineru_table_cells(
         for warning in warnings:
             code = str(warning.get("warning_code") or "TABLE_CELL_WARNING")
             warning_counts[code] = warning_counts.get(code, 0) + 1
+            if code == FREQUENCY_SOURCE_UNCONFIRMED:
+                logger.warning(
+                    f"第 {warning['page']} 页频率测量误差表无法与 PDF 原页唯一对应，"
+                    "请人工核对指示值和允许误差"
+                )
         logger.warning(
             "[TABLE-CELL-WARNING] "
             + ", ".join(
@@ -250,6 +256,12 @@ def _repair_cnas_scope_marks(
         "[SCOPE-MARK-REPAIR] "
         f"repairs={len(repairs)}, warnings={len(warnings)}"
     )
+    if warnings:
+        pages = sorted({warning["page"] for warning in warnings if "page" in warning})
+        if pages:
+            logger.warning(
+                f"第 {', '.join(map(str, pages))} 页存在无法唯一定位的 CNAS 范围标记，请核对 PDF 原页"
+            )
     return repairs, warnings
 
 

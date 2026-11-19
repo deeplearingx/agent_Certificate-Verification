@@ -5006,7 +5006,7 @@ def _recover_pdf_geometry_rows(
     source_pdf_path: Optional[Path],
     flat_artifacts: list[FlatBlockArtifact],
 ) -> tuple[list[dict[str, Any]], set[int]]:
-    """Replace only unambiguous marked flat sections with PDF-geometry rows."""
+    """Replace flat sections with verified PDF-geometry rows."""
     if source_pdf_path is None or not source_pdf_path.is_file():
         return [], set()
     recovered = recover_flat_tables_from_pdf(
@@ -5041,15 +5041,20 @@ def _recover_pdf_geometry_rows(
             ]
             if len(candidates) == 1:
                 source_block_index, matching_flat = candidates[0]
-        existing_rows = (
-            _parse_flat_parameter_block(matching_flat.project_title, matching_flat.content)
-            if matching_flat is not None
-            else []
-        )
-        if not artifact.raw_mark:
+        if getattr(artifact, "layout_verified", False):
+            if matching_flat is None or len(artifact_rows) != len(artifact.table_data) - 1:
+                continue
+        elif not artifact.raw_mark:
             title_text = artifact.project_title.lower()
             is_warmup_section = "开机特性" in artifact.project_title or "warm-up" in title_text
-            if not is_warmup_section or len(artifact_rows) <= len(existing_rows):
+            if not is_warmup_section:
+                continue
+            existing_rows = (
+                _parse_flat_parameter_block(matching_flat.project_title, matching_flat.content)
+                if matching_flat is not None
+                else []
+            )
+            if len(artifact_rows) <= len(existing_rows):
                 continue
         for row in artifact_rows:
             parser_meta = row.setdefault("__parser_meta", {})

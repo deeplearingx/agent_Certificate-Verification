@@ -12,6 +12,7 @@ import importlib
 import importlib.util
 import io
 import json
+import logging
 import subprocess
 import os
 import queue
@@ -35,9 +36,11 @@ from langchain_app.services.mineru_caption_repair import (
     table_caption_boundary_repair_config,
 )
 from langchain_app.services.mineru_table_cell_repair import (
+    repair_cached_frequency_table,
     table_cell_repair_config,
 )
 from langchain_app.services.cnas_scope_mark_repair import (
+    repair_cached_scope_marks,
     scope_mark_repair_config,
 )
 from langchain_app.utils.runtime_cache import (
@@ -67,6 +70,7 @@ _MINERU_SUBPROCESS_TIMEOUT_ENV = "DOC_VERIFICATION_MINERU_PARSE_TIMEOUT_SECONDS"
 _MINERU_STARTUP_TIMEOUT_ENV = "DOC_VERIFICATION_MINERU_STARTUP_TIMEOUT_SECONDS"
 
 _MINERU_WORKER_LOCK = threading.RLock()
+_PDF_MD_PUBLICATION_LOCK = threading.Lock()
 _MINERU_WORKER_PROCESS: Optional[subprocess.Popen] = None
 _MINERU_WORKER_RESPONSES: Optional[queue.Queue] = None
 
@@ -401,6 +405,42 @@ def _reuse_stale_source_cache_enabled() -> bool:
         "yes",
         "on",
     }
+
+
+def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: dict, hooks) -> bool:
+    try:
+        with _PDF_MD_PUBLICATION_LOCK:
+            if not _pdf_md_cache_source_matches(md_path, metadata):
+                return False
+            original = md_path.read_bytes()
+        markdown, cell_count, frequency_review = repair_cached_frequency_table(pdf_path, original.decode("utf-8"))
+        markdown, mark_count, mark_warnings = repair_cached_scope_marks(pdf_path, markdown)
+        if cell_count or mark_count:
+            with tempfile.TemporaryDirectory(prefix=".md-repair-", dir=md_path.parent) as temp_dir:
+                staged_md = Path(temp_dir) / md_path.name
+                staged_md.write_bytes(markdown.encode("utf-8"))
+                with _PDF_MD_PUBLICATION_LOCK:
+                    if not _pdf_md_cache_source_matches(md_path, metadata):
+                        return False
+                    if md_path.read_bytes() != original:
+                        # A concurrent request already published new Markdown.
+                        return True
+                    staged_md.replace(md_path)
+            if hooks and cell_count:
+                hooks.emit_info(f"已按 PDF 原页核对并更新频率测量误差表的 {cell_count} 个单元格")
+            if hooks and mark_count:
+                hooks.emit_info(f"已按 PDF 原页补回 {mark_count} 个行级 CNAS 范围标记")
+        if frequency_review and hooks:
+            hooks.emit_warning("频率测量误差表无法与 PDF 原页唯一对应，请人工核对指示值和允许误差")
+        if mark_warnings and hooks:
+            hooks.emit_warning("部分 CNAS 范围标记无法唯一对应测量行，请核对 PDF 原页")
+        return True
+    except (OSError, UnicodeError, RuntimeError) as exc:
+        logging.getLogger(__name__).warning("Cached table verification failed for %s: %s", pdf_path.name, exc)
+        if hooks:
+            hooks.emit_warning("旧 Markdown 表格核对失败，请核对 PDF 原页")
+        with _PDF_MD_PUBLICATION_LOCK:
+            return _pdf_md_cache_source_matches(md_path, metadata)
 
 
 def is_pdf_text_fallback(md_path: Path) -> bool:
@@ -1181,8 +1221,8 @@ def pdf_to_md_first_step(
     # invalidation so parser fixes are not silently skipped.
     if (
         _reuse_stale_source_cache_enabled()
-        and _pdf_md_cache_source_matches(cached_md, expected_cache_metadata)
         and _mineru_debug_artifacts_are_complete(config, stem)
+        and _refresh_source_matched_markdown(pdf_path, cached_md, expected_cache_metadata, hooks)
     ):
         if hooks:
             hooks.emit_status("Processing [0/7]: PDF -> MD (source-matched cache)")
@@ -1310,16 +1350,12 @@ def pdf_to_md_first_step(
             # example, a missing local ONNX file or a blocked model download).
             # The marker makes the downgrade visible to the report layer; no
             # measurement values are synthesized here.
-            fallback_path = _write_pymupdf_text_fallback(
-                pdf_path,
-                config.local_md_dir / f"{stem}.md",
-            )
+            with _PDF_MD_PUBLICATION_LOCK:
+                fallback_path = _write_pymupdf_text_fallback(pdf_path, cached_md)
+                if fallback_path is not None:
+                    expected_cache_metadata["parser_config"]["backend"] = "pymupdf-text"
+                    _write_pdf_md_cache_metadata(fallback_path, expected_cache_metadata)
             if fallback_path is not None:
-                expected_cache_metadata["parser_config"]["backend"] = "pymupdf-text"
-                _write_pdf_md_cache_metadata(
-                    fallback_path,
-                    expected_cache_metadata,
-                )
                 if hooks:
                     hooks.emit_warning(
                         "MinerU 解析失败，已回退到 PyMuPDF 文本提取；"
@@ -1340,19 +1376,11 @@ def pdf_to_md_first_step(
             / f"{stem}.md"
         )
 
-        # 先复制真正的 Markdown。
-        shutil.copyfile(
-            md_path,
-            dst_md_path,
-        )
-
-        # 只有 Markdown成功生成并复制后，
-        # 才写入与它匹配的 metadata。
-        expected_cache_metadata["parser_config"]["backend"] = actual_backend
-        _write_pdf_md_cache_metadata(
-            dst_md_path,
-            expected_cache_metadata,
-        )
+        with _PDF_MD_PUBLICATION_LOCK:
+            # Publish Markdown before the metadata identifying it.
+            shutil.copyfile(md_path, dst_md_path)
+            expected_cache_metadata["parser_config"]["backend"] = actual_backend
+            _write_pdf_md_cache_metadata(dst_md_path, expected_cache_metadata)
 
         if hooks:
             hooks.emit_status(

@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import fitz
+import pytest
 
 from langchain_app.services.cnas_scope_mark_repair import (
     repair_cnas_scope_marks_from_pdf_text,
 )
+from langchain_app.services.parsing import (
+    _build_pdf_md_cache_metadata,
+    _write_pdf_md_cache_metadata,
+    pdf_to_md_first_step,
+)
+from langchain_app.utils.config import AppConfig
 from md_parser_no_llm import parse_table_to_rows
 
 
@@ -111,3 +120,119 @@ def test_json_keeps_title_marker_out_of_row_details():
     assert "CNAS范围标记" not in rows[0]["数据明细"]
     assert rows[0]["__cnas_scope"] == "out_of_scope"
     assert rows[0]["__parser_meta"]["cnas_scope_mark_raw"] == ["▽"]
+
+
+_TRIGGER_HEADING = "3 Trigger Sensitivity"
+_TRIGGER_HEADER = ["通道 (Channel)", "频率 (Frequency)", "灵敏度 (Sensitivity)", "U (k=2)"]
+_TRIGGER_ROWS = [
+    ["", "(MHz)", "(dBm)", "(dB)"],
+    ["A", "100", "-19", "1.0"],
+    ["", "10", "10", "0.1"],
+    ["", "60000", "-10", "2.0"],
+    ["C", "30000", "-17", "2.0"],
+    ["", "60000", "-10", "2.0"],
+]
+
+
+def _trigger_pdf(rows: list[list[str]], mark_at: int, mark_x: int = 540) -> bytes:
+    with fitz.open() as document:
+        page = document.new_page(width=600, height=800)
+        page.insert_text((55, 80), _TRIGGER_HEADING, fontsize=10)
+        pdf_header = ["(Channel)", "(Frequency)", "(Sensitivity)", "(k=2)"]
+        for index, row in enumerate([pdf_header, *rows]):
+            y = 115 + index * 18
+            for x, value in zip((78, 150, 237, 504), row):
+                if value:
+                    page.insert_text((x, y), value, fontsize=10)
+            if index == mark_at + 1:
+                page.insert_text((mark_x, y), "▽", fontsize=8, fontname="china-s")
+        return document.tobytes()
+
+
+def _trigger_html(rows: list[list[str]]) -> str:
+    tags = ["<tr>" + "".join(f"<td>{value}</td>" for value in row) + "</tr>" for row in [_TRIGGER_HEADER, *rows]]
+    return "<table>" + "".join(tags) + "</table>"
+
+
+def _table_middle(html: str) -> tuple[dict, dict]:
+    span = {"type": "table", "bbox": [55, 100, 535, 250], "html": html}
+    middle = {"pdf_info": [{"page_idx": 0, "para_blocks": [{"lines": [{"spans": [span]}]}]}]}
+    return middle, span
+
+
+def test_scope_mark_matches_signed_fields_and_inherited_channel():
+    html = _trigger_html([*_TRIGGER_ROWS[:-1], _TRIGGER_ROWS[-1][1:]]).replace(
+        "<td>C</td><td>30000", '<td rowspan="2">C</td><td>30000',
+    )
+    middle, span = _table_middle(html)
+    pdf = _trigger_pdf(_TRIGGER_ROWS, mark_at=5)
+
+    repairs, warnings = repair_cnas_scope_marks_from_pdf_text(pdf, middle)
+
+    assert warnings == []
+    assert [(repair["channel"], repair["row"]) for repair in repairs] == [("c", 4)]
+    expected = html.replace(
+        "<tr><td>60000</td><td>-10</td><td>2.0</td></tr>",
+        "<tr><td>60000</td><td>-10</td><td>2.0</td><td>▽</td></tr>",
+    )
+    assert span["html"] == expected
+    assert repair_cnas_scope_marks_from_pdf_text(pdf, middle) == ([], [])
+    span["html"] = expected.replace("<td>2.0</td><td>▽</td>", "<td>2.0 ▼</td>")
+    before = span["html"]
+    assert repair_cnas_scope_marks_from_pdf_text(pdf, middle) == ([], [])
+    assert span["html"] == before
+
+
+@pytest.mark.parametrize("has_neighbor", [True, False])
+def test_duplicate_scope_rows_require_a_confirmed_neighbor(has_neighbor):
+    shared = [["C", "60000", "-10", "2"], ["", "60000", "-10", "2.0"]]
+    rows = ([["C", "30000", "-17", "2.0"]] if has_neighbor else []) + shared
+    html = _trigger_html(rows)
+    middle, span = _table_middle(html)
+    pdf = _trigger_pdf(rows, mark_at=0 if not has_neighbor else 1)
+
+    repairs, warnings = repair_cnas_scope_marks_from_pdf_text(pdf, middle)
+
+    if has_neighbor:
+        assert len(repairs) == 1 and repairs[0]["row"] == 1
+        assert span["html"] == html.replace("<td>2</td></tr>", "<td>2</td><td>▽</td></tr>")
+        assert warnings == []
+    else:
+        assert repairs == [] and span["html"] == html
+        assert [warning["warning_code"] for warning in warnings] == ["SCOPE_MARK_HTML_ROW_AMBIGUOUS"]
+
+
+@pytest.mark.parametrize("mark_x, unit", [(540, "GHz"), (540, "mHz"), (575, "MHz")])
+def test_scope_mark_declines_mismatched_units_or_distant_marker(mark_x, unit):
+    html = _trigger_html(_TRIGGER_ROWS).replace("(MHz)", f"({unit})")
+    middle, span = _table_middle(html)
+    pdf = _trigger_pdf(_TRIGGER_ROWS, mark_at=5, mark_x=mark_x)
+
+    repairs, _ = repair_cnas_scope_marks_from_pdf_text(pdf, middle)
+
+    assert repairs == []
+    assert span["html"] == html
+
+
+def test_source_matched_cache_recovers_a_row_scope_mark(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH", "1")
+    monkeypatch.delenv("MINERU_KEEP_DEBUG_ARTIFACTS", raising=False)
+    config = replace(AppConfig.from_env(), local_md_dir=tmp_path)
+    pdf_path = tmp_path / "certificate.pdf"
+    pdf_path.write_bytes(_trigger_pdf(_TRIGGER_ROWS, mark_at=5))
+    md_path = pdf_path.with_suffix(".md")
+    html = _trigger_html(_TRIGGER_ROWS)
+    markdown = f"Certificate\r\n\r\n{_TRIGGER_HEADING}\r\n\r\n{html}\r\n\r\nFooter"
+    md_path.write_bytes(markdown.encode("utf-8"))
+    metadata = _build_pdf_md_cache_metadata(pdf_path, lang="ch", backend="hybrid-auto-engine")
+    metadata["parser_version"] = "previous-version"
+    sidecar = _write_pdf_md_cache_metadata(md_path, metadata)
+    original_metadata = sidecar.read_bytes()
+
+    assert pdf_to_md_first_step(pdf_path, config) == md_path
+
+    expected = markdown.replace("<td>2.0</td></tr></table>", "<td>2.0</td><td>▽</td></tr></table>")
+    assert md_path.read_bytes() == expected.encode("utf-8")
+    assert sidecar.read_bytes() == original_metadata
+    assert pdf_to_md_first_step(pdf_path, config) == md_path
+    assert md_path.read_bytes() == expected.encode("utf-8")

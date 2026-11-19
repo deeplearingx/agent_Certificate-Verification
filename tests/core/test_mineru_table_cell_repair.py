@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import fitz
+import pytest
 
 from langchain_app.services.mineru_table_cell_repair import (
     repair_mineru_table_cells_from_pdf_text,
 )
+from langchain_app.services.parsing import (
+    _build_pdf_md_cache_metadata,
+    _write_pdf_md_cache_metadata,
+    pdf_to_md_first_step,
+)
+from langchain_app.utils.config import AppConfig
 
 
 def _pdf_bytes(lines: list[tuple[float, float, str]]) -> bytes:
@@ -198,3 +207,112 @@ def test_non_measurement_table_is_outside_the_repair_boundary():
     assert warnings == []
     output_html = middle["pdf_info"][0]["para_blocks"][0]["blocks"][0]["lines"][0]["spans"][0]["html"]
     assert "<td></td>" in output_html
+
+
+def _frequency_table_pdf(heading: str) -> bytes:
+    rows = [
+        ("(Channel)", "(Reference)", "(Indicated)", "(Error)", "(Limit)", "(Pass/Fail)", "(k=2)"),
+        ("", "(kHz)", "(kHz)", "(Hz)", "(Hz)", "", "(Hz)"),
+        ("1", "100.000000", "100.00005", "0.05", "±0.20", "P", "0.01"),
+        ("", "(MHz)", "(MHz)", "(kHz)", "(kHz)", "", "(kHz)"),
+        ("", "10.00000000", "10.000005", "0.005", "±0.020", "P", "0.001"),
+        ("", "(MHz)", "(MHz)", "(kHz)", "(kHz)", "", "(kHz)"),
+        ("2", "10.00000000", "10.000006", "0.006", "±0.021", "P", "0.001"),
+        ("", "225.000000", "225.00038", "0.38", "±0.68", "P", "0.013"),
+    ]
+    xs = (60, 133, 206, 279, 352, 425, 498)
+    words = [(55, 46, heading)]
+    words.extend(
+        (x, 80 + 20 * row_index, value)
+        for row_index, row in enumerate(rows)
+        for x, value in zip(xs, row)
+        if value
+    )
+    words.append((55, 430, "5 Following Section"))
+    return _pdf_bytes(words)
+
+
+_FREQUENCY_HTML = (
+    '<table><tr><td rowspan="2">通道 (Channel)</td><td>标准值 (Reference)</td>'
+    '<td>指示值 (Indicated)</td><td>误差 (Error)</td><td>允许误差 (Limit)</td>'
+    '<td>结论 (Pass/Fail)</td><td>U (k=2)</td></tr>'
+    '<tr><td>(kHz)</td><td>(kHz)</td><td>(Hz)</td><td>(Hz)</td><td></td><td>(Hz)</td></tr>'
+    '<tr><td rowspan="4">1</td><td>100.0000000</td><td>100.00005</td><td>0.05</td><td>±0.20</td><td>P</td><td>0.01</td></tr>'
+    '<tr><td>(MHz)</td><td>(MHz)</td><td>(kHz)</td><td>(kHz)</td><td></td><td>(kHz)</td></tr>'
+    '<tr><td>10.00000000</td><td>10.00005</td><td>0.005</td><td>±0.020</td><td>P</td><td>0.001</td></tr>'
+    '<tr><td>(MHz)</td><td>(MHz)</td><td>(kHz)</td><td>(kHz)</td><td></td><td>(kHz)</td></tr>'
+    '<tr><td>2</td><td>10.00000000</td><td>10.00006</td><td>0.006</td><td>±0.0021</td><td>P</td><td>0.001</td></tr>'
+    '<tr><td></td><td>225.000000</td><td>10.00038</td><td>0.38</td><td>±0.68</td><td>P</td><td>0.013</td></tr></table>'
+)
+
+
+def test_frequency_table_reads_only_indicated_values_and_limits_from_pdf():
+    middle = _middle(_FREQUENCY_HTML)
+    span = middle["pdf_info"][0]["para_blocks"][0]["blocks"][0]["lines"][0]["spans"][0]
+    pdf = _frequency_table_pdf("4 Frequency Measurement Error")
+
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(pdf, middle)
+
+    assert [(r["channel"], r["field"], r["new_value"]) for r in repairs] == [
+        ("1", "indicated", "10.000005"),
+        ("2", "indicated", "10.000006"),
+        ("2", "limit", "±0.021"),
+        ("2", "indicated", "225.00038"),
+    ]
+    assert all(r["page"] == 1 and r["source_bbox"] for r in repairs)
+    expected = (
+        _FREQUENCY_HTML.replace("10.00000000</td><td>10.00005<", "10.00000000</td><td>10.000005<")
+        .replace(">10.00006<", ">10.000006<")
+        .replace(">±0.0021<", ">±0.021<")
+        .replace(">10.00038<", ">225.00038<")
+    )
+    assert span["html"] == expected
+    assert warnings == []
+    assert repair_mineru_table_cells_from_pdf_text(pdf, middle) == ([], [])
+
+
+@pytest.mark.parametrize("heading,html,expected_warning", [
+    ("5 Period Measurement Error", _FREQUENCY_HTML, "TABLE_CELL_SOURCE_CONFLICT"),
+    ("4 Frequency Measurement Error", _FREQUENCY_HTML.replace("<td>2</td>", "<td>3</td>"), "TABLE_FREQUENCY_SOURCE_UNCONFIRMED"),
+    ("4 Frequency Measurement Error", _FREQUENCY_HTML.replace("(MHz)", "(GHz)"), "TABLE_FREQUENCY_SOURCE_UNCONFIRMED"),
+    ("4 Frequency Measurement Error", _FREQUENCY_HTML.replace(">10.00038<", "><b>10.00038</b><"), "TABLE_FREQUENCY_SOURCE_UNCONFIRMED"),
+])
+def test_frequency_reader_leaves_other_or_unconfirmed_tables_unchanged(heading, html, expected_warning):
+    middle = _middle(html)
+
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(_frequency_table_pdf(heading), middle)
+
+    span = middle["pdf_info"][0]["para_blocks"][0]["blocks"][0]["lines"][0]["spans"][0]
+    assert span["html"] == html
+    assert repairs == []
+    assert expected_warning in {warning["warning_code"] for warning in warnings}
+
+
+@pytest.mark.parametrize("heading", ["4 Frequency Measurement Error", "4 Period Measurement Error"])
+def test_source_matched_markdown_cache_refreshes_only_the_frequency_section(tmp_path, monkeypatch, heading):
+    monkeypatch.setenv("DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH", "1")
+    monkeypatch.delenv("MINERU_KEEP_DEBUG_ARTIFACTS", raising=False)
+    config = replace(AppConfig.from_env(), local_md_dir=tmp_path)
+    pdf_path = tmp_path / "certificate.pdf"
+    pdf_path.write_bytes(_frequency_table_pdf(heading))
+    md_path = pdf_path.with_suffix(".md")
+    prefix = "# Original title\r\n\r\n" + heading + "\r\n\r\n"
+    suffix = "\r\n\r\n5 Following Section\r\n\r\n" + _FREQUENCY_HTML + "\r\n"
+    md_path.write_bytes((prefix + _FREQUENCY_HTML + suffix).encode("utf-8"))
+    metadata = _build_pdf_md_cache_metadata(pdf_path, lang="ch", backend="hybrid-auto-engine")
+    metadata["parser_version"] = "old-version"
+    meta_path = _write_pdf_md_cache_metadata(md_path, metadata)
+    original_meta = meta_path.read_bytes()
+
+    assert pdf_to_md_first_step(pdf_path, config) == md_path
+
+    expected_table = _FREQUENCY_HTML
+    if "Frequency" in heading:
+        expected_table = (
+            expected_table.replace("10.00000000</td><td>10.00005<", "10.00000000</td><td>10.000005<")
+            .replace(">10.00006<", ">10.000006<")
+            .replace(">±0.0021<", ">±0.021<")
+            .replace(">10.00038<", ">225.00038<")
+        )
+    assert md_path.read_bytes() == (prefix + expected_table + suffix).encode("utf-8")
+    assert meta_path.read_bytes() == original_meta
