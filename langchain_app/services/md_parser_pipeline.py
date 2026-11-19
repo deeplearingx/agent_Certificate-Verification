@@ -3079,7 +3079,7 @@ def _is_effective_unit_row(row: list[str]) -> bool:
 
 
 def _is_contextual_unit_row(row: list[str], headers: list[str]) -> bool:
-    """Ignore rowspan-carried point/result cells when detecting unit rows."""
+    """Ignore rowspan-carried points, settings and results on unit rows."""
     saw_unit = False
     for i, cell in enumerate(row):
         text = str(cell or "").strip()
@@ -3096,6 +3096,11 @@ def _is_contextual_unit_row(row: list[str], headers: list[str]) -> bool:
 
         canonical_name, _ = _match_column_alias(header_text)
         if canonical_name in {"point_value", "result_flag"}:
+            continue
+        if (
+            re.search(r"偏转因数|\bdefl?ection\b", header_text, re.IGNORECASE)
+            and re.fullmatch(r"[+-]?\d+(?:\.\d+)?(?:\s*[µμum]?V/div)?", text)
+        ):
             continue
 
         if _clean_header_text(text) == _clean_header_text(header_text):
@@ -5262,6 +5267,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     # subsequent unit rows continue to apply forward (the usual table layout).
     retroactive_unit_rows: set[int] = set()
     lookahead_units = list(current_units)
+    is_amplitude_flatness = bool(re.search(r"幅度平坦度|amplitude\s+flatness", project_title, re.IGNORECASE))
     for relative_index, source_row in enumerate(source_rows):
         if _classify_table_row(source_row, headers) != "unit":
             continue
@@ -5338,6 +5344,9 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         for i, cell in enumerate(row):
             key = headers[i] if i < len(headers) else f"列{i+1}"
             cell_value = _clean_scalar_field_value(key, cell)
+            if is_amplitude_flatness and key == "列5" and cell_value.casefold() == "(ref.)":
+                details[key] = cell_value
+                continue
             if not key or not cell_value or (cell_value.startswith("(") and cell_value.endswith(")")):
                 continue
 

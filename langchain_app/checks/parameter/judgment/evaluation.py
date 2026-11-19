@@ -752,17 +752,17 @@ def _evaluate_selected_kb_results(
         rule_context,
         _coerce_text(kb_source.get("file_code")),
     )
+    source_nominal = contract_source_value(contract, "nominal_value")
+    source_reference = contract_source_value(contract, "reference_value")
     if specialized_adapter.profile_id:
-        specialized_nominal = contract_source_value(contract, "nominal_value")
-        specialized_reference = contract_source_value(contract, "reference_value")
         # An instrument adapter can reconstruct a derived error or can map a
         # different condition/reference axis into the shared contract.  Apply
         # source arithmetic only to an explicit Nominal/Reference/Error table;
         # comparator results remain strict and unchanged.
-        if specialized_nominal and specialized_reference:
+        if source_nominal and source_reference:
             source_anomaly = _evaluate_reference_measure_error_consistency(
-                specialized_nominal,
-                specialized_reference,
+                source_nominal,
+                source_reference,
                 error_val,
             )
         else:
@@ -770,11 +770,14 @@ def _evaluate_selected_kb_results(
     else:
         source_anomaly = _evaluate_nominal_reference_error_consistency(param)
         if not source_anomaly.get("detected"):
+            # A range probe can use the nominal point as reference_val. Use the
+            # reference field from a confirmed nominal/reference/error layout.
+            consistency_reference = source_reference if source_anomaly.get("formula") else reference_val
             source_anomaly = _evaluate_reference_measure_error_consistency(
-                reference_val,
+                consistency_reference,
                 measure_val,
                 error_val,
-                nominal_value=contract_source_value(contract, "nominal_value"),
+                nominal_value=source_nominal,
             )
     if not source_anomaly.get("detected"):
         source_anomaly = _evaluate_warmup_heading_nominal_frequency_consistency(

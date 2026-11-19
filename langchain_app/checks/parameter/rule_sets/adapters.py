@@ -26,6 +26,7 @@ from .counter_matching import (
 from .function_generator_matching import (
     adapt_function_generator_parameter,
     prepare_function_generator_parameters,
+    resolve_function_generator_report_condition_text,
     resolve_function_generator_uncovered_review_reason,
 )
 from .oscilloscope_matching import (
@@ -216,6 +217,7 @@ INSTRUMENT_PARAMETER_ADAPTERS: Tuple[InstrumentParameterAdapter, ...] = (
         profile_id="scope_function.function_generator",
         prepare_parameters_fn=prepare_function_generator_parameters,
         adapt_parameter_fn=lambda param, _ctx: adapt_function_generator_parameter(param),
+        report_condition_text_fn=resolve_function_generator_report_condition_text,
         uncovered_reason_fn=resolve_function_generator_uncovered_review_reason,
     ),
     InstrumentParameterAdapter(

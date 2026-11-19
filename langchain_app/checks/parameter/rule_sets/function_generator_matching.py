@@ -394,6 +394,15 @@ def adapt_function_generator_parameter(param: Dict[str, Any]) -> Dict[str, Any]:
     return param
 
 
+def resolve_function_generator_report_condition_text(param: Mapping[str, Any], fallback: str) -> str:
+    """Show the source reference marker alongside the reported test conditions."""
+    if _is_flatness_title(_project_name(param)):
+        marker = _detail_value(param, ("列5",))
+        if marker.casefold() == "(ref.)":
+            return "; ".join(filter(None, (fallback, f"参考点 {marker}")))
+    return fallback
+
+
 def resolve_function_generator_uncovered_review_reason(param: Mapping[str, Any]) -> str:
     """Explain known CNAS coverage gaps without misreporting a unit error."""
 
@@ -407,5 +416,6 @@ __all__ = [
     "FUNCTION_GENERATOR_PROFILE_ID",
     "adapt_function_generator_parameter",
     "prepare_function_generator_parameters",
+    "resolve_function_generator_report_condition_text",
     "resolve_function_generator_uncovered_review_reason",
 ]

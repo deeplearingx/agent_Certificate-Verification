@@ -36,7 +36,10 @@ from langchain_app.services.mineru_caption_repair import (
     table_caption_boundary_repair_config,
 )
 from langchain_app.services.mineru_table_cell_repair import (
+    repair_cached_flatness_tables,
     repair_cached_frequency_table,
+    repair_cached_input_impedance_table,
+    repair_cached_pulse_tables,
     table_cell_repair_config,
 )
 from langchain_app.services.cnas_scope_mark_repair import (
@@ -414,8 +417,11 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
                 return False
             original = md_path.read_bytes()
         markdown, cell_count, frequency_review = repair_cached_frequency_table(pdf_path, original.decode("utf-8"))
+        markdown, impedance_count, impedance_warnings = repair_cached_input_impedance_table(pdf_path, markdown)
+        markdown, pulse_repairs, pulse_warnings = repair_cached_pulse_tables(pdf_path, markdown)
+        markdown, flatness_repairs, flatness_warnings = repair_cached_flatness_tables(pdf_path, markdown)
         markdown, mark_count, mark_warnings = repair_cached_scope_marks(pdf_path, markdown)
-        if cell_count or mark_count:
+        if cell_count or impedance_count or pulse_repairs or flatness_repairs or mark_count:
             with tempfile.TemporaryDirectory(prefix=".md-repair-", dir=md_path.parent) as temp_dir:
                 staged_md = Path(temp_dir) / md_path.name
                 staged_md.write_bytes(markdown.encode("utf-8"))
@@ -428,10 +434,36 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
                     staged_md.replace(md_path)
             if hooks and cell_count:
                 hooks.emit_info(f"已按 PDF 原页核对并更新频率测量误差表的 {cell_count} 个单元格")
+            if hooks and impedance_count:
+                hooks.emit_info(f"已按 PDF 原页补回输入阻抗表的 {impedance_count} 处缺失内容")
+            if pulse_repairs:
+                logging.getLogger(__name__).info("Repaired pulse tables for %s: %s", pdf_path.name, pulse_repairs)
+                if hooks:
+                    hooks.emit_info(f"已按 PDF 原页修正脉冲表的 {len(pulse_repairs)} 个单元格")
+            if flatness_repairs:
+                logging.getLogger(__name__).info("Repaired amplitude flatness for %s: %s", pdf_path.name, flatness_repairs)
+                if hooks:
+                    hooks.emit_info(f"已按 PDF 原页修正幅度平坦度的 {len(flatness_repairs)} 个 U 单元格")
             if hooks and mark_count:
                 hooks.emit_info(f"已按 PDF 原页补回 {mark_count} 个行级 CNAS 范围标记")
         if frequency_review and hooks:
             hooks.emit_warning("频率测量误差表无法与 PDF 原页唯一对应，请人工核对指示值和允许误差")
+        for warning in impedance_warnings:
+            points = "、".join(warning.get("points", [])) or "测量行"
+            message = f"输入阻抗表的 {points} 无法与 PDF 原页唯一核对，请人工复核"
+            logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
+            if hooks:
+                hooks.emit_warning(message)
+        for warning in pulse_warnings:
+            message = f"「{warning['section']}」无法与 PDF 原页唯一核对，请复核单位行和标准值"
+            logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
+            if hooks:
+                hooks.emit_warning(message)
+        for warning in flatness_warnings:
+            message = f"「{warning['section']}」无法与 PDF 原页唯一核对，请复核参考点和 U"
+            logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
+            if hooks:
+                hooks.emit_warning(message)
         if mark_warnings and hooks:
             hooks.emit_warning("部分 CNAS 范围标记无法唯一对应测量行，请核对 PDF 原页")
         return True

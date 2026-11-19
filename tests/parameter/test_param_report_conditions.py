@@ -1,5 +1,7 @@
 from types import SimpleNamespace
 
+import pytest
+
 from langchain_app.checks.parameter.parameter import (
     _build_evaluation_record,
     ParamCheckRow,
@@ -28,6 +30,7 @@ from langchain_app.checks.parameter.judgment.validator import verify_error_logic
 from langchain_app.checks.parameter.rule_sets.reference_oscillator_rules import (
     _evaluate_reference_oscillator_probe_ambiguity,
 )
+from langchain_app.checks.parameter.rule_sets.router import resolve_parameter_rule_context
 
 
 def test_extract_param_condition_text_from_power_table_detail():
@@ -662,6 +665,39 @@ def test_period_accuracy_row_with_range_point_can_pass_without_source_anomaly():
         evaluation["source_anomaly"],
         evaluation["semantic_ambiguity"],
     ) == "PASS"
+
+
+@pytest.mark.parametrize("reference,expected_anomaly", [
+    ("10.0000007 μs", False),
+    ("10.000007 μs", True),
+])
+def test_period_source_consistency_uses_certificate_reference_even_when_range_uses_nominal(reference, expected_anomaly):
+    selected_kb = SimpleNamespace(
+        capability_target="period_range",
+        semantic_subtype="",
+        source={
+            "file_code": "JJF1902", "measured": "连续脉冲周期", "measure_range_text": "1 ns～10 s",
+            "uncertainty": {"value_display": "U=2.4ns"},
+        },
+    )
+    nominal = "10.00000000 μs"
+    param = {
+        "param_name": "3 连续脉冲周期 (续表)",
+        "__parameter_contract": {
+            "row_shape": "nominal_reference_error_u", "semantic_target": "period_accuracy",
+            "nominal_value": nominal, "reference_value": reference, "error_value": "0.0007 ns",
+            "limit_value": "±0.030 ns", "cert_u": "0.0006 ns",
+        },
+        "__parser_meta": {"nominal_reference_error_convention": "reference_minus_error_equals_nominal"},
+    }
+
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=None, selected_candidate=None, selected_kb=selected_kb, param=param,
+        measure_val=reference, reference_val=nominal, error_val="0.0007 ns", cert_u="0.0006 ns",
+        rule_context=resolve_parameter_rule_context(pdf_category="时间间隔发生器", criterion="JJF 1902-2021"),
+    )
+
+    assert evaluation["source_anomaly"]["detected"] is expected_anomaly
 
 
 def test_reference_oscillator_evaluation_does_not_treat_frequency_point_as_error_limit():

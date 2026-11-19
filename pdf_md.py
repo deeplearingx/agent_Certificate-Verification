@@ -32,7 +32,10 @@ from langchain_app.services.mineru_caption_repair import (
     repair_hybrid_table_caption_bboxes,
 )
 from langchain_app.services.mineru_table_cell_repair import (
+    FLATNESS_SOURCE_UNCONFIRMED,
     FREQUENCY_SOURCE_UNCONFIRMED,
+    IMPEDANCE_SOURCE_UNCONFIRMED,
+    PULSE_SOURCE_UNCONFIRMED,
     repair_mineru_table_cells_from_pdf_text,
 )
 from langchain_app.services.cnas_scope_mark_repair import (
@@ -235,6 +238,19 @@ def _repair_mineru_table_cells(
                 logger.warning(
                     f"第 {warning['page']} 页频率测量误差表无法与 PDF 原页唯一对应，"
                     "请人工核对指示值和允许误差"
+                )
+            elif code == IMPEDANCE_SOURCE_UNCONFIRMED:
+                points = "、".join(warning.get("points", [])) or "测量行"
+                logger.warning(f"第 {warning['page']} 页输入阻抗表的 {points} 无法唯一核对，请人工复核")
+            elif code == PULSE_SOURCE_UNCONFIRMED:
+                logger.warning(
+                    f"第 {warning['page']} 页「{warning['section']}」无法与 PDF 原页唯一核对，"
+                    "请复核单位行和标准值"
+                )
+            elif code == FLATNESS_SOURCE_UNCONFIRMED:
+                logger.warning(
+                    f"第 {warning['page']} 页「{warning['section']}」无法与 PDF 原页唯一核对，"
+                    "请复核参考点和 U"
                 )
         logger.warning(
             "[TABLE-CELL-WARNING] "

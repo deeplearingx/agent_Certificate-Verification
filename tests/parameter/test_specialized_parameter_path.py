@@ -441,6 +441,25 @@ def test_function_generator_flatness_uses_flatness_not_frequency_as_measurement(
     )
 
 
+def test_function_generator_reports_flatness_reference_without_using_it_as_a_limit():
+    context = resolve_parameter_rule_context(instrument_name="函数信号发生器", criterion="JJG 840-2015")
+    adapter = resolve_instrument_parameter_adapter(context, "JJG 840-2015")
+    param = _function_row(title="7 幅度平坦度 (Amplitude Flatness)", standard="", cert_u="")
+    param.update({
+        "频率 (Frequency)": "1 kHz", "输出幅度 (Amplitude)": "100 mVp-p",
+        "平坦度 (Flatness)": "0.00 dB", "列5": "(Ref.)",
+    })
+
+    adapted = adapter.adapt_parameter(param, context)
+
+    contract = adapted["__parameter_contract"]
+    assert contract["condition_value"] == "1 kHz; 输出幅度 (Amplitude): 100 mVp-p"
+    assert not contract.get("limit_value") and not contract.get("cert_u")
+    assert adapter.resolve_report_condition_text(adapted, contract["condition_value"]) == (
+        "1 kHz; 输出幅度 (Amplitude): 100 mVp-p; 参考点 (Ref.)"
+    )
+
+
 def test_function_generator_grouped_overshoot_repairs_wrong_inherited_time_unit():
     row = _function_row(
         title="8 方波上升时间(Square Wave Rise Time)",
