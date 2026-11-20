@@ -31,6 +31,48 @@ from langchain_app.checks.parameter.rule_sets.reference_oscillator_rules import 
     _evaluate_reference_oscillator_probe_ambiguity,
 )
 from langchain_app.checks.parameter.rule_sets.router import resolve_parameter_rule_context
+from langchain_app.checks.parameter.reporting.batch import collect_certificate_params, run_agentic_batch
+from langchain_app.services.md_parser_pipeline import parse_table_to_rows
+
+
+def test_pulse_width_report_shows_signed_amplitude_for_repeated_nominal_times():
+    title = "4 单脉冲宽度(Single Pulse Width)"
+    rows = parse_table_to_rows([
+        ["幅度 (Amplitude)", "标称值 (Nominal)", "测量值 (Measurement Value)", "误差 (Error)", "U (k=2)"],
+        ["(V)", "(ns)", "(ns)", "(ns)", "(ns)"],
+        ["+1", "10", "10.1", "-0.1", "2.4"],
+        ["", "20", "20.1", "-0.1", "2.4"],
+        ["-1", "10", "10.1", "-0.1", "2.4"],
+        ["", "20", "20.1", "-0.1", "2.4"],
+    ], title)
+    params = collect_certificate_params({"依据参数_中间数据": rows})
+    for index, param in enumerate(params, 1):
+        param["__cert_index"] = index
+    criterion = "JJF 1902-2021"
+    result = run_agentic_batch(
+        llm_client=None,
+        llm_client_error=None,
+        batch_params=params,
+        kb_items=[{
+            "file_code": "JJF1902",
+            "measured": "单脉冲宽度",
+            "measure_range_text": "1 ns～10 s",
+            "uncertainty": {"value_display": "U=2.4ns"},
+        }],
+        instrument="时间间隔发生器",
+        criterion=criterion,
+        cfg=SimpleNamespace(model="", temperature=0.0, topk=3),
+        batch_index=1,
+        rule_context=resolve_parameter_rule_context(pdf_category="时间间隔发生器", criterion=criterion),
+    )
+
+    assert len(_merge_param_rows(result.rows)) == 4
+    assert [row.raw_row["测试条件"] for row in result.rows] == [
+        "幅度 (Amplitude): +1 V", "幅度 (Amplitude): +1 V",
+        "幅度 (Amplitude): -1 V", "幅度 (Amplitude): -1 V",
+    ]
+    assert result.markdown.count("| 幅度 (Amplitude): +1 V |") == 2
+    assert result.markdown.count("| 幅度 (Amplitude): -1 V |") == 2
 
 
 def test_extract_param_condition_text_from_power_table_detail():

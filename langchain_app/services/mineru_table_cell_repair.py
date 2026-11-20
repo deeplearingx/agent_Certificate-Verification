@@ -32,11 +32,13 @@ from typing import Any, Iterable, Optional
 from bs4 import BeautifulSoup, Tag
 
 
-TABLE_CELL_REPAIR_VERSION = 5
+TABLE_CELL_REPAIR_VERSION = 7
 FREQUENCY_SOURCE_UNCONFIRMED = "TABLE_FREQUENCY_SOURCE_UNCONFIRMED"
 IMPEDANCE_SOURCE_UNCONFIRMED = "TABLE_INPUT_IMPEDANCE_SOURCE_UNCONFIRMED"
 PULSE_SOURCE_UNCONFIRMED = "TABLE_PULSE_SOURCE_UNCONFIRMED"
 FLATNESS_SOURCE_UNCONFIRMED = "TABLE_FLATNESS_SOURCE_UNCONFIRMED"
+BANDWIDTH_SOURCE_UNCONFIRMED = "TABLE_BANDWIDTH_SOURCE_UNCONFIRMED"
+PULSE_TIME_SOURCE_UNCONFIRMED = "TABLE_PULSE_TIME_SOURCE_UNCONFIRMED"
 _ROW_MATCH_THRESHOLD = 0.70
 _MIN_SAME_COLUMN_ANCHORS = 4
 _MAX_COLUMN_DISTANCE = 34.0
@@ -77,6 +79,18 @@ _PULSE_PERIOD_EN = ("(nominal)", "(reference)", "(error)", "(limit)", "(pass/fai
 _VERIFIED_TABLE_HEADERS = {
     "amplitude": (("通道", *_PULSE_PERIOD_ZH), ("(channel)", *_PULSE_PERIOD_EN)),
     "period": (_PULSE_PERIOD_ZH, _PULSE_PERIOD_EN),
+    "duty_cycle": (
+        ("通道", "频率", "标称值", "标准值", "误差", "u"),
+        ("(channel)", "(frequency)", "(nominal)", "(reference)", "(error)", "(k=2)"),
+    ),
+    "bandwidth": (
+        ("通道", "偏转因数", "频带宽度", "允许误差", "结论", "u"),
+        ("(channel)", "(deflection)", "(bandwidth)", "(limit)", "(pass/fail)", "(k=2)"),
+    ),
+    "pulse_time": (
+        ("幅度", "标称值", "测量值", "误差", "u"),
+        ("(amplitude)", "(nominal)", "(measurementvalue)", "(error)", "(k=2)"),
+    ),
     "flatness": (
         ("通道", "频率", "输出幅度", "平坦度", "", "", "u"),
         ("(channel)", "(frequency)", "(amplitude)", "(flatness)", "", "", "(k=2)"),
@@ -88,9 +102,36 @@ _PULSE_TITLE = re.compile(
     r"|(?:连续脉冲周期(?:\(pulseperiod\))?|pulseperiod)(?:\((?:cont'd|continued|续表)\)|续表)?)"
 )
 _PULSE_MD_HEADING = re.compile(
-    r"^.*(?:脉冲输出幅度|连续脉冲周期|Pulse Output Amplitude|Pulse Period).*$", re.MULTILINE | re.IGNORECASE,
+    r"^.*(?:脉冲输出幅度|连续脉冲周期|脉冲(?:波)?占空比|"
+    r"Pulse Output Amplitude|Pulse Period|Pulse (?:Wave )?Duty Cycle|"
+    r"连续脉冲宽度|单脉冲宽度|延迟时间|两个单脉冲间的时间间隔|"
+    r"(?:Continuous|Single) Pulse Width|Delay Time|Time Interval Between Two Single Pulses).*$",
+    re.MULTILINE | re.IGNORECASE,
 )
 _PULSE_UNITS = {"amplitude": re.compile(r"\([µum]?V\)"), "period": re.compile(r"\([µumnp]?s\)")}
+_DUTY_CYCLE_TITLE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]+)*[.、]?)?"
+    r"(?:脉冲(?:波)?占空比(?:\(pulse(?:wave)?dutycycle\))?|pulse(?:wave)?dutycycle)"
+    r"(?:\([^()]+\))*"
+)
+_DUTY_CYCLE_FREQUENCY_UNIT = re.compile(r"\([kMG]?Hz\)")
+_DUTY_CYCLE_END = re.compile(r"以下空白(?:/nodatahereafter)?|nodatahereafter")
+_BANDWIDTH_TITLE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]+)*[.、]?)?"
+    r"(?:频带宽度(?:\(freque(?:n)?cybandwidth\))?|freque(?:n)?cybandwidth)"
+)
+_BANDWIDTH_MD_HEADING = re.compile(r"^.*(?:频带宽度|Freque(?:n)?cy Bandwidth).*$", re.MULTILINE | re.IGNORECASE)
+_BANDWIDTH_LOWER_LIMIT = re.compile(rf"(?:≥|>=|>){_DECIMAL_TEXT}")
+_BANDWIDTH_UNIT = re.compile(r"\([kMG]?Hz\)")
+_PULSE_TIME_TITLE = re.compile(
+    r"(?:[0-9]+(?:\.[0-9]+)*[.、]?)?"
+    r"(?:连续脉冲宽度(?:\(continuouspulsewidth\))?|continuouspulsewidth"
+    r"|单脉冲宽度(?:\(singlepulsewidth\))?|singlepulsewidth"
+    r"|延迟时间(?:\(delaytime\))?|delaytime"
+    r"|两个单脉冲间的时间间隔(?:\((?:the)?timeintervalbetweentwosinglepulses\))?"
+    r"|(?:the)?timeintervalbetweentwosinglepulses)"
+)
+_PULSE_TIME_DECIMAL_COMMA = re.compile(r"\d+,\d{1,2}")
 _FLATNESS_TITLE = re.compile(
     r"(?:[0-9]+(?:\.[0-9]+)*[.、]?)?"
     r"(?:幅度平坦度(?:\(amplitudeflatness\))?|amplitudeflatness)(?:\([^()]+\))*"
@@ -111,6 +152,9 @@ def table_cell_repair_config() -> dict[str, Any]:
         "read_verified_frequency_table_values": True,
         "repair_verified_input_impedance_rows": True,
         "repair_verified_pulse_table_values": True,
+        "repair_verified_pulse_duty_cycle_reference": True,
+        "repair_verified_bandwidth_channel_groups": True,
+        "repair_verified_pulse_time_uncertainty_decimal": True,
         "repair_verified_flatness_uncertainty": True,
         "min_same_column_anchors": _MIN_SAME_COLUMN_ANCHORS,
     }
@@ -693,6 +737,8 @@ def _frequency_data_rows(values_by_row: list[list[str]]) -> Optional[dict[_Frequ
 def _split_pdf_line_at_boundaries(
     words: list[_PdfWord],
     boundaries: list[float],
+    *,
+    lower_limit_column: int | None = None,
 ) -> Optional[list[list[_PdfWord]]]:
     columns: list[list[_PdfWord]] = [[] for _ in range(len(boundaries) + 1)]
     for word in words:
@@ -700,9 +746,12 @@ def _split_pdf_line_at_boundaries(
         if bisect_right(boundaries, word.bbox[2]) != column:
             return None
         columns[column].append(word)
-    for group in columns:
+    for column, group in enumerate(columns):
         if len(group) > 1 and not (
-            len(group) == 2 and group[0].text in {"±", "+", "-", "−"}
+            len(group) == 2 and (
+                group[0].text in {"±", "+", "-", "−"}
+                or (column == lower_limit_column and group[0].text in {"≥", ">=", ">"})
+            )
             and group[0].bbox[2] <= group[1].bbox[0]
         ):
             return None
@@ -1109,6 +1158,12 @@ def _table_title_key(text: str) -> str:
 def _verified_table_kind(key: str) -> str | None:
     if _FLATNESS_TITLE.fullmatch(key):
         return "flatness"
+    if _DUTY_CYCLE_TITLE.fullmatch(key):
+        return "duty_cycle"
+    if _BANDWIDTH_TITLE.fullmatch(key):
+        return "bandwidth"
+    if _PULSE_TIME_TITLE.fullmatch(key):
+        return "pulse_time"
     match = _PULSE_TITLE.fullmatch(key)
     if match:
         return "amplitude" if match["amplitude"] else "period"
@@ -1131,10 +1186,18 @@ def _verified_pdf_sections(page) -> list[_VerifiedTableSection]:
         header_index = index + 1
         if labels[header_index:header_index + 1] == [chinese]:
             header_index += 1
-        if labels[header_index:header_index + 1] == [english]:
-            sections.append(_VerifiedTableSection(
-                title, key, kind, page.number + 1, lines[header_index], _pdf_section_body(lines, index, header_index),
-            ))
+        if header_index >= len(lines):
+            continue
+        header = lines[header_index]
+        if labels[header_index] != english:
+            if kind != "pulse_time" or labels[header_index] != (*english[:2], "(measurement", "value)", *english[3:]):
+                continue
+            # PyMuPDF emits the two words of "(Measurement Value)" separately.
+            measurement_header = _PdfWord("(Measurement Value)", tuple(_word_bbox_union(header[2:4])))
+            header = [*header[:2], measurement_header, *header[4:]]
+        sections.append(_VerifiedTableSection(
+            title, key, kind, page.number + 1, header, _pdf_section_body(lines, index, header_index),
+        ))
     return sections
 
 
@@ -1149,7 +1212,9 @@ def _verified_html_header(rows: list[_HtmlRow]) -> tuple[str, int] | None:
     return None
 
 
-def _verified_pdf_columns(header: list[_PdfWord], body: list[list[_PdfWord]]) -> list[list[list[_PdfWord]]] | None:
+def _verified_pdf_columns(
+    header: list[_PdfWord], body: list[list[_PdfWord]], *, lower_limit_column: int | None = None,
+) -> list[list[list[_PdfWord]]] | None:
     midpoints = [(left.x_center + right.x_center) / 2 for left, right in zip(header, header[1:])]
     columns: list[list[_PdfWord]] = [[] for _ in header]
     for line in body:
@@ -1169,7 +1234,7 @@ def _verified_pdf_columns(header: list[_PdfWord], body: list[list[_PdfWord]]) ->
         boundaries.append((right_edge + left_edge) / 2)
     rows = []
     for line in body:
-        cells = _split_pdf_line_at_boundaries(line, boundaries)
+        cells = _split_pdf_line_at_boundaries(line, boundaries, lower_limit_column=lower_limit_column)
         if cells is None:
             return None
         rows.append(cells)
@@ -1274,6 +1339,107 @@ def _read_verified_pulse_table(
 
     if len(seen) < 2:
         return [], [_pulse_warning(section.title, "insufficient_measurement_rows")]
+    for cell, repair in edits:
+        _replace_cell_text(cell, repair["new_value"])
+    return [repair for _, repair in edits], []
+
+
+def _read_verified_duty_cycle_table(
+    rows: list[_HtmlRow], header_count: int, section: _VerifiedTableSection,
+) -> tuple[list[dict], list[dict]]:
+    def unconfirmed(reason: str, **details: Any) -> tuple[list[dict], list[dict]]:
+        return [], [_pulse_warning(section.title, reason, **details)]
+
+    group_columns = {0, 1}
+    if any(
+        row.effective_width != 6 or row.inherited_columns - group_columns
+        or any(
+            cell.colspan != 1 or (cell.rowspan != 1 and (
+                row.index < header_count or cell.start_column not in group_columns
+                or row.index + cell.rowspan > len(rows)
+            ))
+            for cell in row.cells
+        )
+        for row in rows
+    ):
+        return unconfirmed("unsupported_html_spans")
+
+    body = section.body
+    for index, line in enumerate(body):
+        if _DUTY_CYCLE_END.fullmatch(_row_compact_text(word.text for word in line)):
+            end = index
+            if index and re.fullmatch(r"-{3,}", _row_compact_text(word.text for word in body[index - 1])):
+                end -= 1
+            body = body[:end]
+            break
+    source_columns = _verified_pdf_columns(section.header, body)
+    if source_columns is None or len(source_columns) != len(rows) - header_count:
+        return unconfirmed("pdf_columns_or_row_count_unconfirmed")
+
+    html_channel = pdf_channel = ""
+    html_frequency = pdf_frequency = ""
+    frequency_unit = ""
+    seen: set[tuple[str, str, Decimal, Decimal]] = set()
+    edits: list[tuple[_HtmlCell, dict]] = []
+    for row, pdf_cells in zip(rows[header_count:], source_columns):
+        pdf_values = [_join_column_words(words) for words in pdf_cells]
+        cells = {cell.start_column: cell for cell in row.cells}
+        values = [cells[column].text if column in cells else "" for column in range(6)]
+        actual = list(map(_normalize_text, values))
+        source = list(map(_normalize_text, pdf_values))
+        if any(channel and not re.fullmatch(r"ch[1-9][0-9]*", channel) for channel in (actual[0], source[0])):
+            return unconfirmed("invalid_channel", row=row.index)
+
+        source_units = tuple(map(_unit_text, pdf_values[1:]))
+        if _DUTY_CYCLE_FREQUENCY_UNIT.fullmatch(source_units[0]) and source_units[1:] == ("(%)",) * 4:
+            if row.inherited_columns or tuple(map(_unit_text, values[1:])) != source_units:
+                return unconfirmed("unit_conflict", row=row.index)
+            html_channel, pdf_channel = actual[0], source[0]
+            html_frequency = pdf_frequency = ""
+            frequency_unit = source_units[0]
+            continue
+
+        if actual[0] and actual[0] != html_channel:
+            html_channel, html_frequency = actual[0], ""
+        if source[0] and source[0] != pdf_channel:
+            pdf_channel, pdf_frequency = source[0], ""
+        html_frequency = actual[1] or html_frequency
+        pdf_frequency = source[1] or pdf_frequency
+        if not (
+            frequency_unit and html_channel and html_channel == pdf_channel
+            and all(len(value.split()) <= 1 for value in values[1:])
+            and all(map(_TABLE_NUMBER.fullmatch, (html_frequency, pdf_frequency, *actual[2:], *source[2:])))
+        ):
+            return unconfirmed("measurement_anchors_disagree", row=row.index)
+        nominal, reference, error, uncertainty = map(Decimal, source[2:])
+        actual_nominal, actual_reference, actual_error, actual_uncertainty = map(Decimal, actual[2:])
+        if Decimal(html_frequency) != Decimal(pdf_frequency) or (
+            actual_nominal, actual_error, actual_uncertainty
+        ) != (nominal, error, uncertainty):
+            return unconfirmed("measurement_anchors_disagree", row=row.index)
+        key = (pdf_channel, frequency_unit, Decimal(pdf_frequency), nominal)
+        if key in seen:
+            return unconfirmed("duplicate_measurement_key", row=row.index)
+        seen.add(key)
+
+        if actual_reference == reference:
+            continue
+        cell = cells[3]
+        if cell.tag.find(True) is not None:
+            return unconfirmed("structured_target_cell", row=row.index, column=3)
+        edits.append((cell, {
+            "repair_type": "pulse_duty_cycle_reference_from_pdf_text",
+            "section": section.title,
+            "row": row.index,
+            "column": 3,
+            "field": "reference",
+            "old_value": cell.text,
+            "new_value": pdf_values[3],
+            "source_bbox": _word_bbox_union(pdf_cells[3]),
+        }))
+
+    if len(seen) < 2:
+        return unconfirmed("insufficient_measurement_rows")
     for cell, repair in edits:
         _replace_cell_text(cell, repair["new_value"])
     return [repair for _, repair in edits], []
@@ -1391,9 +1557,190 @@ def _read_verified_flatness_table(
 
 
 def _verified_table_warning(kind: str, title: str, reason: str, **details: Any) -> dict:
-    if kind == "flatness":
-        return {"warning_code": FLATNESS_SOURCE_UNCONFIRMED, "section": title, "reason": reason, **details}
-    return _pulse_warning(title, reason, **details)
+    code = {
+        "flatness": FLATNESS_SOURCE_UNCONFIRMED,
+        "bandwidth": BANDWIDTH_SOURCE_UNCONFIRMED,
+        "pulse_time": PULSE_TIME_SOURCE_UNCONFIRMED,
+    }.get(kind, PULSE_SOURCE_UNCONFIRMED)
+    return {"warning_code": code, "section": title, "reason": reason, **details}
+
+
+def _grouped_body_has_supported_spans(rows: list[_HtmlRow], header_count: int, width: int) -> bool:
+    return all(
+        row.effective_width == width and row.inherited_columns <= {0}
+        and all(
+            cell.colspan == 1
+            and (cell.rowspan == 1 or (cell.start_column == 0 and row.index + cell.rowspan <= len(rows)))
+            for cell in row.cells
+        )
+        for row in rows[header_count:]
+    )
+
+
+def _read_verified_bandwidth_table(
+    rows: list[_HtmlRow], header_count: int, section: _VerifiedTableSection,
+) -> tuple[list[dict], list[dict]]:
+    def unconfirmed(reason: str, **details: Any) -> tuple[list[dict], list[dict]]:
+        return [], [_verified_table_warning(section.kind, section.title, reason, **details)]
+
+    if not _grouped_body_has_supported_spans(rows, header_count, 6):
+        return unconfirmed("unsupported_html_spans")
+    body = rows[header_count:]
+    source = _verified_pdf_columns(section.header, section.body, lower_limit_column=3)
+    if source is None or len(source) != len(body) or len(body) < 3:
+        return unconfirmed("pdf_columns_or_row_count_unconfirmed")
+
+    unit_cells = {cell.start_column: cell.text for cell in body[0].cells}
+    units = tuple(_unit_text(_join_column_words(words)) for words in source[0])
+    if not (
+        units == tuple(_unit_text(unit_cells.get(i, "")) for i in range(6))
+        and not units[0] and not units[4] and _DEFLECTION_UNIT.fullmatch(units[1])
+        and all(_BANDWIDTH_UNIT.fullmatch(units[i]) for i in (2, 3, 5))
+    ):
+        return unconfirmed("unit_conflict", row=body[0].index)
+
+    html_groups: dict[str, tuple[int, _HtmlCell]] = {}
+    pdf_groups: dict[str, int] = {}
+    html_channel = pdf_channel = ""
+    channel_words: list[_PdfWord] = []
+    seen: set[tuple[str, Decimal]] = set()
+    repairs: list[dict] = []
+    for index, (row, pdf_cells) in enumerate(zip(body[1:], source[1:])):
+        cells = {cell.start_column: cell for cell in row.cells}
+        values = [_join_column_words(words) for words in pdf_cells]
+        channel, deflection, bandwidth, limit, result, uncertainty = map(_normalize_text, values)
+        if channel:
+            if not re.fullmatch(r"ch[1-9][0-9]*", channel) or channel in pdf_groups:
+                return unconfirmed("invalid_source_channel_group", row=row.index)
+            pdf_channel, channel_words = channel, pdf_cells[0]
+            pdf_groups[channel] = index
+        if cell := cells.get(0):
+            html_channel = _normalize_text(cell.text)
+            if not html_channel or html_channel in html_groups:
+                return unconfirmed("invalid_html_channel_group", row=row.index)
+            html_groups[html_channel] = (index, cell)
+        if not (
+            pdf_channel and html_channel
+            and all(_TABLE_NUMBER.fullmatch(field) for field in (deflection, bandwidth, uncertainty))
+            and _BANDWIDTH_LOWER_LIMIT.fullmatch(limit) and result in {"p", "f"}
+            and all(_normalize_text(cells[i].text) == _normalize_text(values[i]) for i in range(1, 6))
+        ):
+            return unconfirmed("measurement_anchors_disagree", row=row.index)
+        key = (pdf_channel, Decimal(deflection))
+        if key in seen:
+            return unconfirmed("duplicate_deflection_in_source_group", row=row.index)
+        seen.add(key)
+        if html_channel != pdf_channel:
+            repairs.append({
+                "repair_type": "bandwidth_channel_group_from_pdf_text",
+                "section": section.title,
+                "row": row.index,
+                "column": 0,
+                "field": "channel",
+                "old_value": html_groups[html_channel][1].text,
+                "new_value": channel_words[0].text,
+                "source_bbox": _word_bbox_union(channel_words),
+                "source_row_bbox": _word_bbox_union([word for group in pdf_cells for word in group]),
+            })
+
+    if len(pdf_groups) < 2 or list(pdf_groups) != list(html_groups):
+        return unconfirmed("channel_group_order_unconfirmed")
+    if repairs:
+        data_rows = body[1:]
+        starts = [*pdf_groups.values(), len(data_rows)]
+        for (channel, start), end in zip(pdf_groups.items(), starts[1:]):
+            old_start, cell = html_groups[channel]
+            if old_start != start:
+                data_rows[start].tag.insert(0, cell.tag.extract())
+            length = end - start
+            if length != cell.rowspan:
+                if length > 1:
+                    cell.tag["rowspan"] = str(length)
+                else:
+                    cell.tag.attrs.pop("rowspan", None)
+    return repairs, []
+
+
+def _has_pulse_time_uncertainty_comma(rows: list[_HtmlRow]) -> bool:
+    return any(cell.start_column == 4 and _PULSE_TIME_DECIMAL_COMMA.fullmatch(cell.text.strip())
+               for row in rows for cell in row.cells)
+
+
+def _read_verified_pulse_time_table(
+    rows: list[_HtmlRow], header_count: int, section: _VerifiedTableSection,
+) -> tuple[list[dict], list[dict]]:
+    def unconfirmed(reason: str, **details: Any) -> tuple[list[dict], list[dict]]:
+        return [], [_verified_table_warning(section.kind, section.title, reason, **details)]
+
+    if not _grouped_body_has_supported_spans(rows, header_count, 5):
+        return unconfirmed("unsupported_html_spans")
+    body = rows[header_count:]
+    source = _verified_pdf_columns(section.header, section.body)
+    if source is None or len(source) != len(body):
+        return unconfirmed("pdf_columns_or_row_count_unconfirmed")
+
+    amplitude_unit = ""
+    time_units: tuple[str, ...] = ()
+    html_amplitude = pdf_amplitude = ""
+    seen: set[tuple[str, Decimal, str, Decimal]] = set()
+    edits: list[tuple[_HtmlCell, dict]] = []
+    for row, pdf_cells in zip(body, source):
+        source_values = [_join_column_words(words) for words in pdf_cells]
+        cells = {cell.start_column: cell for cell in row.cells}
+        html_values = [cells[i].text if i in cells else "" for i in range(5)]
+        pdf_units = tuple(map(_unit_text, source_values))
+        if all(_PULSE_UNITS["period"].fullmatch(unit) for unit in pdf_units[1:]):
+            if tuple(map(_unit_text, html_values)) != pdf_units:
+                return unconfirmed("unit_conflict", row=row.index)
+            if pdf_units[0]:
+                if row.inherited_columns or not _PULSE_UNITS["amplitude"].fullmatch(pdf_units[0]):
+                    return unconfirmed("amplitude_group_unconfirmed", row=row.index)
+                amplitude_unit = pdf_units[0]
+                html_amplitude = pdf_amplitude = ""
+            time_units = pdf_units[1:]
+            continue
+
+        actual, expected = list(map(_normalize_text, html_values)), list(map(_normalize_text, source_values))
+        html_amplitude = actual[0] or html_amplitude
+        pdf_amplitude = expected[0] or pdf_amplitude
+        if not (
+            amplitude_unit and time_units and _TABLE_NUMBER.fullmatch(pdf_amplitude)
+            and _TABLE_NUMBER.fullmatch(html_amplitude) and Decimal(pdf_amplitude) == Decimal(html_amplitude)
+            and all(_TABLE_NUMBER.fullmatch(value) for value in expected[1:4])
+            and actual[1:4] == expected[1:4]
+        ):
+            return unconfirmed("measurement_anchors_disagree", row=row.index)
+        key = (amplitude_unit, Decimal(pdf_amplitude), time_units[0], Decimal(expected[1]))
+        if key in seen:
+            return unconfirmed("duplicate_measurement_key", row=row.index)
+        seen.add(key)
+        if actual[4] == expected[4] and (
+            _TABLE_NUMBER.fullmatch(expected[4]) or _PULSE_TIME_DECIMAL_COMMA.fullmatch(expected[4])
+        ):
+            continue
+        if not (
+            _PULSE_TIME_DECIMAL_COMMA.fullmatch(html_values[4].strip())
+            and actual[4].replace(",", ".") == expected[4]
+            and cells[4].tag.find(True) is None
+        ):
+            return unconfirmed("uncertainty_decimal_unconfirmed", row=row.index, column=4)
+        cell = cells[4]
+        edits.append((cell, {
+            "repair_type": "pulse_time_uncertainty_decimal_from_pdf_text",
+            "section": section.title,
+            "row": row.index,
+            "column": 4,
+            "field": "uncertainty",
+            "old_value": cell.text,
+            "new_value": source_values[4],
+            "source_bbox": _word_bbox_union(pdf_cells[4]),
+        }))
+
+    if len(seen) < 2:
+        return unconfirmed("insufficient_measurement_rows")
+    for cell, repair in edits:
+        _replace_cell_text(cell, repair["new_value"])
+    return [repair for _, repair in edits], []
 
 
 def _read_verified_table(
@@ -1401,6 +1748,12 @@ def _read_verified_table(
 ) -> tuple[list[dict], list[dict]]:
     if section.kind == "flatness":
         return _read_verified_flatness_table(rows, header_count, section)
+    if section.kind == "duty_cycle":
+        return _read_verified_duty_cycle_table(rows, header_count, section)
+    if section.kind == "bandwidth":
+        return _read_verified_bandwidth_table(rows, header_count, section)
+    if section.kind == "pulse_time":
+        return _read_verified_pulse_time_table(rows, header_count, section)
     return _read_verified_pulse_table(rows, header_count, section)
 
 
@@ -1412,6 +1765,11 @@ def repair_cached_pulse_tables(pdf_path: Path, markdown: str) -> tuple[str, list
 def repair_cached_flatness_tables(pdf_path: Path, markdown: str) -> tuple[str, list[dict], list[dict]]:
     """Verify amplitude flatness tables in a source-matched Markdown cache."""
     return _repair_cached_verified_tables(pdf_path, markdown, _FLATNESS_MD_HEADING)
+
+
+def repair_cached_bandwidth_tables(pdf_path: Path, markdown: str) -> tuple[str, list[dict], list[dict]]:
+    """Verify frequency bandwidth channel groups in a source-matched Markdown cache."""
+    return _repair_cached_verified_tables(pdf_path, markdown, _BANDWIDTH_MD_HEADING)
 
 
 def _repair_cached_verified_tables(
@@ -1434,18 +1792,20 @@ def _repair_cached_verified_tables(
     warnings: list[dict] = []
     for heading, key, kind in headings:
         title = heading[0].strip(" \t#\r")
+        match = _HTML_TABLE.match(markdown, heading.end())
+        table = BeautifulSoup(match[1], "html.parser").find("table") if match else None
+        rows = _expand_html_rows(table) if table is not None else []
+        header = _verified_html_header(rows)
+        if kind == "pulse_time" and (not header or header[0] != kind or not _has_pulse_time_uncertainty_comma(rows)):
+            continue
         candidates = [section for section in sections if section.key == key]
         if heading_counts[key] != 1 or len(candidates) != 1:
             warnings.append(_verified_table_warning(kind, title, "section_not_unique"))
             continue
         section = candidates[0]
-        match = _HTML_TABLE.match(markdown, heading.end())
         if match is None:
             warnings.append(_verified_table_warning(kind, title, "missing_html_table", page=section.page))
             continue
-        table = BeautifulSoup(match[1], "html.parser").find("table")
-        rows = _expand_html_rows(table) if table is not None else []
-        header = _verified_html_header(rows)
         if header is None or header[0] != section.kind:
             warnings.append(_verified_table_warning(kind, title, "html_header_unconfirmed", page=section.page))
             continue
@@ -1472,6 +1832,8 @@ def _repair_table_html(
         return html_text, [], []
     rows = _expand_html_rows(table)
     header = _verified_html_header(rows)
+    if header and header[0] == "pulse_time" and not _has_pulse_time_uncertainty_comma(rows):
+        header = None
     if header is not None:
         kind, header_count = header
         x0, y0, x1, y1 = bbox
@@ -1488,6 +1850,9 @@ def _repair_table_html(
             return html_text, [], [_verified_table_warning(kind, sections[0].title, "section_not_unique")]
         if kind == "flatness":
             return html_text, [], [_verified_table_warning(kind, "幅度平坦度", "section_not_found")]
+        if kind in {"bandwidth", "pulse_time"}:
+            title = "频带宽度" if kind == "bandwidth" else "脉冲时间"
+            return html_text, [], [_verified_table_warning(kind, title, "section_not_found")]
     if not _looks_like_measurement_table(table):
         return html_text, [], []
     if rows and _impedance_header_matches(rows[0]):

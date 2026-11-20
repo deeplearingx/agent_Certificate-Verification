@@ -8,9 +8,11 @@ import pytest
 
 from langchain_app.services.md_parser_pipeline import parse_md_to_json
 from langchain_app.services.mineru_table_cell_repair import (
+    BANDWIDTH_SOURCE_UNCONFIRMED,
     FLATNESS_SOURCE_UNCONFIRMED,
     IMPEDANCE_SOURCE_UNCONFIRMED,
     PULSE_SOURCE_UNCONFIRMED,
+    PULSE_TIME_SOURCE_UNCONFIRMED,
     repair_cached_pulse_tables,
     repair_mineru_table_cells_from_pdf_text,
 )
@@ -586,6 +588,126 @@ def test_pulse_cache_rejects_ambiguous_continuation_headings(tmp_path):
     assert [warning["reason"] for warning in warnings] == ["section_not_unique", "section_not_unique"]
 
 
+_DUTY_CYCLE_TITLE = "8 Pulse Wave Duty Cycle (10Vpp)"
+_DUTY_CYCLE_HEADER = ("(Channel)", "(Frequency)", "(Nominal)", "(Reference)", "(Error)", "(k=2)")
+_DUTY_CYCLE_HTML_HEADER = tuple(
+    f"{zh} {en}" for zh, en in zip(("通道", "频率", "标称值", "标准值", "误差", "U"), _DUTY_CYCLE_HEADER)
+)
+_DUTY_CYCLE_UNITS = ("", "(kHz)", "(%)", "(%)", "(%)", "(%)")
+_DUTY_CYCLE_ROWS = (
+    _DUTY_CYCLE_UNITS,
+    ("CH1", "100.00", "50", "50.00", "0.00", "0.12"),
+    ("", "", "90", "90.00", "0.00", "0.12"),
+    _DUTY_CYCLE_UNITS,
+    ("CH2", "100.00", "50", "50.00", "0.00", "0.12"),
+    ("", "", "90", "89.98", "0.02", "0.12"),
+)
+
+
+def _duty_cycle_pdf(rows=_DUTY_CYCLE_ROWS) -> bytes:
+    return _pdf_bytes([
+        (55, 45, _DUTY_CYCLE_TITLE),
+        *(
+            (x, 75 + 20 * index, value)
+            for index, row in enumerate((_DUTY_CYCLE_HEADER, *rows))
+            for x, value in zip((55, 132, 211, 287, 364, 485), row)
+            if value
+        ),
+        (55, 225, "-" * 130),
+        (55, 245, "No data hereafter"),
+    ])
+
+
+def _duty_cycle_html(rows=_DUTY_CYCLE_ROWS) -> str:
+    def cells(values):
+        return "".join(f"<td>{value}</td>" for value in values)
+
+    body = [f"<tr>{cells(_DUTY_CYCLE_HTML_HEADER)}</tr>"]
+    for units, first, second in (rows[:3], rows[3:]):
+        body.extend([
+            f'<tr><td rowspan="3">{first[0]}</td>{cells(units[1:])}</tr>',
+            f'<tr><td rowspan="2">{first[1]}</td>{cells(first[2:])}</tr>',
+            f"<tr>{cells(second[2:])}</tr>",
+        ])
+    return "<table>" + "".join(body) + "</table>"
+
+
+def test_duty_cycle_repairs_only_the_reference_in_the_verified_channel_group():
+    expected = _duty_cycle_html()
+    middle = _middle(expected.replace("89.98", "80.00"))
+    span = middle["pdf_info"][0]["para_blocks"][0]["blocks"][0]["lines"][0]["spans"][0]
+    pdf = _duty_cycle_pdf()
+
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(pdf, middle)
+
+    assert warnings == [] and span["html"] == expected
+    assert [(r["page"], r["row"], r["column"], r["old_value"], r["new_value"]) for r in repairs] == [
+        (1, 6, 3, "80.00", "89.98"),
+    ]
+    assert repairs[0]["source_bbox"]
+    assert repair_mineru_table_cells_from_pdf_text(pdf, middle) == ([], [])
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("frequency", "measurement_anchors_disagree"),
+    ("uncertainty", "measurement_anchors_disagree"),
+    ("split_source_value", "pdf_columns_or_row_count_unconfirmed"),
+    ("unit", "unit_conflict"),
+    ("duplicate", "duplicate_measurement_key"),
+])
+def test_duty_cycle_conflicts_leave_the_entire_table_unchanged(failure, reason):
+    rows = _DUTY_CYCLE_ROWS
+    if failure == "duplicate":
+        rows = (*rows[:-1], ("", "", "50", "89.98", "0.02", "0.12"))
+    html = _duty_cycle_html(rows).replace("90.00", "80.00", 1)
+    if failure == "frequency":
+        prefix, _, suffix = html.rpartition("100.00")
+        html = prefix + "200.00" + suffix
+    if failure == "uncertainty":
+        html = html.replace("<td>89.98</td><td>0.02</td><td>0.12</td>",
+                            "<td>89.98</td><td>0.02</td><td>0.18</td>")
+    if failure == "unit":
+        prefix, _, suffix = html.rpartition("(kHz)")
+        html = prefix + "(MHz)" + suffix
+    if failure == "split_source_value":
+        rows = (*rows[:-1], ("", "", "90", "89.98 9", "0.02", "0.12"))
+    middle = _middle(html)
+    span = middle["pdf_info"][0]["para_blocks"][0]["blocks"][0]["lines"][0]["spans"][0]
+
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(_duty_cycle_pdf(rows), middle)
+
+    assert repairs == [] and span["html"] == html
+    assert [(w["warning_code"], w["reason"]) for w in warnings] == [(PULSE_SOURCE_UNCONFIRMED, reason)]
+
+
+def test_source_matched_duty_cycle_cache_repairs_markdown_and_preserves_percent_units(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH", "1")
+    monkeypatch.delenv("MINERU_KEEP_DEBUG_ARTIFACTS", raising=False)
+    config = replace(AppConfig.from_env(), local_md_dir=tmp_path)
+    pdf_path = tmp_path / "certificate.pdf"
+    pdf_path.write_bytes(_duty_cycle_pdf())
+    md_path = pdf_path.with_suffix(".md")
+    expected = f"# {_DUTY_CYCLE_TITLE}\r\n\r\n{_duty_cycle_html()}\r\n\r\n# 9 Next section\r\n"
+    md_path.write_bytes(expected.replace("89.98", "80.00").encode("utf-8"))
+    metadata = _build_pdf_md_cache_metadata(pdf_path, lang="ch", backend="hybrid-auto-engine")
+    metadata["parser_version"] = "old-version"
+    _write_pdf_md_cache_metadata(md_path, metadata)
+
+    assert pdf_to_md_first_step(pdf_path, config) == md_path
+    assert md_path.read_bytes() == expected.encode("utf-8")
+    rows = parse_md_to_json(str(md_path))["依据参数_中间数据"]
+    fields = [row["__normalized_fields"] for row in rows]
+    assert [
+        (r["point_value"], r["measure_value"], r["nominal_value"], r["reference_value"], r["cert_u"])
+        for r in fields
+    ] == [
+        ("CH1", "100.00 kHz", "50 %", "50.00 %", "0.12 %"),
+        ("CH1", "100.00 kHz", "90 %", "90.00 %", "0.12 %"),
+        ("CH2", "100.00 kHz", "50 %", "50.00 %", "0.12 %"),
+        ("CH2", "100.00 kHz", "90 %", "89.98 %", "0.12 %"),
+    ]
+
+
 def test_source_matched_pulse_cache_repairs_units_and_keeps_period_sections_separate(tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH", "1")
     monkeypatch.delenv("MINERU_KEEP_DEBUG_ARTIFACTS", raising=False)
@@ -733,3 +855,153 @@ def test_source_matched_flatness_cache_repairs_both_pages_and_retains_reference_
         assert [r["数据明细"].get("列5") for r in channel_rows] == [
             "(Ref.)", None, None, None, "(Ref.)", "±0.10 dB", "±0.10 dB",
         ]
+
+
+_BANDWIDTH_TEST_TITLE = "4 Frequecy Bandwidth"
+_BANDWIDTH_HEADERS = ("(Channel)", "(Deflection)", "(Bandwidth)", "(Limit)", "(Pass/Fail)", "(k=2)")
+_BANDWIDTH_ROWS = (
+    ("", "(mV/div)", "(MHz)", "(MHz)", "", "(MHz)"),
+    ("CH1", "1", "189", ">= 100", "P", "2"),
+    ("", "5", "192", ">= 100", "P", "2"),
+    ("", "100", "198", ">= 100", "P", "2"),
+    ("CH2", "1", "189", ">= 100", "P", "2"),
+    ("", "5", "193", ">= 100", "P", "2"),
+    ("", "100", "202", ">= 100", "P", "2"),
+)
+_PULSE_TIME_TEST_TITLE = "3 Continuous Pulse Width"
+_PULSE_TIME_HEADERS = ("(Amplitude)", "(Nominal)", "(Measurement Value)", "(Error)", "(k=2)")
+_PULSE_TIME_ROWS = (
+    ("(V)", "(ns)", "(ns)", "(ns)", "(ns)"),
+    ("+1", "50", "50.1", "-0.1", "2.4"),
+    ("", "(ms)", "(ms)", "(ns)", "(ns)"),
+    ("", "50", "50.0000018", "-1.8", "2.4"),
+    ("(V)", "(ns)", "(ns)", "(ns)", "(ns)"),
+    ("-1", "50", "50.1", "-0.1", "2.4"),
+    ("", "(ms)", "(ms)", "(ns)", "(ns)"),
+    ("", "50", "50.0000018", "-1.8", "2.4"),
+)
+
+
+def _grouped_measurement_pdf(title, headers, body, positions):
+    return _pdf_bytes([
+        (55, 45, title),
+        *(
+            (x, 75 + 20 * index, value)
+            for index, row in enumerate((headers, *body))
+            for x, value in zip(positions, row)
+            if value
+        ),
+    ])
+
+
+def _bandwidth_pdf():
+    return _grouped_measurement_pdf(
+        _BANDWIDTH_TEST_TITLE, _BANDWIDTH_HEADERS, _BANDWIDTH_ROWS, (55, 134, 215, 310, 385, 495),
+    )
+
+
+def _measurement_cells(values):
+    return "".join(f"<td>{value}</td>" for value in values)
+
+
+def _bandwidth_html(*, shifted):
+    labels = tuple(
+        f"{zh} {en}" for zh, en in zip(("通道", "偏转因数", "频带宽度", "允许误差", "结论", "U"), _BANDWIDTH_HEADERS)
+    )
+    rows = [
+        f'<tr><td rowspan="2">{labels[0]}</td>{_measurement_cells(labels[1:])}</tr>',
+        f"<tr>{_measurement_cells(_BANDWIDTH_ROWS[0][1:])}</tr>",
+    ]
+    boundary = 2 if shifted else 3
+    group_starts = {0: ("CH1", boundary), boundary: ("CH2", 6 - boundary)}
+    for index, row in enumerate(_BANDWIDTH_ROWS[1:]):
+        channel, span = group_starts.get(index, ("", 0))
+        first_cell = f'<td rowspan="{span}">{channel}</td>' if span else ""
+        rows.append(f"<tr>{first_cell}{_measurement_cells((*row[1:3], '&gt;=100', *row[4:]))}</tr>")
+    return "<table>" + "".join(rows) + "</table>"
+
+
+def _pulse_time_pdf(*, source_u="2.4"):
+    body = (*_PULSE_TIME_ROWS[:-1], (*_PULSE_TIME_ROWS[-1][:-1], source_u))
+    return _grouped_measurement_pdf(_PULSE_TIME_TEST_TITLE, _PULSE_TIME_HEADERS, body, (56, 137, 225, 365, 495))
+
+
+def _pulse_time_html(*, u):
+    headers = tuple(f"{zh} {en}" for zh, en in zip(("幅度", "标称值", "测量值", "误差", "U"), _PULSE_TIME_HEADERS))
+    body = (*_PULSE_TIME_ROWS[:-1], (*_PULSE_TIME_ROWS[-1][:-1], u))
+    return "<table>" + "".join(f"<tr>{_measurement_cells(row)}</tr>" for row in (headers, *body)) + "</table>"
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_bandwidth_repairs_channel_boundary_only_when_measurements_align(conflict):
+    html = _bandwidth_html(shifted=True)
+    if conflict:
+        html = html.replace("<td>202</td>", "<td>204</td>")
+    middle = _middle(html)
+    span = middle["pdf_info"][0]["para_blocks"][0]["blocks"][0]["lines"][0]["spans"][0]
+
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(_bandwidth_pdf(), middle)
+
+    if conflict:
+        assert repairs == [] and span["html"] == html
+        assert [(w["warning_code"], w["reason"]) for w in warnings] == [
+            (BANDWIDTH_SOURCE_UNCONFIRMED, "measurement_anchors_disagree"),
+        ]
+    else:
+        assert warnings == [] and span["html"] == _bandwidth_html(shifted=False)
+        assert [(r["row"], r["old_value"], r["new_value"]) for r in repairs] == [(4, "CH2", "CH1")]
+        assert repairs[0]["source_bbox"] and repairs[0]["source_row_bbox"]
+        assert repair_mineru_table_cells_from_pdf_text(_bandwidth_pdf(), middle) == ([], [])
+
+
+@pytest.mark.parametrize("source_u,case", [
+    ("2.4", "verified_decimal"), ("2,4", "original_comma"),
+    ("2.5", "different_value"), ("2.4", "wrong_amplitude"),
+])
+def test_pulse_time_repairs_only_a_verified_uncertainty_decimal(source_u, case):
+    html = _pulse_time_html(u="2,4")
+    if case == "wrong_amplitude":
+        html = html.replace("<td>-1</td>", "<td>-2</td>")
+    middle = _middle(html)
+    span = middle["pdf_info"][0]["para_blocks"][0]["blocks"][0]["lines"][0]["spans"][0]
+
+    repairs, warnings = repair_mineru_table_cells_from_pdf_text(_pulse_time_pdf(source_u=source_u), middle)
+
+    if case == "verified_decimal":
+        assert warnings == [] and span["html"] == _pulse_time_html(u="2.4")
+        assert [(r["row"], r["column"], r["old_value"], r["new_value"]) for r in repairs] == [(8, 4, "2,4", "2.4")]
+        assert repairs[0]["source_bbox"]
+    else:
+        assert repairs == [] and span["html"] == html
+        assert [w["warning_code"] for w in warnings] == (
+            [] if case == "original_comma" else [PULSE_TIME_SOURCE_UNCONFIRMED]
+        )
+
+
+def test_source_matched_cache_repairs_bandwidth_channels_and_pulse_time_uncertainty(tmp_path, monkeypatch):
+    monkeypatch.setenv("DOC_VERIFICATION_REUSE_STALE_MD_SOURCE_MATCH", "1")
+    monkeypatch.delenv("MINERU_KEEP_DEBUG_ARTIFACTS", raising=False)
+    config = replace(AppConfig.from_env(), local_md_dir=tmp_path)
+    pdf_path = tmp_path / "certificate.pdf"
+    md_path = pdf_path.with_suffix(".md")
+    with fitz.open(stream=_bandwidth_pdf(), filetype="pdf") as combined:
+        with fitz.open(stream=_pulse_time_pdf(), filetype="pdf") as pulses:
+            combined.insert_pdf(pulses)
+        pdf_path.write_bytes(combined.tobytes())
+    prefix, between = f"# {_BANDWIDTH_TEST_TITLE}\n\n", f"\n\n# {_PULSE_TIME_TEST_TITLE}\n\n"
+    before = prefix + _bandwidth_html(shifted=True) + between + _pulse_time_html(u="2,4")
+    expected = prefix + _bandwidth_html(shifted=False) + between + _pulse_time_html(u="2.4")
+    md_path.write_bytes(before.encode("utf-8"))
+    metadata = _build_pdf_md_cache_metadata(pdf_path, lang="ch", backend="hybrid-auto-engine")
+    metadata["parser_version"] = "old-version"
+    _write_pdf_md_cache_metadata(md_path, metadata)
+
+    for _ in range(2):
+        assert pdf_to_md_first_step(pdf_path, config) == md_path
+        assert md_path.read_bytes() == expected.encode("utf-8")
+    rows = parse_md_to_json(str(md_path))["依据参数_中间数据"]
+    bandwidth = [row["数据明细"] for row in rows if "Frequecy Bandwidth" in row["项目名称"]]
+    assert [row["通道 (Channel)"] for row in bandwidth] == ["CH1"] * 3 + ["CH2"] * 3
+    pulse_time = [row["数据明细"] for row in rows if "Continuous Pulse Width" in row["项目名称"]]
+    assert [row["幅度 (Amplitude)"] for row in pulse_time] == ["+1 V"] * 2 + ["-1 V"] * 2
+    assert [row["U (k=2)"] for row in pulse_time] == ["2.4 ns"] * 4

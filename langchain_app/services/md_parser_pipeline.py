@@ -3235,6 +3235,45 @@ _GROUP_DIMENSION_HEADER_ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("waveform", ("波形", "waveform")),
     ("setting", ("设定值", "设置值", "setting", "set level", "power setting")),
 )
+
+_PULSE_TIME_SECTION = re.compile(
+    r"^(?:\d+(?:\.\d+)*[.、]?\s*)?"
+    r"(?:连续脉冲宽度|单脉冲宽度|延迟时间|两个单脉冲间的时间间隔"
+    r"|continuous pulse width|single pulse width|delay time|(?:the )?time interval between two single pulses)"
+    r"(?=\s*(?:[（(]|$))",
+    re.IGNORECASE,
+)
+_PULSE_AMPLITUDE_UNIT = r"[µμumk]?V"
+_PULSE_AMPLITUDE_HEADER = re.compile(
+    rf"(?:幅度(?:\s*\(amplitude\))?|amplitude|\(amplitude\))(?:\s*\({_PULSE_AMPLITUDE_UNIT}\))?",
+    re.IGNORECASE,
+)
+_PULSE_AMPLITUDE_NUMBER = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)"
+_PULSE_AMPLITUDE_VALUE = re.compile(rf"{_PULSE_AMPLITUDE_NUMBER}\s*{_PULSE_AMPLITUDE_UNIT}")
+
+
+def _is_pulse_time_amplitude_table(
+    project_title: str, headers: list[str], source_rows: list[list[str]],
+) -> bool:
+    if not (
+        len(headers) == 5
+        and _PULSE_TIME_SECTION.match(project_title.strip())
+        and _PULSE_AMPLITUDE_HEADER.fullmatch(headers[0])
+        and tuple(_match_column_alias(header)[0] for header in headers[1:]) == (
+            "nominal_value", "measure_value", "error_value", "cert_u",
+        )
+    ):
+        return False
+    return bool(
+        re.fullmatch(_PULSE_AMPLITUDE_UNIT, _extract_units_from_header(headers[0]))
+        or any(
+            re.fullmatch(_PULSE_AMPLITUDE_UNIT, _extract_unit_from_cell(row[0]))
+            or _PULSE_AMPLITUDE_VALUE.fullmatch(_normalize_value_text(row[0]))
+            for row in source_rows if row
+        )
+    )
+
+
 def _header_contains_group_alias(header_text: str, alias: str) -> bool:
     text = _clean_header_text(header_text).lower()
     alias_text = str(alias or "").strip().lower()
@@ -3274,6 +3313,8 @@ def _looks_like_group_dimension_value(value: str, dimension_kind: str) -> bool:
         return _looks_like_channel_value(text)
     if dimension_kind == "anonymous":
         return _looks_like_anonymous_group_value(text)
+    if dimension_kind == "pulse_amplitude":
+        return bool(_PULSE_AMPLITUDE_VALUE.fullmatch(text))
     return True
 
 
@@ -3399,6 +3440,8 @@ def _carry_grouped_dimension_cells(
         current_value = _normalize_value_text(row[column_index])
         if current_value:
             if not _looks_like_group_dimension_value(current_value, dimension_kind):
+                if dimension_kind == "pulse_amplitude":
+                    previous_values.pop(column_index, None)
                 continue
             previous_values[column_index] = current_value
             continue
@@ -5252,6 +5295,9 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
     source_rows = [list(source_row) for source_row in table_data[data_start_idx:]]
     prev_satellite = None
     group_columns = _find_inheritable_group_columns(headers, source_rows)
+    has_pulse_amplitude = _is_pulse_time_amplitude_table(project_title, headers, source_rows)
+    if has_pulse_amplitude:
+        group_columns[0] = "pulse_amplitude"
     previous_group_values: dict[int, str] = {}
     current_units = []
     for header in headers:
@@ -5305,11 +5351,17 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         if row_kind == "empty":
             continue
 
-        if row_kind == "structural_header":
+        if row_kind in {"structural_header", "header"}:
+            if has_pulse_amplitude:
+                previous_group_values.pop(0, None)
             continue
 
-        if row_kind == "header":
-            continue
+        unit_inherited = relative_index in retroactive_unit_rows
+        if has_pulse_amplitude:
+            amplitude = _normalize_value_text(row[0])
+            if re.fullmatch(_PULSE_AMPLITUDE_NUMBER, amplitude):
+                row[0] = _attach_unit(amplitude, current_units[0], headers[0])
+                unit_inherited = unit_inherited or row[0] != amplitude
 
         if row_kind == "unit":
             _carry_grouped_dimension_cells(
@@ -5339,7 +5391,6 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         )
 
         details = {}
-        unit_inherited = relative_index in retroactive_unit_rows
         source_header_units: dict[str, str] = {}
         for i, cell in enumerate(row):
             key = headers[i] if i < len(headers) else f"列{i+1}"
@@ -5381,6 +5432,8 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             )
             if not row_data:
                 continue
+            if has_pulse_amplitude and _PULSE_AMPLITUDE_VALUE.fullmatch(details.get(headers[0], "")):
+                row_data["__parser_meta"]["pulse_amplitude_header"] = headers[0]
             if source_header_units:
                 row_data["__parser_meta"]["source_header_units"] = source_header_units
             row_data["__parser_meta"]["unit_inherited"] = _should_mark_unit_inherited(

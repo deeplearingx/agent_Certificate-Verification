@@ -36,6 +36,8 @@ from langchain_app.services.mineru_caption_repair import (
     table_caption_boundary_repair_config,
 )
 from langchain_app.services.mineru_table_cell_repair import (
+    PULSE_TIME_SOURCE_UNCONFIRMED,
+    repair_cached_bandwidth_tables,
     repair_cached_flatness_tables,
     repair_cached_frequency_table,
     repair_cached_input_impedance_table,
@@ -418,10 +420,11 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
             original = md_path.read_bytes()
         markdown, cell_count, frequency_review = repair_cached_frequency_table(pdf_path, original.decode("utf-8"))
         markdown, impedance_count, impedance_warnings = repair_cached_input_impedance_table(pdf_path, markdown)
+        markdown, bandwidth_repairs, bandwidth_warnings = repair_cached_bandwidth_tables(pdf_path, markdown)
         markdown, pulse_repairs, pulse_warnings = repair_cached_pulse_tables(pdf_path, markdown)
         markdown, flatness_repairs, flatness_warnings = repair_cached_flatness_tables(pdf_path, markdown)
         markdown, mark_count, mark_warnings = repair_cached_scope_marks(pdf_path, markdown)
-        if cell_count or impedance_count or pulse_repairs or flatness_repairs or mark_count:
+        if cell_count or impedance_count or bandwidth_repairs or pulse_repairs or flatness_repairs or mark_count:
             with tempfile.TemporaryDirectory(prefix=".md-repair-", dir=md_path.parent) as temp_dir:
                 staged_md = Path(temp_dir) / md_path.name
                 staged_md.write_bytes(markdown.encode("utf-8"))
@@ -436,6 +439,10 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
                 hooks.emit_info(f"已按 PDF 原页核对并更新频率测量误差表的 {cell_count} 个单元格")
             if hooks and impedance_count:
                 hooks.emit_info(f"已按 PDF 原页补回输入阻抗表的 {impedance_count} 处缺失内容")
+            if bandwidth_repairs:
+                logging.getLogger(__name__).info("Repaired bandwidth channels for %s: %s", pdf_path.name, bandwidth_repairs)
+                if hooks:
+                    hooks.emit_info(f"已按 PDF 原页修正频带宽度表的 {len(bandwidth_repairs)} 个测量点通道")
             if pulse_repairs:
                 logging.getLogger(__name__).info("Repaired pulse tables for %s: %s", pdf_path.name, pulse_repairs)
                 if hooks:
@@ -454,8 +461,14 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
             logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
             if hooks:
                 hooks.emit_warning(message)
+        for warning in bandwidth_warnings:
+            message = f"「{warning['section']}」无法与 PDF 原页唯一核对，请复核通道分组"
+            logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
+            if hooks:
+                hooks.emit_warning(message)
         for warning in pulse_warnings:
-            message = f"「{warning['section']}」无法与 PDF 原页唯一核对，请复核单位行和标准值"
+            fields = "幅度分组和 U" if warning["warning_code"] == PULSE_TIME_SOURCE_UNCONFIRMED else "单位行和标准值"
+            message = f"「{warning['section']}」无法与 PDF 原页唯一核对，请复核{fields}"
             logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
             if hooks:
                 hooks.emit_warning(message)

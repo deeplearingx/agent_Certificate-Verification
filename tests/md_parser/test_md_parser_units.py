@@ -132,6 +132,32 @@ def test_header_bound_u_unit_does_not_consume_the_sibling_unit_row_as_data():
     assert rows[0]["数据明细"]["测量值 (Measurement Value)"] == "5.1 ns"
 
 
+def test_pulse_time_amplitude_inherits_across_time_units_and_stops_at_the_next_group():
+    table_data = [
+        ["幅度 (Amplitude)", "标称值 (Nominal)", "测量值 (Measurement Value)", "误差 (Error)", "U (k=2)"],
+        ["(V)", "(ns)", "(ns)", "(ns)", "(ns)"],
+        ["+1", "20", "20.1", "-0.1", "2.4"],
+        ["", "(μs)", "(μs)", "(ns)", "(ns)"],
+        ["", "20", "20.001", "-1", "2.4"],
+        ["(V)", "(ns)", "(ns)", "(ns)", "(ns)"],
+        ["", "10", "10.1", "-0.1", "2.4"],
+        ["−1", "20", "20.1", "-0.1", "2.4"],
+        ["", "(ms)", "(ms)", "(μs)", "(μs)"],
+        ["", "20", "20.001", "-1", "0.003"],
+    ]
+
+    rows = parse_table_to_rows(table_data, "3 连续脉冲宽度(Continuous Pulse Width)")
+    details = [row["数据明细"] for row in rows]
+    assert [detail.get("幅度 (Amplitude)") for detail in details] == ["+1 V", "+1 V", None, "-1 V", "-1 V"]
+    assert [detail["标称值 (Nominal)"] for detail in details] == ["20 ns", "20 μs", "10 ns", "20 ns", "20 ms"]
+    assert [detail["U (k=2)"] for detail in details] == ["2.4 ns"] * 4 + ["0.003 μs"]
+    assert not rows[2]["__parser_meta"].get("pulse_amplitude_header")
+    assert all(not contract_source_value(row["__parameter_contract"], "condition_value") for row in rows)
+
+    other_rows = parse_table_to_rows(table_data, "脉冲输出幅度(Pulse Output Amplitude)")
+    assert "幅度 (Amplitude)" not in other_rows[1]["数据明细"]
+
+
 def test_extract_certificate_specs_preserves_parenthesized_jjf_qualifier():
     meta = {}
     extract_certificate_specs(

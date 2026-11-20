@@ -101,6 +101,10 @@ def _extract_param_condition_text(param: Dict[str, Any]) -> str:
     if not isinstance(source, dict) or not source:
         return ""
 
+    amplitude_header = _coerce_text(_get_parser_meta(param).get("pulse_amplitude_header"))
+    if amplitude_header and (amplitude := _coerce_text(source.get(amplitude_header))):
+        return f"{amplitude_header}: {amplitude}"
+
     param_name = _coerce_text(param.get("param_name") or param.get("项目名称") or param.get("测量值") or param.get("name"))
     param_name_norm = _normalize_key_for_match(param_name)
     prefers_condition_display = any(
