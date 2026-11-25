@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -23,68 +23,22 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import pandas as pd
 
+from langchain_app.retrieval.sync.excel_layouts import EXCEL_LAYOUTS, build_huawei_cycle_records
 from langchain_app.retrieval.sync.sync_api import run_sync
 from langchain_app.utils.config import get_app_config
 
-DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / "华为建议校准周期.xlsx"
+SOURCE_TYPE = "huawei_cycle"
+SOURCE_FILE = EXCEL_LAYOUTS[SOURCE_TYPE].source_file
+DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / SOURCE_FILE
 DB_DIR = _PROJECT_ROOT / "vector_db" / "huawei_cycle"
 COLLECTION = "huawei_cycle_data"
-SOURCE_TYPE = "huawei_cycle"
-SOURCE_FILE = "华为建议校准周期.xlsx"
-
-
-def _clean(v: Any) -> str:
-    if v is None:
-        return ""
-    s = str(v).strip()
-    return "" if s.lower() == "nan" else s
 
 
 def build_records(
     excel_path: str,
 ) -> List[Tuple[str, str, Dict[str, Any]]]:
     """读取华为周期 Excel 并转为 (business_key, text, metadata) 元组列表。"""
-    df = pd.read_excel(excel_path, dtype=str)
-    # 只取有意义的列
-    cols = {c: c for c in df.columns if not c.startswith("Unnamed:")}
-    records: List[Tuple[str, str, Dict[str, Any]]] = []
-
-    for _, row in df.iterrows():
-        seq = _clean(row.get("序号"))
-        instrument = _clean(row.get("仪器名称"))
-        model = _clean(row.get("型号规格"))
-        manufacturer = _clean(row.get("制造商"))
-        basis = _clean(row.get("依据"))
-        period = _clean(row.get("建议校准周期"))
-        note = _clean(row.get("备注"))
-
-        if not instrument and not basis:
-            continue
-
-        business_key = f"cycle_h_{seq}_{instrument}" if seq else f"cycle_h_{instrument[:20]}"
-
-        text_parts = [
-            f"仪器名称 {instrument}",
-            f"型号规格 {model}",
-            f"制造商 {manufacturer}",
-            f"依据 {basis}",
-            f"建议校准周期 {period}",
-        ]
-        text = "，".join(p for p in text_parts if p)
-
-        metadata: Dict[str, Any] = {
-            "仪器名称": instrument,
-            "型号规格": model,
-            "制造商": manufacturer,
-            "依据": basis,
-            "建议校准周期": period,
-        }
-        if note:
-            metadata["备注"] = note
-        metadata["来源"] = "华为周期库"
-
-        records.append((business_key, text, metadata))
-
+    records = build_huawei_cycle_records(pd.read_excel(excel_path, dtype=str))
     print(f"  ✓ 解析到 {len(records)} 条华为周期记录")
     return records
 

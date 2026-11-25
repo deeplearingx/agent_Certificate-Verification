@@ -1104,7 +1104,7 @@ async def sync_knowledge_base(
     file: UploadFile = File(...),
     kb_type: str = Form(...),
     kb_version: Optional[str] = Form(default=None),
-    sheet_name: str = Form(default="Sheet1"),
+    sheet_name: str = Form(default=""),
     id_column: Optional[str] = Form(default=None),
     text_column: Optional[str] = Form(default=None),
 ) -> SyncResponse:
@@ -1123,7 +1123,7 @@ async def sync_knowledge_base(
     resolve_text_column = text_column or cfg["text_column"]
 
     try:
-        from langchain_app.retrieval.sync.sync_api import SyncResult, build_from_excel, run_sync
+        from langchain_app.retrieval.sync.sync_api import read_excel_records, run_sync
         from langchain_app.utils.config import get_app_config
 
         config = get_app_config()
@@ -1138,15 +1138,19 @@ async def sync_knowledge_base(
         upload_path.write_bytes(await file.read())
 
         # 从 Excel 构建记录
-        records = build_from_excel(
-            str(upload_path),
-            sheet_name=sheet_name,
-            id_column=resolve_id_column,
-            text_column=resolve_text_column,
-        )
+        try:
+            records, source_file = read_excel_records(
+                str(upload_path),
+                sheet_name=sheet_name,
+                id_column=resolve_id_column,
+                text_column=resolve_text_column,
+                kb_type=kb_type,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        if records is None:
-            raise HTTPException(status_code=400, detail="Failed to parse Excel file.")
+        if not records:
+            raise HTTPException(status_code=400, detail="工作表中没有可导入的记录，请检查数据行。")
 
         # 执行同步
         result = run_sync(
@@ -1155,6 +1159,8 @@ async def sync_knowledge_base(
             collection=cfg["collection"],
             source_records=records,
             kb_version=kb_version,
+            source_type=kb_type if source_file else "",
+            source_file=source_file,
         )
 
         return SyncResponse(

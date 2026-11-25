@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -23,67 +23,20 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import pandas as pd
 
+from langchain_app.retrieval.sync.excel_layouts import EXCEL_LAYOUTS, build_general_cycle_records
 from langchain_app.retrieval.sync.sync_api import run_sync
 from langchain_app.utils.config import get_app_config
 
-DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / "通用建议校准周期.xlsx"
+SOURCE_TYPE = "general_cycle"
+SOURCE_FILE = EXCEL_LAYOUTS[SOURCE_TYPE].source_file
+DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / SOURCE_FILE
 DB_DIR = _PROJECT_ROOT / "vector_db" / "general_cycle"
 COLLECTION = "general_cycle_data"
-SOURCE_TYPE = "general_cycle"
-SOURCE_FILE = "通用建议校准周期.xlsx"
 
 
-def _clean(v: Any) -> str:
-    if v is None:
-        return ""
-    s = str(v).strip()
-    return "" if s.lower() == "nan" else s
-
-
-def build_records(
-    excel_path: str,
-) -> List[Tuple[str, str, Dict[str, Any]]]:
-    """读取通用周期 Excel 并转为 (business_key, text, metadata) 元组列表。"""
-    df = pd.read_excel(excel_path, dtype=str)
-    records: List[Tuple[str, str, Dict[str, Any]]] = []
-
-    for _, row in df.iterrows():
-        seq = _clean(row.get("序号"))
-        instrument = _clean(row.get("细类名称"))
-        mid_cat = _clean(row.get("中类名称"))
-        major_cat = _clean(row.get("大类名称"))
-        basis = _clean(row.get("依据"))
-        period = _clean(row.get("建议校准周期"))
-        note = _clean(row.get("备注"))
-
-        if not instrument and not basis:
-            continue
-
-        business_key = f"cycle_g_{seq}_{instrument}" if seq else f"cycle_g_{instrument[:20]}"
-
-        text_parts = [
-            f"仪器名称 {instrument}",
-            f"依据 {basis}",
-            f"建议校准周期 {period}",
-        ]
-        text = "，".join(text_parts)
-
-        metadata: Dict[str, Any] = {
-            "仪器名称": instrument,
-            "依据": basis,
-            "建议校准周期": period,
-        }
-        if mid_cat:
-            metadata["中类名称"] = mid_cat
-        if major_cat:
-            metadata["大类名称"] = major_cat
-        if note:
-            metadata["备注"] = note
-        metadata["来源"] = "通用周期库"
-
-        records.append((business_key, text, metadata))
-
-    print(f"  ✓ 解析到 {len(records)} 条通用周期记录")
+def build_records(excel_path: str) -> List[Tuple[str, str, Dict[str, Any]]]:
+    records = build_general_cycle_records(pd.read_excel(excel_path, dtype=str))
+    print(f"  ✓ 解析到 {len(records)} 条记录")
     return records
 
 

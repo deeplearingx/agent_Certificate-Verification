@@ -27,7 +27,7 @@ export default function KnowledgePage() {
   const [selectedType, setSelectedType] = useState('general_cycle')
   const [version, setVersion] = useState('')
   const [file, setFile] = useState<File | null>(null)
-  const [sheetName, setSheetName] = useState('Sheet1')
+  const [sheetName, setSheetName] = useState('')
   const [idColumn, setIdColumn] = useState('id')
   const [textColumn, setTextColumn] = useState('content')
   const [syncing, setSyncing] = useState(false)
@@ -49,6 +49,11 @@ export default function KnowledgePage() {
   const busy = syncing || parsingCnas || syncingCnas
 
   function chooseSource(type: string) {
+    if (type !== selectedType) {
+      setSheetName('')
+      setIdColumn('id')
+      setTextColumn('content')
+    }
     setSelectedType(type)
     setFile(null)
     setVersion('')
@@ -62,8 +67,8 @@ export default function KnowledgePage() {
 
   async function sync() {
     if (!file || selectedType === 'cnas') return
-    if (!sheetName.trim() || !idColumn.trim() || !textColumn.trim()) {
-      message.error('请填写工作表名称和数据列名')
+    if (!idColumn.trim() || !textColumn.trim()) {
+      message.error('请填写标识列和内容列')
       return
     }
     setSyncing(true)
@@ -154,8 +159,12 @@ export default function KnowledgePage() {
           {syncResult?.kb_type === 'cnas' && <Alert className="kb-cnas-error" type={syncResult.success ? 'success' : 'error'} showIcon message={syncResult.success ? `同步成功 · ${syncResult.kb_version}` : '同步失败'} description={syncResult.success ? `当前条目数：${syncResult.total_after_sync}；新增 ${syncResult.changes.adds || 0}、更新 ${syncResult.changes.updates || 0}、删除 ${syncResult.changes.deletes || 0}` : syncResult.error_message} />}
         </div> : <>
           <div className="kb-update-fields"><label>目标知识库<Select value={selectedType} disabled={busy} onChange={chooseSource} options={excelSources.map(({ value, label }) => ({ value, label }))} /></label><label>版本标识（可选）<Input value={version} onChange={event => setVersion(event.target.value)} placeholder="例如：2026.11" /></label></div>
-          <Upload.Dragger accept=".xlsx,.xls" maxCount={1} disabled={busy} fileList={file ? [{ uid: 'selected', name: file.name, status: 'done' }] : []} beforeUpload={selectedFile => { setFile(selectedFile); return false }} onRemove={() => { setFile(null); return true }}><p className="ant-upload-drag-icon"><InboxOutlined /></p><p className="ant-upload-text">选择或拖入 Excel 文件</p><p className="ant-upload-hint">支持 .xlsx、.xls；默认读取 Sheet1 的 id 和 content 列</p></Upload.Dragger>
-          <details className="kb-mapping"><summary>工作表与字段映射</summary><div><label>工作表名称<Input value={sheetName} onChange={event => setSheetName(event.target.value)} /></label><label>标识列<Input value={idColumn} onChange={event => setIdColumn(event.target.value)} /></label><label>内容列<Input value={textColumn} onChange={event => setTextColumn(event.target.value)} /></label></div></details>
+          <Upload.Dragger accept=".xlsx,.xls" maxCount={1} disabled={busy} fileList={file ? [{ uid: 'selected', name: file.name, status: 'done' }] : []} beforeUpload={selectedFile => { setFile(selectedFile); return false }} onRemove={() => { setFile(null); return true }}>
+            <p className="ant-upload-drag-icon"><InboxOutlined /></p>
+            <p className="ant-upload-text">选择或拖入 Excel 文件</p>
+            <p className="ant-upload-hint">支持对应知识库的原表和 id / content 模板，默认读取第一张工作表</p>
+          </Upload.Dragger>
+          <details className="kb-mapping"><summary>工作表与字段映射</summary><div><label>工作表名称<Input value={sheetName} placeholder="留空读取第一张" onChange={event => setSheetName(event.target.value)} /></label><label>标识列<Input value={idColumn} onChange={event => setIdColumn(event.target.value)} /></label><label>内容列<Input value={textColumn} onChange={event => setTextColumn(event.target.value)} /></label></div></details>
           <Button type="primary" size="large" icon={<SyncOutlined />} disabled={!file} loading={syncing} onClick={sync} className="submit-button">开始同步</Button>
           {syncResult && <Alert className="sync-result" type={syncResult.success ? 'success' : 'error'} showIcon message={syncResult.success ? `同步成功 · ${syncResult.kb_version}` : '同步失败'} description={<div><p>{syncResult.error_message || `当前条目数：${syncResult.total_after_sync}`}</p>{Object.entries(syncResult.changes).map(([key, value]) => <span className="change-count" key={key}>{key}：{value}</span>)}{syncResult.validation_warnings.map((warning, index) => <p key={index}>{warning}</p>)}</div>} />}
         </>}

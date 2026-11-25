@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -23,52 +23,20 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import pandas as pd
 
+from langchain_app.retrieval.sync.excel_layouts import EXCEL_LAYOUTS, build_address_records
 from langchain_app.retrieval.sync.sync_api import run_sync
 from langchain_app.utils.config import get_app_config
 
-DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / "校准地点.xlsx"
+SOURCE_TYPE = "address"
+SOURCE_FILE = EXCEL_LAYOUTS[SOURCE_TYPE].source_file
+DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / SOURCE_FILE
 DB_DIR = _PROJECT_ROOT / "vector_db" / "address"
 COLLECTION = "calibration_address"
-SOURCE_TYPE = "address"
-SOURCE_FILE = "校准地点.xlsx"
 
 
-def _clean(v: Any) -> str:
-    if v is None:
-        return ""
-    s = str(v).strip()
-    return "" if s.lower() == "nan" else s
-
-
-def build_records(
-    excel_path: str,
-) -> List[Tuple[str, str, Dict[str, Any]]]:
-    """读取校准地点 Excel 并转为 (business_key, text, metadata) 元组列表。"""
-    df = pd.read_excel(excel_path, dtype=str)
-    records: List[Tuple[str, str, Dict[str, Any]]] = []
-
-    for _, row in df.iterrows():
-        seq = _clean(row.get("序号"))
-        address = _clean(row.get("校准地址"))
-        lab = _clean(row.get("专业室"))
-
-        if not address and not lab:
-            continue
-
-        business_key = f"addr_{seq}" if seq else f"addr_{address[:20]}"
-
-        text = f"校准地址：{address}，专业室：{lab}"
-
-        metadata: Dict[str, Any] = {
-            "校准地址": address,
-            "专业室": lab,
-        }
-        if seq:
-            metadata["序号"] = seq
-
-        records.append((business_key, text, metadata))
-
-    print(f"  ✓ 解析到 {len(records)} 条校准地点记录")
+def build_records(excel_path: str) -> List[Tuple[str, str, Dict[str, Any]]]:
+    records = build_address_records(pd.read_excel(excel_path, dtype=str))
+    print(f"  ✓ 解析到 {len(records)} 条记录")
     return records
 
 

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
@@ -23,91 +23,25 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 import pandas as pd
 
+from langchain_app.retrieval.sync.excel_layouts import EXCEL_LAYOUTS, build_temperature_records, parse_temperature_rows
 from langchain_app.retrieval.sync.sync_api import run_sync
 from langchain_app.utils.config import get_app_config
 
-DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / "温度要求.xlsx"
+SOURCE_TYPE = "temperature"
+SOURCE_FILE = EXCEL_LAYOUTS[SOURCE_TYPE].source_file
+DEFAULT_EXCEL_PATH = _PROJECT_ROOT / "data" / SOURCE_FILE
 DB_DIR = _PROJECT_ROOT / "vector_db" / "temperature"
 COLLECTION = "temperature_data"
-SOURCE_TYPE = "temperature"
-SOURCE_FILE = "温度要求.xlsx"
-
-
-def _clean(v: Any) -> str:
-    if v is None:
-        return ""
-    s = str(v).strip()
-    return "" if s.lower() == "nan" else s
 
 
 def parse_temperature_excel(excel_path: str) -> List[Dict[str, str]]:
-    """读取温度 Excel 并归一化字段名。"""
-    df = pd.read_excel(excel_path, dtype=str)
-    records: List[Dict[str, str]] = []
-    for _, row in df.iterrows():
-        rec = {
-            "序号": _clean(row.get("序号")),
-            "细类名称": _clean(row.get("细类名称")),
-            "中类名称": _clean(row.get("中类名称")),
-            "大类名称": _clean(row.get("大类名称")),
-            "依据": _clean(row.get("依据")),
-            "温度": _clean(row.get("温度")),
-            "温度变化": _clean(row.get("Unnamed: 6")),
-            "相对湿度": _clean(row.get("相对湿度")),
-            "备注": _clean(row.get("备注")),
-        }
-        if rec["细类名称"] or rec["温度"] or rec["相对湿度"]:
-            records.append(rec)
-    print(f"  ✓ 解析到 {len(records)} 条温度记录")
-    return records
+    entries = parse_temperature_rows(pd.read_excel(excel_path, dtype=str))
+    print(f"  ✓ 解析到 {len(entries)} 条温度记录")
+    return entries
 
 
-def build_records(
-    entries: List[Dict[str, str]],
-) -> List[Tuple[str, str, Dict[str, Any]]]:
-    """将解析后的条目转为 (business_key, text, metadata) 元组列表。"""
-    records: List[Tuple[str, str, Dict[str, Any]]] = []
-    for i, entry in enumerate(entries):
-        seq = entry.get("序号", str(i + 1))
-        instrument = entry.get("细类名称", "")
-        basis = entry.get("依据", "")
-        temp = entry.get("温度", "")
-        temp_delta = entry.get("温度变化", "")
-        humidity = entry.get("相对湿度", "")
-        category = entry.get("中类名称", "")
-        major_cat = entry.get("大类名称", "")
-        note = entry.get("备注", "")
-
-        text_parts = [
-            f"仪器名称 {instrument}",
-            f"依据 {basis}",
-            f"温度要求 {temp}",
-        ]
-        if temp_delta and temp_delta not in ("/", ""):
-            text_parts.append(f"最大温度变化范围 {temp_delta}")
-        if humidity:
-            text_parts.append(f"相对湿度要求 {humidity}")
-
-        text = "，".join(text_parts)
-
-        metadata: Dict[str, Any] = {
-            "仪器名称": instrument,
-            "依据": basis,
-            "温度要求": temp,
-            "相对湿度要求": humidity,
-            "最大温度变化范围": temp_delta if temp_delta not in ("/", "") else "",
-            "FILE_CODE": basis,
-        }
-        if category:
-            metadata["中类名称"] = category
-        if major_cat:
-            metadata["大类名称"] = major_cat
-        if note:
-            metadata["备注"] = note
-
-        business_key = f"temp_{seq}_{instrument}"
-        records.append((business_key, text, metadata))
-
+def build_records(entries: List[Dict[str, str]]) -> List[Tuple[str, str, Dict[str, Any]]]:
+    records = build_temperature_records(entries)
     print(f"  ✓ 构建 {len(records)} 条 source_records")
     return records
 

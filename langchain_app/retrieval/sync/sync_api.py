@@ -25,6 +25,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from zipfile import BadZipFile
 
 from langchain_app.retrieval.sync.change_detector import (
     ChangeSet,
@@ -489,23 +490,48 @@ def build_from_excel(
 ) -> Optional[List[Tuple[str, str, Dict[str, Any]]]]:
     """从 Excel 文件构建 source_records。"""
     try:
-        import pandas as pd
-    except ImportError:
-        logger.error("pandas is required for build_from_excel")
-        return None
-
-    try:
-        df = pd.read_excel(filepath, sheet_name=sheet_name, dtype=str)
+        records, _ = read_excel_records(filepath, sheet_name, id_column, text_column, metadata_columns=metadata_columns)
     except Exception as e:
         logger.error("Failed to read Excel %s: %s", filepath, e)
         return None
+    return records
 
-    if id_column not in df.columns:
-        logger.error("ID column '%s' not found in %s", id_column, filepath)
-        return None
-    if text_column not in df.columns:
-        logger.error("Text column '%s' not found in %s", text_column, filepath)
-        return None
+
+def read_excel_records(
+    filepath: str,
+    sheet_name: str,
+    id_column: str,
+    text_column: str,
+    *,
+    metadata_columns: Optional[List[str]] = None,
+    kb_type: str = "",
+) -> tuple[List[Tuple[str, str, Dict[str, Any]]], str]:
+    """Read a mapped sheet or the selected knowledge base's original layout."""
+    import pandas as pd
+
+    sheet = sheet_name.strip()
+    sheet_label = f"工作表“{sheet}”" if sheet else "第一张工作表"
+    try:
+        df = pd.read_excel(filepath, sheet_name=sheet or 0, dtype=str)
+    except (ValueError, OSError, ImportError, BadZipFile) as exc:
+        raise ValueError(f"无法读取 Excel 的{sheet_label}：{exc}") from exc
+
+    missing = [column for column in dict.fromkeys((id_column, text_column)) if column not in df.columns]
+    if missing:
+        if kb_type and (id_column, text_column) == ("id", "content"):
+            from langchain_app.retrieval.sync.excel_layouts import EXCEL_LAYOUTS
+
+            layout = EXCEL_LAYOUTS.get(kb_type)
+            if layout is not None:
+                missing_native = [column for column in layout.required_columns if column not in df.columns]
+                if not missing_native:
+                    records = layout.build_records(df)
+                    if len({key for key, _, _ in records}) != len(records):
+                        raise ValueError(f"{sheet_label}有重复的记录标识，请检查源表数据。")
+                    return records, layout.source_file
+                required = "、".join(layout.required_columns)
+                raise ValueError(f"{sheet_label}需要 id 和 content 列，或包含{layout.source_file}的原表列：{required}。")
+        raise ValueError(f"{sheet_label}缺少列：{'、'.join(missing)}。请检查工作表与字段映射。")
 
     if metadata_columns is None:
         metadata_columns = [c for c in df.columns if c not in (id_column, text_column)]
@@ -528,7 +554,7 @@ def build_from_excel(
                 metadata[col] = str(val).strip()
         records.append((stable_id, text, metadata))
 
-    return records
+    return records, ""
 
 
 # ── CLI ──────────────────────────────────────────────
