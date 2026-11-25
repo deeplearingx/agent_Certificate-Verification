@@ -2,10 +2,11 @@
   --ink: #1a3042;
   --muted: #526575;
   --soft: #788483;
-  --line: #dae3e9;
+  --line: #dce1e6;
   --paper: #ffffff;
-  --field: #f1f5f8;
-  --field-deep: #e9ece8;
+  --field: #f3f4f6;
+  --surface-subtle: #f7f8fa;
+  --field-deep: #e5e9ed;
   --red: #a82932;
   --red-strong: #8f1f28;
   --accent: #0e6977;
@@ -31,35 +32,35 @@ body,
   height: 68px;
   padding: 0 36px;
   gap: 64px;
-  background: #142b3e;
-  border-bottom: 1px solid #385367;
+  background: var(--paper);
+  border-bottom: 1px solid var(--line);
   box-shadow: none;
 }
 
 .brand {
-  color: #fff;
+  color: var(--ink);
   gap: 15px;
   min-width: 238px;
   text-decoration: none;
 }
 
 .brand:hover,
-.brand:focus-visible { color: #fff; }
-.brand-rule { display: block; width: 4px; height: 28px; border-radius: 2px; background: #78d6b6; }
+.brand:focus-visible { color: var(--accent-hover); }
+.brand-rule { display: block; width: 4px; height: 28px; border-radius: 2px; background: var(--accent); }
 .brand-copy { display: grid; gap: 1px; }
 .brand-copy strong { font-size: 1rem; letter-spacing: .035em; font-weight: 720; line-height: 1.25; }
-.brand-copy small { font-size: 10px; color: #c6d0cf; letter-spacing: .09em; font-weight: 500; }
+.brand-copy small { font-size: 10px; color: var(--muted); letter-spacing: .09em; font-weight: 500; }
 
 .topnav { gap: 38px; }
-.topnav a { color: #bfcac9; border-bottom-width: 3px; padding-top: 3px; font-size: .9375rem; }
-.topnav a:hover { color: #fff; }
-.topnav a.active { color: #fff; border-bottom-color: #78d6b6; }
-.topbar-caption { color: #abbab8; font-size: 11px; letter-spacing: .1em; }
+.topnav a { color: var(--muted); border-bottom-width: 2px; padding-top: 2px; font-size: .9375rem; }
+.topnav a:hover { color: var(--accent-hover); }
+.topnav a.active { color: var(--accent); border-bottom-color: var(--accent); }
+.topbar-caption { color: var(--muted); font-size: 11px; letter-spacing: .1em; }
 
 .sidebar {
   top: 68px;
   min-height: calc(100vh - 68px);
-  background: #fbfdff !important;
+  background: var(--surface-subtle) !important;
   border-right: 1px solid var(--line);
 }
 .sidebar-heading {
@@ -82,17 +83,13 @@ body,
 .page { max-width: 1580px; padding: 39px 42px 66px; }
 .page-heading { margin-bottom: 26px; align-items: end; }
 .compact-heading { min-height: 38px; margin-bottom: 16px; align-items: center; }
-.compact-heading .heading-inline { display: flex; flex: 1 1 auto; align-items: baseline; gap: 16px; min-width: 0; max-width: 100%; }
-.compact-heading .heading-inline h1 { flex: none; font-size: 1.75rem; line-height: 1.25; white-space: nowrap; }
-.compact-heading .heading-inline p { min-width: 0; margin: 0; color: var(--muted); font-size: var(--type-secondary); line-height: 1.4; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.page-heading.compact-heading h1 { font-size: 1.75rem; line-height: 1.25; }
 .page.task-upload-page, .page.records-page { padding-top: 22px; }
 .eyebrow { color: var(--red); font-size: 11px; letter-spacing: .12em; font-weight: 750; margin-bottom: 10px; }
 .page-heading h1, .detail-heading h1 { color: var(--ink); font-size: 28px; letter-spacing: -.01em; font-weight: 740; }
-.page-heading p, .detail-heading p { color: var(--muted); margin-top: 8px; font-size: 12px; }
 .panel { border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 2px 8px #142b3e05; background: var(--paper); }
-.section-title { border-bottom: 1px solid var(--line); min-height: 69px; padding: 17px 21px 15px; }
+.section-title { border-bottom: 1px solid var(--line); min-height: 54px; padding: 11px 21px; }
 .section-title h2 { color: #273538; font-size: var(--type-section); letter-spacing: .005em; }
-.section-title p { color: #5e6b68; font-size: var(--type-secondary); margin-top: 5px; }
 .section-title a { color: var(--red); }
 .ant-btn { font-size: .875rem; font-weight: 650; box-shadow: none !important; }
 .ant-btn-primary { background: var(--accent); }
@@ -175,8 +172,7 @@ body,
 .detail-meta { color: #71807d; }
 .back-link { color: var(--accent); }
 .pdf-tools { display: flex; align-items: center; gap: 8px; padding: 0; border: 0; background: none; color: #556b80; font-size: .75rem; justify-content: flex-end; white-space: nowrap; }
-.pdf-panel .section-title > div { min-width: 0; }
-.pdf-panel .section-title p { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pdf-panel .section-title { flex-wrap: wrap; gap: 8px; }
 .pdf-view { background: #e8eff4; }
 .check-panel .section-title { flex-wrap: wrap; gap: 8px; }
 .check-coverage { padding: 4px 8px; border-radius: 4px; background: var(--accent-soft); color: var(--accent); font-size: .75rem; font-weight: 650; }

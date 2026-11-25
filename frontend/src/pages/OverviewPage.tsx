@@ -24,8 +24,8 @@ const heatBands = [
   { key: 'high', label: '≥40%' },
 ] as const
 
-function PanelTitle({ title, note }: { title: string; note: string }) {
-  return <div className="section-title"><div><h2>{title}</h2><p>{note}</p></div></div>
+function PanelTitle({ title }: { title: string }) {
+  return <div className="section-title"><h2>{title}</h2></div>
 }
 
 function NoData({ text, detail }: { text: string; detail?: string }) {
@@ -45,20 +45,19 @@ function VerdictSummary({ data }: { data: Analytics }) {
     <div className="verdict-total">
       <h2 id="verdict-title">核验结论分布</h2>
       <div><strong>{formatNumber(data.total)}</strong><span>次任务</span></div>
-      <p>按任务统计，包含执行异常</p>
     </div>
     <div className="verdict-distribution">
       <div className="verdict-scale" aria-hidden="true">
         <div className="verdict-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
         <div className="verdict-track">
           {outcomeKeys.map(status => data.outcomes[status] > 0 && <span key={status}
-            style={{ flexGrow: data.outcomes[status], flexBasis: 0, background: outcomes[status].light }}
+            style={{ flexGrow: data.outcomes[status], flexBasis: 0, background: outcomes[status].color }}
           />)}
         </div>
       </div>
       <ul className="verdict-legend" aria-label="各核验结论的任务数和占比">
         {outcomeKeys.map(status => <li key={status}>
-          <span><i style={{ background: outcomes[status].light }} />{outcomes[status].label}</span>
+          <span><i style={{ background: outcomes[status].color }} />{outcomes[status].label}</span>
           <div><strong>{formatNumber(data.outcomes[status])}</strong><small>{data.total ? formatPercent(data.outcomes[status] / data.total) : '—'}</small></div>
         </li>)}
       </ul>
@@ -98,7 +97,7 @@ function AttentionQueue({ data }: { data: Analytics }) {
         <span className="attention-file"><strong title={item.certificate_no || item.filename}>{item.certificate_no || item.filename}</strong><small>{item.instrument} · {formatDate(item.created_at)}</small></span>
         <Status status={item.outcome} /><RightOutlined aria-hidden="true" />
       </Link>
-    </li>)}</ul> : <NoData text={filter ? '最近记录中没有这个结论' : '当前范围没有待关注记录'} />}
+    </li>)}</ul> : <NoData text={filter ? '最近记录中没有这个结论' : '当前范围没有需关注证书'} />}
   </div>
 }
 
@@ -183,7 +182,7 @@ export default function OverviewPage() {
 
   return <div className={'page analytics-page' + (data?.total ? ' has-data' : '')}>
     <header className="analytics-heading">
-      <div><h1>数据总览</h1><p>查看证书核验结论、问题分布与处理记录。</p></div>
+      <h1>数据总览</h1>
     </header>
     <div className="analytics-filters">
       <span className="analytics-filter-label">统计范围</span>
@@ -205,7 +204,7 @@ export default function OverviewPage() {
       {data.total > 0 ? <>
         <div className="analytics-grid analysis-triage">
           <section className="panel legend-bottom">
-            <PanelTitle title="五项核验分布" note="右侧显示需关注次数 / 检查总次数。聚焦或悬停可看各结论计数。" />
+            <PanelTitle title="分项核验统计" />
             <CheckProfile data={data} />
             {leadingIssues.length > 0 && <div className="leading-issues"><h3>最常见的主要问题</h3><ul>{leadingIssues.map(issue => <li key={issue.key}>
               <i style={{ background: outcomes[issue.status].color }} />{issue.label}<strong>{formatNumber(issue.count)} 次</strong>
@@ -213,22 +212,22 @@ export default function OverviewPage() {
             <OutcomeLegend />
           </section>
           <section className="panel">
-            <PanelTitle title="待关注记录" note="查看需复核、不通过、系统异常及待归类的近期任务。" />
+            <PanelTitle title="需关注证书" />
             <AttentionQueue data={data} />
           </section>
         </div>
         <div className="analytics-grid analysis-diagnostics">
           <section className="panel legend-bottom">
-            <PanelTitle title="仪器类别 × 核验项" note="需关注检查占已归类检查的比例。需关注包含需复核、不通过及系统异常。" />
+            <PanelTitle title="各类仪器问题率" />
             {data.matrix.length > 0 ? <Heatmap data={data} /> : <NoData text="暂无仪器与核验项分布" />}
           </section>
           <section className="panel legend-bottom">
-            <PanelTitle title="每日核验趋势" note="各颜色表示核验结论，柱形总高度表示当日任务数。" />
+            <PanelTitle title="每日核验量" />
             <TrendChart data={data} />
           </section>
         </div>
         <section className="panel analysis-duration-panel legend-bottom">
-          <PanelTitle title="测量点与任务耗时" note="每个点对应一次任务，点击可查看证书原文和核验报告。" />
+          <PanelTitle title="测量点数与耗时" />
           <DurationChart data={data} />
         </section>
       </> : <section className="panel analytics-empty-state">
@@ -237,7 +236,7 @@ export default function OverviewPage() {
       </section>}
     </>}
     <section className="panel knowledge-summary">
-      <div className="section-title"><div><h2>核验依据库</h2><p>存储和条目读取状态</p></div><Link to="/workbench/knowledge">进入知识库 <ArrowRightOutlined /></Link></div>
+      <div className="section-title"><h2>知识库状态</h2><Link to="/workbench/knowledge">进入知识库 <ArrowRightOutlined /></Link></div>
       {knowledgeLoading && <div className="knowledge-status-list"><Skeleton active paragraph={{ rows: 1 }} /></div>}
       {knowledgeError && <NoData text="依据库状态加载失败" />}
       {knowledge && !knowledgeError && (knowledge.length > 0 ? <ul className="knowledge-status-list">{knowledge.map(item => <li className="knowledge-status-row" key={item.type}>

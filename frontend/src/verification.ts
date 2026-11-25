@@ -1,12 +1,12 @@
 import type { AnalyticsOutcome } from './api'
 
 export const outcomes = {
-  PASS: { label: '通过', color: '#16755c', light: '#78d6b6' },
-  REVIEW: { label: '需复核', color: '#9a5a0b', light: '#f1bb66' },
-  FAIL: { label: '不通过', color: '#aa374b', light: '#fa96a0' },
-  ERROR: { label: '系统异常', color: '#6c51a0', light: '#c4afe9' },
-  UNKNOWN: { label: '待归类', color: '#566777', light: '#b6c6d4' },
-} satisfies Record<AnalyticsOutcome, { label: string; color: string; light: string }>
+  PASS: { label: '通过', color: '#16755c' },
+  REVIEW: { label: '需复核', color: '#9a5a0b' },
+  FAIL: { label: '不通过', color: '#aa374b' },
+  ERROR: { label: '系统异常', color: '#6c51a0' },
+  UNKNOWN: { label: '待归类', color: '#566777' },
+} satisfies Record<AnalyticsOutcome, { label: string; color: string }>
 
 export const outcomeKeys = Object.keys(outcomes) as AnalyticsOutcome[]
 

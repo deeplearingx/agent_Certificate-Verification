@@ -43,7 +43,7 @@ export default function RecordsPage() {
     })
   }
   return <div className="page records-page">
-    <div className="page-heading compact-heading"><div className="heading-inline"><h1>证书记录</h1><p>检索历史任务，打开原文与核验报告</p></div><Link to="/workbench/upload"><Button type="primary">上传证书</Button></Link></div>
+    <div className="page-heading compact-heading"><h1>证书记录</h1><Link to="/workbench/upload"><Button type="primary">上传证书</Button></Link></div>
     <section className="panel records-panel"><div className="toolbar records-toolbar"><Input allowClear prefix={<SearchOutlined />} placeholder="搜索文件名、证书编号或任务编号" value={search} onChange={event => setSearch(event.target.value)} onPressEnter={() => { setKeyword(search); setPage(1) }} onClear={() => { setKeyword(''); setPage(1) }} /><Button onClick={() => { setKeyword(search); setPage(1) }}>搜索</Button>
       <div className="records-toolbar-actions">
         {selected.length > 0 && <span className="records-selection">已选 {selected.length} 项<Button type="link" size="small" onClick={() => setSelected([])}>取消选择</Button></span>}

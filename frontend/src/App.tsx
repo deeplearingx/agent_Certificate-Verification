@@ -32,7 +32,7 @@ export default function App() {
         <Menu selectedKeys={[selected]} mode="inline" items={[
           { key: '/workbench/upload', icon: <UploadOutlined />, label: <Link to="/workbench/upload">任务上传</Link> },
           { key: '/workbench/records', icon: <FileTextOutlined />, label: <Link to="/workbench/records">证书记录</Link> },
-          { key: '/workbench/knowledge', icon: <BookOutlined />, label: <Link to="/workbench/knowledge">知识库与依据</Link> },
+          { key: '/workbench/knowledge', icon: <BookOutlined />, label: <Link to="/workbench/knowledge">知识库</Link> },
         ]} />
       </Sider>}
       <Content className="content"><Suspense fallback={<div className="page"><Skeleton active /></div>}><Routes>

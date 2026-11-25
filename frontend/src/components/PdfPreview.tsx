@@ -32,7 +32,7 @@ export default memo(function PdfPreview({ taskId, filename }: { taskId: string; 
   }, [])
 
   return <section className="panel pdf-panel">
-    <div className="section-title"><div><h2>证书原文</h2><p title={filename}>按页浏览{filename ? ` · ${filename}` : '上传的 PDF'}</p></div>
+    <div className="section-title"><h2 title={filename}>证书原文</h2>
       <div className="pdf-tools">
         <Button size="small" disabled={page <= 1} onClick={() => setPage(value => value - 1)}>上一页</Button>
         <span>第 {page} / {numPages || '—'} 页</span>

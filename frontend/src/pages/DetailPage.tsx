@@ -34,7 +34,7 @@ export default function DetailPage() {
       <div className="detail-grid">
         <PdfPreview key={id} taskId={id} filename={task.filename} />
         <section className="panel check-panel">
-          <div className="section-title"><div><h2>五项核验结果</h2><p>选择核验项，与证书原文对照。</p></div>{checks && <span className="check-coverage">已有输出 {checksWithOutput} / {verificationChecks.length} 项</span>}</div>
+          <div className="section-title"><h2>核验结果</h2>{checks && <span className="check-coverage">已有输出 {checksWithOutput} / {verificationChecks.length} 项</span>}</div>
           {checksLoading ? <div className="check-evidence"><Skeleton active paragraph={{ rows: 2 }} /></div>
             : checksError ? <div className="check-evidence"><Alert type="error" showIcon message="核验结果加载失败" description={checksError.message} /></div>
             : <Tabs className="check-evidence" key={id} items={verificationChecks.map(check => {

@@ -16,8 +16,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
     <ConfigProvider locale={zhCN} theme={{ token: {
       colorPrimary: '#0e6977', colorPrimaryHover: '#167d8b', colorPrimaryActive: '#0b5360',
-      colorText: '#1a3042', colorTextSecondary: '#526575', colorBorder: '#dae3e9',
-      colorBgLayout: '#f1f5f8', colorBgContainer: '#ffffff', borderRadius: 6,
+      colorText: '#1a3042', colorTextSecondary: '#526575', colorBorder: '#dce1e6',
+      colorBgLayout: '#f3f4f6', colorBgContainer: '#ffffff', borderRadius: 6,
       fontSize: 15,
       fontFamily: '"Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif',
     } }}>

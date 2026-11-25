@@ -46,6 +46,7 @@ export default function KnowledgePage() {
   const { data: status, error: statusError } = useQuery({ queryKey: ['knowledge-status'], queryFn: api.knowledgeStatus })
   const catalogReady = status?.every(item => Object.prototype.hasOwnProperty.call(item, 'count')) ?? false
   const selected = status?.find(item => item.type === selectedType)
+  const selectedLabel = selected?.label ?? sources.find(item => item.value === selectedType)?.label ?? '知识库'
   const busy = syncing || parsingCnas || syncingCnas
 
   function chooseSource(type: string) {
@@ -128,7 +129,7 @@ export default function KnowledgePage() {
   }
 
   return <div className="page knowledge-page">
-    <div className="page-heading knowledge-heading compact-heading"><div className="heading-inline"><h1>知识库与依据</h1><p>查看知识库状态、同步记录和检索结果</p></div></div>
+    <div className="page-heading knowledge-heading compact-heading"><h1>知识库</h1></div>
     {statusError && <Alert className="space-bottom" type="error" showIcon message={`知识库状态读取失败：${(statusError as Error).message}`} />}
     {status && !catalogReady && <Alert className="space-bottom" type="warning" showIcon message="后端尚未加载新版知识库状态接口，请重启后端后刷新页面" />}
 
@@ -138,14 +139,14 @@ export default function KnowledgePage() {
     </button> })}</div>
 
     <div className="kb-main-grid">
-      <section className="panel kb-detail-panel"><div className="section-title"><div><h2>知识库详情 · {selected?.label || sources.find(item => item.value === selectedType)?.label}</h2><p>当前版本、条目数与最近同步记录</p></div></div>
+      <section className="panel kb-detail-panel"><div className="section-title"><h2>{selectedLabel}详情</h2></div>
         <div className="kb-current"><div><span>当前版本</span><strong>{selected?.version || '未记录'}</strong></div><div><span>条目数</span><strong>{selected?.count ?? '—'}</strong></div><div><span>最近同步</span><strong>{timeLabel(selected?.updated_at || null)}</strong></div></div>
-        <div className="kb-history-heading">同步历史 <span>最近 5 次</span></div>
+        <div className="kb-history-heading">同步记录 <span>最近 5 次</span></div>
         {selected?.history?.length ? <div className="kb-history-wrap"><table className="kb-history"><thead><tr><th>同步时间</th><th>版本</th><th>变更</th><th>条目</th><th>结果</th></tr></thead><tbody>{selected.history.map((record, index) => <tr key={`${record.timestamp}-${index}`}><td>{timeLabel(record.timestamp)}</td><td>{record.kb_version || '—'}</td><td>+{record.adds} / ~{record.updates} / −{record.deletes}</td><td>{record.total}</td><td className={record.success ? 'success' : 'failure'} title={record.error_message}>{record.success ? '成功' : '失败'}</td></tr>)}</tbody></table></div> : <div className="kb-history-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无同步记录" /></div>}
         <p className="kb-detail-note">存储文件和条目数可反映数据是否存在；检索命中还需在下方进行诊断。</p>
       </section>
 
-      <section className="panel kb-update-panel"><div className="section-title"><div><h2>更新知识库</h2><p>{selectedType === 'cnas' ? '上传 CNAS PDF，解析预览后确认同步' : '上传 Excel 文件并执行增量同步'}</p></div></div>
+      <section className="panel kb-update-panel"><div className="section-title"><h2>导入数据</h2></div>
         {selectedType === 'cnas' ? <div className="kb-cnas-form">
           <div className="kb-cnas-version"><label>版本标识（可选）<Input value={version} onChange={event => setVersion(event.target.value)} placeholder="例如：2026.11" /></label></div>
           <Upload.Dragger accept=".pdf,application/pdf" maxCount={1} disabled={busy} fileList={cnasFile ? [{ uid: 'cnas-selected', name: cnasFile.name, status: 'done' }] : []} beforeUpload={selectedFile => { if (selectedFile.type !== 'application/pdf' && !selectedFile.name.toLowerCase().endsWith('.pdf')) { message.error('仅支持 PDF 文件'); return Upload.LIST_IGNORE } setCnasFile(selectedFile); setCnasParsed(null); setSyncResult(null); return false }} onRemove={() => { setCnasFile(null); setCnasParsed(null); return true }}><p className="ant-upload-drag-icon"><InboxOutlined /></p><p className="ant-upload-text">选择或拖入 CNAS PDF 文件</p><p className="ant-upload-hint">先解析并核对提取结果，再同步到能力库</p></Upload.Dragger>
@@ -171,7 +172,7 @@ export default function KnowledgePage() {
       </section>
     </div>
 
-    <section className="panel kb-diagnostic-panel"><div className="section-title"><div><h2>检索诊断预览</h2><p>在当前知识库中测试真实检索结果，命中不等于依据已核实</p></div><span className="kb-diagnostic-source">当前知识库：{selected?.label || '读取中'}</span></div>
+    <section className="panel kb-diagnostic-panel"><div className="section-title"><h2>依据检索</h2><span className="kb-diagnostic-source">当前知识库：{selectedLabel}</span></div>
       <div className="kb-search-bar"><Input value={query} onChange={event => setQuery(event.target.value)} onPressEnter={() => void search()} placeholder="输入仪器名称、校准项目或依据关键词" allowClear /><Button type="primary" icon={<SearchOutlined />} loading={searching} disabled={!selected?.usable} onClick={search}>检索依据</Button></div>
       {searchError && <Alert className="kb-search-error" type="error" showIcon message={searchError} />}
       {searchResult && <div className="kb-search-results"><div className="kb-search-result-heading">找到 {searchResult.hits.length} 条结果 · {searchResult.used_fallback ? '词法回退检索' : '向量检索'}</div>{searchResult.hits.length ? searchResult.hits.map((hit, index) => <div className="kb-search-hit" key={index}><span>{hit.source}</span><p>{hit.content}</p></div>) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未找到匹配结果" />}</div>}
