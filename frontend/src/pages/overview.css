@@ -86,9 +86,16 @@
 .analytics-page .panel { min-width: 0; }
 .analytics-page .section-title { min-height: auto; }
 .check-profile { padding: 8px 20px 14px; }
-.check-profile-row { display: grid; grid-template-columns: minmax(92px, auto) minmax(36px, 1fr) minmax(52px, auto); align-items: center; gap: 12px; padding: 9px 0; font-size: .8125rem; }
+.check-profile-row { display: grid; grid-template-columns: 6rem minmax(0, 1fr) 5rem; align-items: center; gap: 12px; padding: 9px 0; font-size: .8125rem; }
 .check-profile-row small { color: var(--muted); text-align: right; font-size: .75rem; }
 .check-profile-row small strong { color: var(--ink); }
+.check-profile-scale { align-items: start; color: var(--muted); font-size: .75rem; }
+.check-profile-ticks { position: relative; display: flex; justify-content: space-between; border-bottom: 1px solid #758695; }
+.check-profile-ticks span { position: relative; font-variant-numeric: tabular-nums; padding-bottom: 4px; }
+.check-profile-ticks span:nth-child(2) { position: absolute; left: 50%; transform: translateX(-50%); }
+.check-profile-ticks span::after { content: ''; position: absolute; left: 50%; bottom: 0; width: 1px; height: 3px; background: #758695; }
+.check-profile-ticks span:first-child::after { left: 0; }
+.check-profile-ticks span:last-child::after { left: auto; right: 0; }
 .check-profile-track { height: 8px; background: #edf2f5; border-radius: 2px; }
 .check-profile-track i { flex-basis: 0; min-width: 0; }
 .analysis-legend { display: flex; flex-wrap: wrap; gap: 6px 15px; color: var(--muted); font-size: .75rem; padding: 8px 0 1px; }
@@ -120,6 +127,7 @@
 .analysis-matrix { width: 100%; min-width: 420px; border-collapse: separate; border-spacing: 4px; }
 .analysis-matrix th { padding: 5px; text-align: left; color: var(--muted); font-size: .75rem; font-weight: 650; }
 .analysis-matrix thead th:not(:first-child) { text-align: center; }
+.analysis-matrix .matrix-empty-cell { height: 86px; color: var(--muted); text-align: center; font-size: .8125rem; }
 .matrix-cell { display: grid; justify-items: center; gap: 1px; padding: 6px 4px; border-radius: 4px; white-space: nowrap; }
 .matrix-cell strong { font-size: .875rem; }
 .matrix-cell small { font-size: .6875rem; }
@@ -131,15 +139,15 @@
 .heat-legend { padding-inline: 5px; }
 .heat-legend i { width: 9px; height: 9px; border-radius: 2px; }
 .analysis-chart { min-width: 0; overflow: hidden; padding: 10px 15px 16px; }
-.chart-fill { flex: 1 1 auto; min-height: 180px; }
+.chart-fill { position: relative; flex: 1 1 auto; min-height: 180px; }
+.chart-empty-label { position: absolute; inset: 18px 22px 48px 68px; display: grid; place-items: center; text-align: center; color: var(--muted); font-size: .8125rem; pointer-events: none; }
 .analysis-chart .analysis-legend { justify-content: center; }
 .analysis-caption { margin: 8px 0 0; color: var(--muted); text-align: center; font-size: .75rem; }
 .analysis-empty { display: grid; justify-items: center; align-content: center; gap: 6px; text-align: center; min-height: 135px; padding: 16px; color: var(--muted); font-size: .8125rem; }
 .analysis-empty .anticon { color: var(--accent); font-size: 23px; margin-bottom: 4px; }
 .analysis-empty strong { color: var(--ink); font-size: .9rem; }
 .analysis-empty p { margin: 0; }
-.analytics-empty-state { text-align: center; padding: 14px 12px 22px; }
-.analytics-empty-state a, .knowledge-summary .section-title a { color: var(--accent); font-size: .8125rem; font-weight: 650; text-decoration: none; }
+.knowledge-summary .section-title a { color: var(--accent); font-size: .8125rem; font-weight: 650; text-decoration: none; }
 .knowledge-summary .section-title { justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .knowledge-status-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 8px; margin: 0; padding: 13px; list-style: none; }
 .knowledge-status-row { display: grid; gap: 4px; padding: 11px 12px; background: #f4f7f9; border-radius: 6px; overflow-wrap: anywhere; }

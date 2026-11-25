@@ -16,6 +16,13 @@ import './overview.css'
 echarts.use([BarChart, ScatterChart, GridComponent, TooltipComponent, CanvasRenderer])
 
 const attentionOutcomes = ['REVIEW', 'FAIL', 'ERROR'] as const
+const chartAxisStyle = {
+  nameLocation: 'middle' as const,
+  nameTextStyle: { color: '#334b5d', fontSize: 12 },
+  axisLine: { show: true, lineStyle: { color: '#758695' } },
+  axisTick: { show: true, length: 4 },
+  axisLabel: { color: '#526575', hideOverlap: true },
+}
 const heatBands = [
   { key: 'missing', label: '未归类' },
   { key: 'clear', label: '0%' },
@@ -67,6 +74,11 @@ function VerdictSummary({ data }: { data: Analytics }) {
 
 function CheckProfile({ data }: { data: Analytics }) {
   return <div className="check-profile">
+    <div className="check-profile-row check-profile-scale" aria-hidden="true">
+      <span>核验项</span>
+      <div className="check-profile-ticks"><span>0%</span><span>50%</span><span>100%</span></div>
+      <small>需关注 / 总数</small>
+    </div>
     {verificationChecks.map(({ key, label }) => {
       const counts = data.check_counts[key]
       const total = outcomeKeys.reduce((sum, status) => sum + (counts?.[status] ?? 0), 0)
@@ -102,18 +114,28 @@ function AttentionQueue({ data }: { data: Analytics }) {
 }
 
 function TrendChart({ data }: { data: Analytics }) {
+  const isEmpty = data.total === 0
   return <div className="analysis-chart">
     <div className="chart-fill"><ReactEChartsCore echarts={echarts} style={{ width: '100%', height: '100%' }} notMerge option={{
       animation: false,
-      grid: { top: 14, left: 40, right: 18, bottom: 30 },
-      tooltip: { trigger: 'axis', confine: true, axisPointer: { type: 'shadow' }, valueFormatter: (value: number) => formatNumber(value) + ' 次' },
-      xAxis: { type: 'category', data: data.daily.map(item => item.date), axisTick: { show: false }, axisLabel: { formatter: (date: string) => date.slice(5), hideOverlap: true } },
-      yAxis: { type: 'value', minInterval: 1, splitNumber: 4, splitLine: { lineStyle: { color: '#e7edf1', type: 'dashed' } } },
+      grid: { top: 14, left: 68, right: 18, bottom: 48 },
+      tooltip: { show: !isEmpty, trigger: 'axis', confine: true, axisPointer: { type: 'shadow' }, valueFormatter: (value: number) => formatNumber(value) + ' 次' },
+      xAxis: {
+        ...chartAxisStyle, type: 'category', name: '提交日期', nameGap: 30,
+        data: data.daily.map(item => item.date),
+        axisTick: { ...chartAxisStyle.axisTick, alignWithLabel: true },
+        axisLabel: { ...chartAxisStyle.axisLabel, formatter: (date: string) => date.slice(5) },
+      },
+      yAxis: {
+        ...chartAxisStyle, type: 'value', name: '核验任务数（次）', nameGap: 48,
+        min: 0, max: isEmpty ? 1 : undefined, minInterval: 1, splitNumber: 4,
+        splitLine: { lineStyle: { color: '#e7edf1', type: 'dashed' } },
+      },
       series: outcomeKeys.map(status => ({
         name: outcomes[status].label, type: 'bar', stack: 'tasks', barMaxWidth: 24,
         data: data.daily.map(item => item[status]), itemStyle: { color: outcomes[status].color },
       })),
-    }} /></div>
+    }} />{isEmpty && <span className="chart-empty-label">所选日期暂无核验记录</span>}</div>
     <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
   </div>
 }
@@ -125,7 +147,8 @@ function Heatmap({ data }: { data: Analytics }) {
     <div className="matrix-scroll" tabIndex={0} aria-label="仪器类别与核验项热力图">
       <table className="analysis-matrix">
         <thead><tr><th scope="col">仪器类别</th>{verificationChecks.map(check => <th scope="col" key={check.key}>{check.short}</th>)}</tr></thead>
-        <tbody>{categories.map(category => <tr key={category}>
+        <tbody>{categories.length === 0 && <tr><td className="matrix-empty-cell" colSpan={verificationChecks.length + 1}>暂无仪器核验数据</td></tr>}
+        {categories.map(category => <tr key={category}>
           <th scope="row">{category}</th>
           {verificationChecks.map(check => {
             const item = cells.get(category + ':' + check.key)
@@ -145,23 +168,30 @@ function Heatmap({ data }: { data: Analytics }) {
 
 function DurationChart({ data }: { data: Analytics }) {
   const navigate = useNavigate()
-  if (!data.scatter.length) return <NoData text="暂无点数与耗时数据" detail="报告提供测量点统计后，才会显示对应任务。" />
+  const isEmpty = data.scatter.length === 0
   return <div className="analysis-chart">
     <div className="chart-fill"><ReactEChartsCore echarts={echarts} style={{ width: '100%', height: '100%' }} notMerge
       onEvents={{ click: (item: { data?: { taskId: string } }) => { if (item.data?.taskId) navigate('/workbench/records/' + item.data.taskId) } }}
       option={{
         animation: false,
-        grid: { top: 18, left: 58, right: 22, bottom: 40 },
-        tooltip: { confine: true, formatter: (item: { data: { value: number[]; filename: string; outcome: AnalyticsOutcome } }) =>
+        grid: { top: 18, left: 68, right: 22, bottom: 48 },
+        tooltip: { show: !isEmpty, confine: true, formatter: (item: { data: { value: number[]; filename: string; outcome: AnalyticsOutcome } }) =>
           echarts.format.encodeHTML(item.data.filename) + '<br/>结论：' + outcomes[item.data.outcome].label
           + '<br/>已识别测量点：' + item.data.value[0] + ' 个<br/>任务耗时：' + item.data.value[1] + ' 秒' },
-        xAxis: { type: 'value', name: '已识别测量点数', nameLocation: 'middle', nameGap: 26, min: 0, minInterval: 1, splitLine: { lineStyle: { color: '#e7edf1' } } },
-        yAxis: { type: 'value', name: '任务耗时（秒）', nameLocation: 'middle', nameGap: 42, min: 0, splitNumber: 4, splitLine: { lineStyle: { color: '#e7edf1' } } },
+        xAxis: {
+          ...chartAxisStyle, type: 'value', name: '已识别测量点数', nameGap: 30,
+          min: 0, max: isEmpty ? 1 : undefined, minInterval: 1, splitLine: { lineStyle: { color: '#e7edf1' } },
+        },
+        yAxis: {
+          ...chartAxisStyle, type: 'value', name: '任务耗时（秒）', nameGap: 48,
+          min: 0, max: isEmpty ? 1 : undefined, minInterval: isEmpty ? 1 : undefined,
+          splitNumber: 4, splitLine: { lineStyle: { color: '#e7edf1' } },
+        },
         series: [{ type: 'scatter', clip: false, symbolSize: 11, cursor: 'pointer',
           data: data.scatter.map(item => ({ value: [item.points, item.seconds], taskId: item.task_id, filename: item.filename, outcome: item.outcome, itemStyle: { color: outcomes[item.outcome].color, borderColor: '#fff', borderWidth: 1 } })),
         }],
-      }} /></div>
-    <p className="analysis-caption">点数来自核验报告，0 表示未提取到点位。耗时从任务提交开始计算。</p>
+      }} />{isEmpty && <span className="chart-empty-label">暂无测量点与耗时数据</span>}</div>
+    {!isEmpty && <p className="analysis-caption">点数来自核验报告，0 表示未提取到点位。耗时从任务提交开始计算。</p>}
     <div className="analysis-legend">{outcomeKeys.map(status => <Status key={status} status={status} />)}</div>
   </div>
 }
@@ -180,7 +210,7 @@ export default function OverviewPage() {
   const instruments = [...new Set([...(instrument ? [instrument] : []), ...(data?.instruments ?? [])])]
   const leadingIssues = [...(data?.portrait ?? [])].sort((a, b) => b.count - a.count).slice(0, 3)
 
-  return <div className={'page analytics-page' + (data?.total ? ' has-data' : '')}>
+  return <div className={'page analytics-page' + (data ? ' has-data' : '')}>
     <header className="analytics-heading">
       <h1>数据总览</h1>
     </header>
@@ -201,39 +231,34 @@ export default function OverviewPage() {
     {isLoading && <Skeleton active />}
     {data && <>
       <VerdictSummary data={data} />
-      {data.total > 0 ? <>
-        <div className="analytics-grid analysis-triage">
-          <section className="panel legend-bottom">
-            <PanelTitle title="分项核验统计" />
-            <CheckProfile data={data} />
-            {leadingIssues.length > 0 && <div className="leading-issues"><h3>最常见的主要问题</h3><ul>{leadingIssues.map(issue => <li key={issue.key}>
-              <i style={{ background: outcomes[issue.status].color }} />{issue.label}<strong>{formatNumber(issue.count)} 次</strong>
-            </li>)}</ul></div>}
-            <OutcomeLegend />
-          </section>
-          <section className="panel">
-            <PanelTitle title="需关注证书" />
-            <AttentionQueue data={data} />
-          </section>
-        </div>
-        <div className="analytics-grid analysis-diagnostics">
-          <section className="panel legend-bottom">
-            <PanelTitle title="各类仪器问题率" />
-            {data.matrix.length > 0 ? <Heatmap data={data} /> : <NoData text="暂无仪器与核验项分布" />}
-          </section>
-          <section className="panel legend-bottom">
-            <PanelTitle title="每日核验量" />
-            <TrendChart data={data} />
-          </section>
-        </div>
-        <section className="panel analysis-duration-panel legend-bottom">
-          <PanelTitle title="测量点数与耗时" />
-          <DurationChart data={data} />
+      <div className="analytics-grid analysis-triage">
+        <section className="panel legend-bottom">
+          <PanelTitle title="分项核验统计" />
+          <CheckProfile data={data} />
+          {leadingIssues.length > 0 && <div className="leading-issues"><h3>最常见的主要问题</h3><ul>{leadingIssues.map(issue => <li key={issue.key}>
+            <i style={{ background: outcomes[issue.status].color }} />{issue.label}<strong>{formatNumber(issue.count)} 次</strong>
+          </li>)}</ul></div>}
+          <OutcomeLegend />
         </section>
-      </> : <section className="panel analytics-empty-state">
-        <NoData text="当前范围内暂无核验数据" detail="可调整筛选范围，或上传证书开始核验。" />
-        <Link to="/workbench/records">查看证书记录 <ArrowRightOutlined /></Link>
-      </section>}
+        <section className="panel">
+          <PanelTitle title="需关注证书" />
+          <AttentionQueue data={data} />
+        </section>
+      </div>
+      <div className="analytics-grid analysis-diagnostics">
+        <section className="panel legend-bottom">
+          <PanelTitle title="各类仪器问题率" />
+          <Heatmap data={data} />
+        </section>
+        <section className="panel legend-bottom">
+          <PanelTitle title="每日核验量" />
+          <TrendChart data={data} />
+        </section>
+      </div>
+      <section className="panel analysis-duration-panel legend-bottom">
+        <PanelTitle title="测量点数与耗时" />
+        <DurationChart data={data} />
+      </section>
     </>}
     <section className="panel knowledge-summary">
       <div className="section-title"><h2>知识库状态</h2><Link to="/workbench/knowledge">进入知识库 <ArrowRightOutlined /></Link></div>
