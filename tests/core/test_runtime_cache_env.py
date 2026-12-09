@@ -156,3 +156,22 @@ def test_resolve_mineru_backend_uses_effective_windows_backend(monkeypatch):
 
     monkeypatch.setattr(runtime_cache.sys, "platform", "linux")
     assert runtime_cache.resolve_mineru_backend("hybrid-auto-engine") == "hybrid-auto-engine"
+
+
+def test_apply_default_windows_ai_cache_env_falls_back_when_default_drive_missing(tmp_path, monkeypatch):
+    from langchain_app.utils import runtime_cache
+
+    missing_root = Path(r"Z:\__nonexistent_docverify_drive__\ai_cache")
+    fallback_root = tmp_path / "proj_runtime_ai_cache"
+
+    monkeypatch.setattr(runtime_cache.sys, "platform", "win32")
+    monkeypatch.delenv("AI_CACHE_ROOT", raising=False)
+    monkeypatch.setattr(runtime_cache, "DEFAULT_WINDOWS_AI_CACHE_ROOT", missing_root)
+    monkeypatch.setattr(runtime_cache, "_project_fallback_ai_cache_root", lambda: fallback_root)
+    for env_name in ("HF_HOME", "MODELSCOPE_CACHE", "DOC_VERIFICATION_MINERU_TMP_DIR"):
+        monkeypatch.delenv(env_name, raising=False)
+
+    applied = runtime_cache.apply_default_windows_ai_cache_env()
+    assert applied == fallback_root
+    assert os.environ["HF_HOME"] == str(fallback_root / "hf")
+    assert (fallback_root / "mineru_output").is_dir()

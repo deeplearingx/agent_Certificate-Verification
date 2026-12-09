@@ -72,6 +72,35 @@ def test_resolve_range_probe_value_paths():
     ) == "9 ms"
 
 
+def test_consistency_range_uses_deviation_when_measurement_is_frequency_label():
+    for target, unit in (("cnr_consistency", "dB"), ("position_consistency", "m")):
+        for label in ("BDS-B1", "GALILEO-L5"):
+            param = {"__parameter_contract": {
+                "semantic_target": target,
+                "condition_value": label,
+                "measure_value": label,
+                "error_value": f"0.5 {unit}",
+            }}
+            assert _resolve_range_probe_value(
+                _kb(target=target), label, f"0.5 {unit}", param=param
+            ) == f"0.5 {unit}"
+
+        param["__parameter_contract"]["error_value"] = ""
+        assert _resolve_range_probe_value(_kb(target=target), label, "", param=param) == ""
+
+
+def test_relative_frequency_range_does_not_fall_back_to_frequency_when_metric_missing():
+    kb = _kb(
+        target="reference_oscillator", subtype="relative_frequency_deviation",
+        source={"measure_range_text": "相对频率偏差：±(1×10^-5～1×10^-10)"},
+    )
+    param = {"__parameter_contract": {
+        "semantic_subtype": "relative_frequency_deviation", "condition_value": "10 MHz",
+        "measure_value": "10 MHz", "error_value": "",
+    }}
+    assert _resolve_range_probe_value(kb, "10 MHz", "", param=param) == ""
+
+
 def test_oscilloscope_condition_axis_is_range_only_and_u_uses_standard_value():
     """GJB 7691 range uses V/div; Urel/formula U uses the measured standard value."""
 

@@ -18,6 +18,26 @@ from langchain_app.retrieval.cnas import CnasRetrievalService, _criterion_file_c
 from langchain_app.retrieval.types import DiagnosticCode, RetrievalResponse
 
 
+def test_criterion_search_passes_shared_embedder(monkeypatch):
+    from langchain_app.retrieval import cnas
+
+    embedder = object()
+    calls = []
+
+    class Service:
+        def search_calibration_data(self, query, k, filter_condition):
+            calls.append((query, k, filter_condition))
+            return "result"
+
+    def factory(config, embedding_function=None):
+        assert embedding_function is embedder
+        return Service()
+
+    monkeypatch.setattr(cnas, "create_cnas_retrieval_service", factory)
+    assert cnas.search_calibration_by_criterion("JJG 840-2015", object(), k=1, embedding_function=embedder) == "result"
+    assert calls == [("JJG 840-2015", 1, {"file_code": "JJG840"})]
+
+
 class _FakeDb:
     """模拟 VectorDatabase，不依赖真实 Chroma。"""
 

@@ -1815,9 +1815,30 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
         if _contains_any(power_context, ["power linearity", "功率线性度"]):
             result_quantity = "power_error"
             semantic_subtype = "power_linearity"
+        elif _contains_any(power_context, ["power_stability", "power stability", "stability of power", "功率稳定度"]):
+            result_quantity = "power_value"
+            semantic_subtype = "power_stability"
+        elif _contains_any(power_context, ["signal level control", "levecon", "信号电平控制"]):
+            result_quantity = "power_value"
+            semantic_subtype = "power_level_control"
+        elif measured_lower in {"gain", "增益"} or (
+            _contains_any(power_context, ["gain", "增益"])
+            and not _contains_any(power_context, ["power_range", "功率范围", "maximum output power", "最大输出功率"])
+        ):
+            result_quantity = "power_value"
+            semantic_subtype = "power_gain"
+        elif _contains_any(power_context, ["maximum output power", "maximum_output_power", "最大输出功率"]):
+            result_quantity = "power_value"
+            semantic_subtype = "power_range"
         elif _contains_any(power_context, ["power deviation", "功率偏差", "偏差", "deviation", "accuracy", "准确度", "误差"]):
             result_quantity = "power_error"
             semantic_subtype = "power_error"
+        elif _contains_any(
+            measured_lower,
+            ["输出幅度", "脉冲幅度", "output amplitude", "pulse amplitude", "voltage amplitude"],
+        ) and not _contains_any(power_context, ["dbm", "功率范围", "power range"]):
+            result_quantity = "power_value"
+            semantic_subtype = "voltage_amplitude"
         elif _contains_any(
             power_context,
             ["range", "范围", "power range", "功率范围", "power level", "功率电平", "level", "电平"],
@@ -2082,6 +2103,17 @@ def infer_kb_capability(entry: Dict[str, Any]) -> KbCapability:
             primary_quantity="input_sensitivity",
             result_quantity="input_threshold",
             condition_axis="period_band",
+            uncertainty_kind=infer_uncertainty_kind(u_text),
+            source=entry,
+        )
+
+    if measured_lower in KB_MEASURED_RULES["input_sensitivity"]:
+        return KbCapability(
+            measured=measured,
+            capability_target="input_sensitivity",
+            primary_quantity="input_sensitivity",
+            result_quantity="input_threshold",
+            condition_axis="frequency_band" if _extract_frequency_band_hz(entry) else None,
             uncertainty_kind=infer_uncertainty_kind(u_text),
             source=entry,
         )

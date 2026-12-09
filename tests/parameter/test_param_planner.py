@@ -19,6 +19,7 @@ from langchain_app.checks.parameter.llm_assist.planner import (
     _build_planner_slot_output_model,
     _coerce_planner_slot_decision,
     assess_replay_improvement,
+    build_candidate_summaries,
     live_mode_allows_takeover,
     request_semantic_auditor_decision,
     validate_semantic_auditor_decision,
@@ -28,6 +29,8 @@ from langchain_app.checks.parameter.llm_assist.planner import (
 )
 from langchain_app.checks.parameter.knowledge.semantic import infer_kb_capability
 from langchain_app.checks.parameter.knowledge.semantic import SelectionAudit, SelectionResult, select_basis_with_audit
+from langchain_app.checks.parameter.reporting.batch import run_agentic_batch
+from langchain_app.checks.parameter.reporting import batch as batch_module
 from langchain_app.core.llm_client import LLMInvocationError, describe_llm_exception
 from langchain_app.utils import AppConfig
 
@@ -382,6 +385,14 @@ def test_validate_planner_decision_accepts_cert_u_binding():
         "reference_value": "标称值 (Nominal)",
         "cert_u": "U (k=2)",
     }
+
+
+def test_unapplied_planner_bindings_identifies_changed_and_missing_values():
+    changed = planner_runtime._unapplied_planner_bindings(
+        {"measure_value": "10 V", "error_value": "0 V", "cert_u": "0.1 V"},
+        {"measure_value": "10 V", "error_value": "1 V"},
+    )
+    assert changed == {"error_value": "0 V", "cert_u": "0.1 V"}
 
 
 def test_apply_planner_field_bindings_skips_empty_optional_binding():
@@ -845,8 +856,16 @@ def test_planner_slot_context_and_coercion_work_without_global_dictionary():
         {"slot": 2, "header": "U (k=2)", "value": "0.08 dB"},
     ]
     assert slot_context["candidate_slots"] == [
-        {"slot": 1, "candidate_id": "known-id", "measured": "频率", "capability_target": "frequency_accuracy"},
-        {"slot": 2, "candidate_id": "backup-id", "measured": "频率", "capability_target": "frequency_accuracy"},
+        {
+            "slot": 1, "candidate_id": "known-id", "measured": "频率",
+            "capability_target": "frequency_accuracy", "semantic_subtype": "",
+            "result_quantity": "", "condition_axis": "", "condition_evidence": "",
+        },
+        {
+            "slot": 2, "candidate_id": "backup-id", "measured": "频率",
+            "capability_target": "frequency_accuracy", "semantic_subtype": "",
+            "result_quantity": "", "condition_axis": "", "condition_evidence": "",
+        },
     ]
 
     output_model = _build_planner_slot_output_model(
@@ -893,6 +912,37 @@ def test_planner_slot_context_and_coercion_work_without_global_dictionary():
             confidence=0.9,
             reason="invalid candidate slot",
         )
+
+
+def test_candidate_summaries_include_basis_and_specific_condition_evidence():
+    candidate = SimpleNamespace(
+        candidate_id="gnss-replay-level",
+        measured="GNSS 回放功率电平",
+        basis_code="JJF 1471-2014",
+        capability_target="power_accuracy",
+        semantic_subtype="replay_power_level",
+        unit_family="voltage_power",
+        result_quantity="power_value",
+        condition_axis="frequency_band",
+        source={
+            "frequency_hz": 1575420000,
+            "channel": "L1 C/A",
+            "sampling_time": "1 ms",
+            "source_title": "GNSS 信号输出校准",
+            "source_page": 12,
+            "measure_range_text": "-130 dBm 至 -80 dBm",
+            "u_text": "0.4 dB",
+        },
+    )
+    result = SimpleNamespace(ranked_candidates=[candidate], basis_candidates=[])
+
+    summary = build_candidate_summaries(result)[0]
+
+    assert summary["basis_code"] == "JJF 1471-2014"
+    assert summary["source_page"] == "12"
+    assert summary["source_title"] == "GNSS 信号输出校准"
+    assert "frequency=1575420000" in summary["condition_evidence"]
+    assert "sampling_time=1 ms" in summary["condition_evidence"]
 
 
 def test_describe_llm_exception_classifies_structured_parse():
@@ -1281,6 +1331,99 @@ def test_live_mode_prefers_carrier_frequency_candidate_over_timebase(tmp_path):
     assert trace["summary"]["planner_takeover_basis"] == "nominated_replay"
     assert trace["final"]["selection_source"] == "formal_replay"
     assert execution.selected_candidate is not None
+
+
+def test_live_planner_applies_validated_error_binding_to_effective_fields(tmp_path):
+    cfg = build_config(tmp_path, parameter_planner_mode="live")
+    criterion = "JJF 1471-2014"
+    param = _load_fixture_param("rf_cw_frequency")
+    param["Frequency Error (signed)"] = "-40 Hz"
+    kb_items = [
+        {"file_code": criterion, "measured": "时基准确度", "measure_range_text": "10MHz",
+         "uncertainty": {"type": "UREL", "value_display": "Urel=1×10⁻⁹"}},
+        {"file_code": criterion, "measured": "载波频率偏差", "measure_range_text": "（0～100）Hz",
+         "uncertainty": {"type": "U", "value_display": "U=4.8Hz"}},
+    ]
+    llm = FakePlannerLLM({
+        "action": "suggest", "semantic_target": "frequency_accuracy",
+        "candidate_slots": [1, 2], "field_bindings": {"error_value": "Frequency Error (signed)"},
+        "confidence": 0.94, "reason": "carrier frequency deviation",
+    })
+    execution = _run_planner_case(cfg=cfg, llm_client=llm, llm_client_error=None,
+                                  param=param, kb_items=kb_items, criterion=criterion)
+    assert execution.trace["assessment"]["recommended_takeover"] is True
+    assert execution.trace["live"]["allowed"] is True
+    assert execution.trace["final"]["selection_source"] == "formal_replay"
+    assert execution.effective_param is not param
+    assert parameter_module._extract_param_error_value(execution.effective_param) == "-40 Hz"
+    assert parameter_module._extract_param_error_value(param) == "-41.73 Hz"
+    assert execution.trace["applied_field_bindings"]["error_value"] == {
+        "source_header": "Frequency Error (signed)",
+        "source_value": "-40 Hz",
+        "previous_value": "-41.73 Hz",
+    }
+
+
+def test_live_planner_binding_is_used_by_final_deterministic_evaluation(tmp_path, monkeypatch):
+    cfg = build_config(tmp_path, parameter_planner_mode="live")
+    criterion = "JJF 1471-2014"
+    param = _load_fixture_param("rf_cw_frequency")
+    param["Frequency Error (signed)"] = "-40 Hz"
+    kb_items = [
+        {
+            "file_code": criterion,
+            "measured": "ʱ����ȷ��",
+            "measure_range_text": "10MHz",
+            "uncertainty": {"type": "UREL", "value_display": "Urel=1×10⁻⁹"},
+        },
+        {
+            "file_code": criterion,
+            "measured": "����Ƶ��ƫ��",
+            "measure_range_text": "（0～40）Hz",
+            "uncertainty": {"type": "U", "value_display": "U=4.8Hz"},
+        },
+    ]
+    llm = FakePlannerLLM({
+        "action": "suggest",
+        "semantic_target": "frequency_accuracy",
+        "candidate_slots": [1, 2],
+        "field_bindings": {"error_value": "Frequency Error (signed)"},
+        "confidence": 0.94,
+        "reason": "carrier frequency deviation",
+    })
+
+    kb_items[0]["measured"] = "\u65f6\u57fa\u51c6\u786e\u5ea6"
+    kb_items[1]["measured"] = "\u8f7d\u6ce2\u9891\u7387\u504f\u5dee"
+    candidates = _same_basis_candidates(kb_items, criterion)
+    monkeypatch.setattr(
+        batch_module,
+        "select_basis_with_audit",
+        lambda **kwargs: _make_selection_result(
+            rationale="unknown semantic",
+            semantic_target="unknown",
+            basis_candidates=candidates,
+            ranked_candidates=candidates,
+        ),
+    )
+    result = run_agentic_batch(
+        llm_client=llm,
+        llm_client_error=None,
+        batch_params=[param],
+        kb_items=kb_items,
+        instrument="GNSS信号模拟器",
+        criterion=criterion,
+        cfg=cfg,
+        batch_index=1,
+        semantic_auditor_budget=parameter_module.LLMAuditorBudget(max_calls=0),
+    )
+
+    assert len(result.rows) == 1
+    row = result.rows[0]
+    assert row.raw_row["证书误差"] == "-40 Hz", result.planner_traces
+    assert row.raw_row["planner_field_bindings"]["error_value"]["source_header"] == "Frequency Error (signed)"
+    assert "字段绑定复算" in row.reason
+    assert param["__normalized_fields"]["error_value"] == "-41.73 Hz"
+    assert row.evaluation_record.range_result["status"] == "PASS", row.evaluation_record.range_result
 
 
 def test_live_mode_stabilizes_power_resolution_candidate(tmp_path):

@@ -96,6 +96,55 @@ def _patch_services(monkeypatch, cnas_resp=None, addr_resp=None):
     )
 
 
+def test_retrieval_services_reuse_supplied_embedder(monkeypatch):
+    embedder = object()
+    seen = []
+    response = RetrievalResponse(query="test", hits=[], diagnostic=Diagnostic(
+        code=DiagnosticCode.DB_MISSING, message="unavailable"))
+
+    def cnas_factory(cfg, embedding_function=None):
+        seen.append(embedding_function)
+        return _StubCnasService(response)
+
+    def address_factory(cfg, embedding_function=None):
+        seen.append(embedding_function)
+        return _StubAddressService()
+
+    monkeypatch.setattr(location_module, "create_cnas_retrieval_service", cnas_factory)
+    monkeypatch.setattr(location_module, "create_address_retrieval_service", address_factory)
+    location_module.search_instruments_by_basis_code(object(), "JJG 1234-2020", embedding_function=embedder)
+    location_module.search_address_in_db(object(), "深圳市科技园南区", embedding_function=embedder)
+    assert seen == [embedder, embedder]
+
+
+def test_unknown_cnas_mark_cannot_produce_location_pass(tmp_path, monkeypatch):
+    json_path = _make_json(tmp_path, {
+        "仪器名称": "测试仪器", "校准依据": ["JJG 1234-2020"],
+        "校准地点": "深圳市科技园南区某工厂实验室",
+    })
+    resp = RetrievalResponse(query="test", hits=[], diagnostic=Diagnostic(
+        code=DiagnosticCode.NO_SAME_BASIS, message="未找到同依据记录"))
+    unmatched_addr = RetrievalResponse(
+        query="深圳市科技园南区某工厂实验室",
+        hits=[],
+        diagnostic=Diagnostic(code=DiagnosticCode.LOW_SIMILARITY),
+    )
+    _patch_services(monkeypatch, cnas_resp=resp, addr_resp=unmatched_addr)
+    report = location_module.check_location(json_path)
+    assert "未知" in report
+    assert "判定: **REVIEW**" in report
+
+    # Laboratory address matched in authorized address DB still PASSes without needing `*`.
+    lab_path = _make_json(tmp_path, {
+        "仪器名称": "测试仪器", "校准依据": ["JJG 1234-2020"],
+        "校准地点": "深圳市科技园南区计量楼",
+    })
+    _patch_services(monkeypatch, cnas_resp=resp)
+    lab_report = location_module.check_location(lab_path)
+    assert "未知" in lab_report
+    assert "判定: **PASS**" in lab_report
+
+
 # ── CNAS 系统异常 ────────────────────────────────────────
 
 def test_location_cnas_system_error_shows_warning(tmp_path, monkeypatch):

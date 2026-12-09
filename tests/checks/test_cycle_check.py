@@ -24,6 +24,7 @@ from langchain_app.retrieval.types import (
     RetrievalResponse,
     response_from_documents,
 )
+from langchain_app.utils.config import get_app_config
 
 
 class _StubCycleService:
@@ -143,7 +144,7 @@ def test_cycle_deterministic_mismatch(tmp_path, monkeypatch):
 # ── 政策兜底 ────────────────────────────────────────────
 
 def test_cycle_policy_fallback_with_default(tmp_path, monkeypatch):
-    """知识库无匹配 → 使用默认值，标记政策兜底和 REVIEW。"""
+    """知识库无匹配 → 默认周期兜底；满足 ≤12个月 即 PASS，并支持 review 模式。"""
     json_path = _make_json(tmp_path, {
         "仪器名称": "未知仪器",
         "接收日期": "2024-01-01",
@@ -161,7 +162,13 @@ def test_cycle_policy_fallback_with_default(tmp_path, monkeypatch):
 
     report = cycle_module.check_cycle_reasonableness(json_path)
     assert "政策兜底" in report
-    assert "REVIEW" in report
+    assert "| PASS |" in report
+    assert "REVIEW" not in report
+
+    review_cfg = get_app_config().with_overrides(default_fallback_policy="review")
+    review_report = cycle_module.check_cycle_reasonableness(json_path, cfg=review_cfg)
+    assert "政策兜底" in review_report
+    assert "REVIEW" in review_report
 
 
 def test_cycle_default_mismatch_cannot_fail_without_matched_reference(tmp_path, monkeypatch):
@@ -171,8 +178,8 @@ def test_cycle_default_mismatch_cannot_fail_without_matched_reference(tmp_path, 
     })
     monkeypatch.setattr(cycle_module, "create_cycle_retrieval_service", lambda cfg: _StubCycleService())
     report = cycle_module.check_cycle_reasonableness(json_path)
-    assert "政策兜底" in report and "REVIEW" in report
-    assert "| FAIL |" not in report and "| PASS |" not in report
+    assert "政策兜底" in report and "| PASS |" in report
+    assert "| FAIL |" not in report
 
 
 def test_cycle_missing_period_and_reference_cannot_be_invented_by_llm(tmp_path, monkeypatch):
@@ -181,9 +188,16 @@ def test_cycle_missing_period_and_reference_cannot_be_invented_by_llm(tmp_path, 
     })
     monkeypatch.setattr(cycle_module, "create_cycle_retrieval_service", lambda cfg: _StubCycleService())
     monkeypatch.setattr(cycle_module, "verify_cycle_with_llm",
-                        lambda *args: pytest.fail("No reference must remain REVIEW"))
+                        lambda *args: pytest.fail("No reference must use deterministic default"))
     report = cycle_module.check_cycle_reasonableness(json_path)
-    assert "政策兜底" in report and "需人工复核" in report
+    assert "政策兜底" in report and "| PASS |" in report
+
+    over_path = _make_json(tmp_path, {
+        "仪器名称": "未知仪器", "建议校准周期": "24个月",
+        "校准依据": ["JJF 1957-2021"], "委托单位": "普通客户",
+    })
+    over_report = cycle_module.check_cycle_reasonableness(over_path)
+    assert "政策兜底" in over_report and "| FAIL |" in over_report
 
 
 def test_cycle_uses_instrument_name_stored_as_document_text(tmp_path, monkeypatch):

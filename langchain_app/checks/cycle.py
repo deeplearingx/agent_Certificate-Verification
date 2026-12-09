@@ -234,6 +234,35 @@ def _render_cycle_deterministic_table(results: List[Dict[str, Any]]) -> str:
     return header + "\n".join(rows)
 
 
+def _evaluate_cycle_against_default(report_cycle: str, default_cycle: str) -> Dict[str, Any]:
+    """Evaluate certificate calibration cycle against the default fallback policy."""
+    raw = str(report_cycle or "").strip()
+    header = "| 证书周期 | 知识库建议 | 来源 | 判定 | 说明 |\n| --- | --- | --- | --- | --- |\n"
+    no_expiry_markers = {"", "/", "-", "—", "无", "无有效期", "不适用", "n/a", "na", "none"}
+    if raw.lower() in no_expiry_markers or "无有效期" in raw:
+        status = "PASS"
+        reason = f"证书未指定有效期/无有效期，符合默认规则（≤{default_cycle}或无有效期）"
+        row = f"| {raw or '无有效期'} | ≤{default_cycle}或无有效期 | 默认标准(兜底) | PASS | {reason} |"
+        return {"status": status, "reason": reason, "table": header + row}
+
+    cert_m = _extract_period_months(raw)
+    default_m = _extract_period_months(default_cycle)
+    if cert_m is not None and default_m is not None:
+        if cert_m <= default_m + 0.01:
+            status = "PASS"
+            reason = f"证书周期({raw}={cert_m:g}个月) 满足默认标准(≤{default_cycle}={default_m:g}个月)"
+        else:
+            status = "FAIL"
+            reason = f"证书周期({raw}={cert_m:g}个月) 超过默认标准({default_cycle}={default_m:g}个月)且无规程依据支持"
+        row = f"| {raw} | ≤{default_cycle}({default_m:g}个月) | 默认标准(兜底) | {status} | {reason} |"
+        return {"status": status, "reason": reason, "table": header + row}
+
+    status = "REVIEW"
+    reason = f"证书周期({raw})无法与默认标准({default_cycle})确定性比对，需人工复核"
+    row = f"| {raw} | ≤{default_cycle} | 默认标准(兜底) | REVIEW | {reason} |"
+    return {"status": status, "reason": reason, "table": header + row}
+
+
 # ========== 日期校准逻辑 ==========
 
 def check_date_logic(receive_date_str: str, calibrate_date_str: str):
@@ -607,17 +636,32 @@ def check_cycle_reasonableness(
                 "_retrieval_collection", "_retrieval_db_dir",
             ) if result.get(k)}
 
-            # 无正式依据时只展示默认值对比；不让模型补造适用周期。
-            comparison = _compare_cycle_periods(report_cycle, default_cycle, "默认标准(兜底)")
-            result = {
-                "find": 1, "policy_fallback": True, "deterministic": True,
-                "reason": "未匹配到适用的知识库周期记录；默认周期仅供参考，需人工复核。",
-                "table": _render_cycle_deterministic_table([comparison]) if comparison else "",
-            }
-            # 默认周期不是该仪器的正式依据；即便数值不同也只能待复核。
-            result["table"] = re.sub(
-                r"\|\s*(?:PASS|FAIL)\s*\|", "| REVIEW |", result.get("table", ""),
-            )
+            fallback_policy = getattr(cfg, "default_fallback_policy", "pass")
+            if fallback_policy == "pass":
+                eval_res = _evaluate_cycle_against_default(report_cycle, default_cycle)
+                result = {
+                    "find": 1,
+                    "policy_fallback": True,
+                    "deterministic": True,
+                    "fallback_status": eval_res["status"],
+                    "reason": eval_res["reason"],
+                    "table": eval_res["table"],
+                }
+            else:
+                # 无正式依据时只展示默认值对比；不让模型补造适用周期。
+                comparison = _compare_cycle_periods(report_cycle, default_cycle, "默认标准(兜底)")
+                result = {
+                    "find": 1,
+                    "policy_fallback": True,
+                    "deterministic": True,
+                    "fallback_status": "REVIEW",
+                    "reason": "未匹配到适用的知识库周期记录；默认周期仅供参考，需人工复核。",
+                    "table": _render_cycle_deterministic_table([comparison]) if comparison else "",
+                }
+                # 默认周期不是该仪器的正式依据；即便数值不同也只能待复核。
+                result["table"] = re.sub(
+                    r"\|\s*(?:PASS|FAIL)\s*\|", "| REVIEW |", result.get("table", ""),
+                )
 
             # 恢复前置检索异常信息
             for k, v in _prev_errors.items():
@@ -712,14 +756,21 @@ def check_cycle_reasonableness(
             is_deterministic = r.get("deterministic", False)
 
             result_method = "确定性比较" if is_deterministic else "LLM辅助判断"
-            status_tag = f" **[REVIEW / 政策兜底]**" if is_fallback else ""
+            fb_status = r.get("fallback_status", "REVIEW")
+            status_tag = f" **[{fb_status} / 政策兜底]**" if is_fallback else ""
             method_tag = f" **[{result_method}]**"
 
             report.add_section(f"### [完成] 核验项 {i}{status_tag}{method_tag}\n")
             report.add_section(f"> **分析说明：** {reason}\n")
             if is_fallback:
-                report.add_section("> ⚠️ **注意：** 当前使用的为默认政策兜底值，"
-                                   "非知识库精确匹配，建议人工复核确认。\n")
+                if fb_status == "PASS":
+                    report.add_section(
+                        f"> ℹ️ **说明：** 当前使用的为默认政策兜底标准（≤{cfg.default_cycle}或无有效期），证书周期满足默认条件。\n"
+                    )
+                else:
+                    report.add_section(
+                        "> ⚠️ **注意：** 当前使用的为默认政策兜底值，非知识库精确匹配，请核查或人工复核。\n"
+                    )
             if table:
                 report.add_section("\n" + table + "\n")
             else:

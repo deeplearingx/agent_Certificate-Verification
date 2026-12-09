@@ -143,6 +143,8 @@ def _summarize_range_check(result: Dict[str, Any]) -> str:
     lowered = reason.lower()
     if not status:
         return ""
+    if payload.get("comparison_mode") == "capability_date":
+        return reason
     if _coerce_text(payload.get("calc_type")) == "capability_coverage":
         return "KB能力范围已覆盖（未将能力范围当作证书允差）"
     if _coerce_text(payload.get("calc_type")) == "capability_coverage_gap":
@@ -182,6 +184,9 @@ def _summarize_range_check(result: Dict[str, Any]) -> str:
     if compared_value and compared_target:
         target_label = "允许区间" if compared_target.startswith("[") else "要求"
         return f"{prefix}（对比值: {compared_value}；{target_label}: {compared_target}）"
+    if status == "REVIEW" and reason and reason != prefix:
+        short_reason = reason if len(reason) <= 120 else reason[:117] + "..."
+        return f"{prefix}（{short_reason}）"
     return prefix
 
 
@@ -226,6 +231,9 @@ def _summarize_uncertainty_check(result: Dict[str, Any]) -> str:
     reason = _coerce_text(payload.get("reason")).lower()
     if not status:
         return ""
+    if payload.get("comparison_mode") == "capability_date":
+        # The identical date limitation is already displayed by the range check.
+        return ""
     if "绝对百分点" in _coerce_text(payload.get("reason")) and "相对不确定度" in _coerce_text(payload.get("reason")):
         return "占空比 U 的绝对百分点与 KB 相对不确定度未直接比较，需确认换算策略"
     if _coerce_text(payload.get("comparison_mode")) == "sampling_time_kb_gap":
@@ -245,6 +253,11 @@ def _summarize_uncertainty_check(result: Dict[str, Any]) -> str:
     }.get(status, "")
     if cert_display and kb_display:
         return f"{prefix}（证书U: {cert_display}；要求: {kb_display}）"
+    if status == "REVIEW" and payload.get("reason"):
+        raw_reason = _coerce_text(payload.get("reason"))
+        if raw_reason and raw_reason != prefix:
+            short_reason = raw_reason if len(raw_reason) <= 120 else raw_reason[:117] + "..."
+            return f"{prefix}（{short_reason}）"
     return prefix
 
 
@@ -354,6 +367,20 @@ def _classify_review_reason(reason: str) -> str:
         )
     ):
         return "kb_coverage_gap"
+    if any(
+        token in text
+        for token in (
+            "table_source_unconfirmed",
+            "table_cell_",
+            "table_text_layer_unavailable",
+            "表格来源",
+            "表格警告",
+            "解析警告",
+            "局部表格来源",
+            "pymupdf 文本降级解析",
+        )
+    ):
+        return "source_field_gap"
     if "missing required fields" in text:
         return "source_field_gap"
     if "source anomaly" in text or "parser/source anomaly" in text:
@@ -526,7 +553,10 @@ def _summarize_structured_rows(rows: List[ParamCheckRow]) -> Dict[str, int]:
                 or "trigger sensitivity" in _coerce_text(row.param_name).lower()
             )
             if (
-                "按输入灵敏度特殊规则" in note
+                bool(row.raw_row.get("policy_pass"))
+                or "按非CNAS认可范围规则跳过KB判定" in note
+                or "非CNAS认可范围，按业务规则跳过KB范围判定" in note
+                or "按输入灵敏度特殊规则" in note
                 or "输入灵敏度类参数仅检查文本是否存在乱码" in note
                 or policy_target
             ):

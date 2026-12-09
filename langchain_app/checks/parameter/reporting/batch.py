@@ -163,11 +163,159 @@ def _row_uses_standard_parameter_layout(param: Dict[str, Any]) -> bool:
     return _is_structured_flat_reference_oscillator_param(param)
 
 
+def _source_semantic_family(value: Any) -> str:
+    text = _coerce_text(value, "").lower()
+    compact = re.sub(r"[\s()（）_\-]+", "", text)
+    if any(token in compact for token in ("功率线性度", "powerlinearity", "linearityofpower")):
+        return "power_linearity"
+    if any(token in compact for token in ("功率电平", "回放功率", "powerlevel", "playbackpower")):
+        return "power_level"
+    families = (
+        ("frequency", ("频率", "frequency", "freq")),
+        ("amplitude", ("幅度", "amplitude")),
+        ("period", ("周期", "时间间隔", "period", "time interval")),
+        ("phase_noise", ("相位噪声", "phase noise")),
+        ("voltage", ("电压", "voltage")),
+        ("current", ("电流", "current")),
+        ("impedance", ("阻抗", "impedance")),
+        ("sensitivity", ("灵敏度", "sensitivity")),
+    )
+    matches = [name for name, tokens in families if any(token in compact for token in tokens)]
+    return matches[0] if len(matches) == 1 else ""
+
+
+def _warning_scope(warning: Dict[str, Any]) -> str:
+    page = warning.get("page")
+    table = warning.get("table")
+    if isinstance(page, int) and isinstance(table, int):
+        return "table"
+    if isinstance(page, int):
+        return "page"
+    section = warning.get("section")
+    return "section" if _source_semantic_family(section) else ""
+
+
+def _warning_param_relation(warning: Dict[str, Any], param: Dict[str, Any]) -> Optional[bool]:
+    """Return True/False when scoped evidence resolves a row, else None."""
+    parser_meta = _get_parser_meta(param)
+    row_page = parser_meta.get("source_page")
+    row_table = parser_meta.get("source_table")
+    warn_page = warning.get("page")
+    warn_table = warning.get("table")
+
+    if isinstance(warn_page, int) and isinstance(warn_table, int):
+        if isinstance(row_page, int) and isinstance(row_table, int):
+            if row_page != warn_page or row_table != warn_table:
+                return False
+            if warning.get("__verified_raw_row_scope"):
+                raw_row = parser_meta.get("source_table_raw_row")
+                return raw_row == warning.get("row") if isinstance(raw_row, int) else None
+            return True
+        if isinstance(row_page, int) and row_page != warn_page:
+            return False
+    elif isinstance(warn_page, int) and isinstance(row_page, int):
+        if row_page != warn_page:
+            return False
+        if warn_table is None:
+            return True
+
+    warning_family = _source_semantic_family(warning.get("section"))
+    if warning_family:
+        row_text = " ".join(
+            _coerce_text(param.get(key), "")
+            for key in ("param_name", "项目名称", "测量值")
+        )
+        row_family = _source_semantic_family(row_text)
+        if row_family:
+            return warning_family == row_family
+    return None
+
+
+def _format_table_warning(warning: Dict[str, Any], *, scope: Optional[str] = None) -> str:
+    page = warning.get("page")
+    table = warning.get("table")
+    section = _coerce_text(warning.get("section"), "")
+    code = _coerce_text(warning.get("warning_code"), "TABLE_SOURCE_UNCONFIRMED")
+    reason = _coerce_text(warning.get("reason"), "")
+    parts = []
+    if isinstance(page, int):
+        parts.append(f"第{page}页")
+    if isinstance(table, int):
+        parts.append(f"表{table + 1}")
+    if scope == "row" and isinstance(warning.get("row"), int):
+        parts.append(f"原表第{warning['row'] + 1}行")
+    if section:
+        parts.append(section)
+    parts.append(f"原因码 {code}")
+    if scope:
+        parts.append(f"影响范围 {scope}")
+    if reason:
+        parts.append(f"解析说明 {reason}")
+    location = " / ".join(
+        part for part in (f"PDF 第{page}页" if isinstance(page, int) else "", f"表{table + 1}" if isinstance(table, int) else "", f"原表第{warning['row'] + 1}行" if scope == "row" and isinstance(warning.get("row"), int) else "", section)
+        if part
+    )
+    if location:
+        parts.append(f"原文位置 {location}")
+    return "；".join(parts)
+
+
+def _uncertainty_review_reason_code(result: Dict[str, Any]) -> str:
+    """Give uncertainty-only REVIEW rows a stable, traceable cause code."""
+    explicit = _coerce_text(result.get("reason_code"))
+    if explicit:
+        return explicit
+    mode = _coerce_text(result.get("comparison_mode")).lower()
+    return {
+        "rounding_ambiguity": "UNCERTAINTY_ROUNDING_AMBIGUITY",
+        "sampling_time_kb_gap": "CMC_SAMPLING_TIME_MAPPING_MISSING",
+        "relative_to_absolute_missing_reference": "UNCERTAINTY_REFERENCE_MISSING",
+        "review_skip": "UNCERTAINTY_COMPARISON_UNRESOLVED",
+    }.get(mode, "UNCERTAINTY_REVIEW_REQUIRED")
+
+
 def _resolve_document_parameter_review_reason(
     cert_root: Dict[str, Any],
     params: List[Dict[str, Any]],
 ) -> str:
     document_meta = _get_document_parser_meta(cert_root)
+    if document_meta.get("pdf_text_fallback"):
+        return "PDF 使用 PyMuPDF 文本降级解析，表格内容可能缺失，参数需人工核验"
+    warnings = document_meta.get("table_cell_warnings")
+    if isinstance(warnings, list) and warnings:
+        global_warnings: List[str] = []
+        for raw_warning in warnings:
+            if not isinstance(raw_warning, dict):
+                global_warnings.append("表格警告元数据格式异常")
+                continue
+            scoped_warning = dict(raw_warning)
+            scope = _warning_scope(scoped_warning)
+            if not scope:
+                global_warnings.append(_format_table_warning(raw_warning))
+                continue
+            if (scope == "table" and scoped_warning.get("warning_code") == "TABLE_CELL_SOURCE_CONFLICT"
+                    and isinstance(scoped_warning.get("row"), int)):
+                table_params = [param for param in params if _warning_param_relation(scoped_warning, param) is True]
+                raw_rows = [_get_parser_meta(param).get("source_table_raw_row") for param in table_params]
+                if raw_rows and all(isinstance(row, int) for row in raw_rows) and raw_rows.count(scoped_warning["row"]) == 1:
+                    scoped_warning["__verified_raw_row_scope"] = True
+                    scope = "row"
+            unresolved = False
+            for param in params:
+                relation = _warning_param_relation(scoped_warning, param)
+                if relation is True:
+                    scoped = list(param.get("__table_cell_warnings") or [])
+                    warning_copy = dict(scoped_warning)
+                    warning_copy["scope"] = scope
+                    if warning_copy not in scoped:
+                        scoped.append(warning_copy)
+                    param["__table_cell_warnings"] = scoped
+                elif relation is None:
+                    unresolved = True
+            if unresolved:
+                global_warnings.append(_format_table_warning(raw_warning, scope=scope))
+        if global_warnings:
+            return "PDF 表格来源警告无法可靠映射到参数行，参数需人工核验（" + "；".join(global_warnings[:3]) + "）"
     nonstandard_sources: List[str] = []
 
     if params and all(_row_uses_standard_parameter_layout(param) for param in params):
@@ -286,7 +434,36 @@ def _build_review_rows_for_params(
         cert_u = _extract_param_cert_u(param) or "N/A"
         cert_error = _extract_param_error_value(param) or "N/A"
         limit_text = _extract_param_limit_value(param) or "N/A"
-        row_reason = _format_explanation_block([f"`待人工核验` {reason}"])
+        table_warnings = [
+            warning for warning in (param.get("__table_cell_warnings") or [])
+            if isinstance(warning, dict)
+        ]
+        effective_reason = reason
+        reason_code = ""
+        review_scope = ""
+        evidence_location = ""
+        if table_warnings:
+            warning_notes = [_format_table_warning(w, scope=_coerce_text(w.get("scope"))) for w in table_warnings]
+            effective_reason = "局部表格来源无法确认，受影响参数暂不自动判定；" + "；".join(warning_notes)
+            reason_code = ";".join(
+                dict.fromkeys(_coerce_text(w.get("warning_code"), "TABLE_SOURCE_UNCONFIRMED") for w in table_warnings)
+            )
+            review_scope = ";".join(dict.fromkeys(_coerce_text(w.get("scope"), "") for w in table_warnings if w.get("scope")))
+            evidence_location = "; ".join(
+                dict.fromkeys(
+                    " / ".join(
+                        part for part in (
+                            f"PDF 第{w['page']}页" if isinstance(w.get("page"), int) else "",
+                            f"表{w['table'] + 1}" if isinstance(w.get("table"), int) else "",
+                            f"原表第{w['row'] + 1}行" if w.get("scope") == "row" and isinstance(w.get("row"), int) else "",
+                            _coerce_text(w.get("section"), ""),
+                        ) if part
+                    )
+                    for w in table_warnings
+                )
+            )
+        review_reason_type = _classify_review_reason(effective_reason)
+        row_reason = _format_explanation_block([f"`待人工核验` {effective_reason}"])
         row_dict = _build_table_row_dict(
             point_value=point_value,
             param_name=param_name,
@@ -302,6 +479,12 @@ def _build_review_rows_for_params(
             status="REVIEW",
             reason=row_reason,
         )
+        if reason_code:
+            row_dict.update({
+                "review_reason_code": reason_code,
+                "review_scope": review_scope,
+                "evidence_location": evidence_location,
+            })
         point_key = _build_point_key(
             param=param,
             param_name=param_name,
@@ -321,8 +504,12 @@ def _build_review_rows_for_params(
             point_value=point_value,
             status="REVIEW",
             reason=row_reason,
-            anomaly_flags=("kb_missing",),
+            anomaly_flags=("kb_missing",) if review_reason_type == "kb_coverage_gap" else (),
             display_fields=row_dict,
+            review_reason_type=review_reason_type,
+            review_reason_code=reason_code,
+            review_scope=review_scope,
+            evidence_location=evidence_location,
         )
         rows.append(_record_to_param_check_row(record))
     return rows
@@ -480,7 +667,17 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
         ordered_rows = sorted(point_rows, key=lambda item: (item.cert_index, item.basis_code, item.batch_index, item.row_index))
         statuses = {row.status for row in ordered_rows}
 
-        if "PASS" in statuses:
+        source_conflict = any(
+            row.status == "REVIEW" and (
+                "source_anomaly" in _row_anomaly_flags(row)
+                or _coerce_text(row.review_reason_code).startswith("TABLE_")
+            )
+            for row in ordered_rows
+        )
+        if source_conflict:
+            final_status = "REVIEW"
+            final_rationale = "该测量点的原始数据存在冲突，所有依据均需人工复核"
+        elif "PASS" in statuses:
             final_status = "PASS"
             final_rationale = "至少一个依据判定为 PASS，因此最终按 PASS 归并"
         elif "FAIL" in statuses and all(
@@ -518,6 +715,17 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
         merged_row_dict = dict(representative.raw_row)
         merged_row_dict["判定"] = final_status
         merged_row_dict["说明"] = merged_reason
+        if final_status == "PASS":
+            passing_rows = [row for row in ordered_rows if row.status == "PASS"]
+            merged_row_dict["policy_pass"] = all(
+                any(marker in (row.reason or _coerce_text(row.raw_row.get("说明"))) for marker in (
+                    "按非CNAS认可范围规则跳过KB判定",
+                    "非CNAS认可范围，按业务规则跳过KB范围判定",
+                    "按输入灵敏度特殊规则",
+                    "输入灵敏度类参数仅检查文本是否存在乱码",
+                ))
+                for row in passing_rows
+            )
         merged_review_reason_type = ""
         if final_status == "REVIEW":
             review_types = {
@@ -563,6 +771,9 @@ def _merge_param_rows(rows: List[ParamCheckRow]) -> List[ParamCheckRow]:
             semantic_auditor_summary=getattr(representative_record, "semantic_auditor_summary", {}),
             display_fields=merged_row_dict,
             review_reason_type=merged_review_reason_type,
+            review_reason_code=representative.review_reason_code,
+            review_scope=representative.review_scope,
+            evidence_location=representative.evidence_location,
         )
         merged_rows.append(_record_to_param_check_row(merged_record))
 
@@ -884,6 +1095,20 @@ def run_agentic_batch(
         report.add_section("")
 
     for idx, source_param in enumerate(effective_batch_params, 1):
+        if source_param.get("__table_cell_warnings"):
+            warning_row = _build_review_rows_for_params(
+                [source_param],
+                basis_code=criterion,
+                reason="",
+                batch_label=f"Batch {batch_index}",
+                batch_index=batch_index,
+            )[0]
+            warning_row.row_index = idx
+            if warning_row.evaluation_record is not None:
+                warning_row.evaluation_record.row_index = idx
+            rows.append(warning_row)
+            report.add_section(_row_to_markdown_line(idx, warning_row))
+            continue
         param = (
             instrument_adapter.adapt_parameter(source_param, rule_context)
             if specialized_path
@@ -1007,6 +1232,29 @@ def run_agentic_batch(
         planner_note = planner_execution.note
         if planner_execution.trace:
             planner_traces.append(planner_execution.trace)
+        applied_field_bindings = dict(planner_execution.applied_field_bindings or {})
+        if planner_execution.effective_param is not None:
+            # Live planner takeovers carry an isolated parameter copy whose
+            # canonical fields are bound to verified source cells. Re-read all
+            # values from that copy so every later comparator and report uses
+            # the exact values used by formal replay; the raw source row stays
+            # untouched for audit.
+            param = planner_execution.effective_param
+            point_value = _extract_param_point_value(param) or "N/A"
+            condition_text = _extract_param_condition_text(param) or "N/A"
+            measure_val = _extract_param_measure_value(param)
+            reference_val = _extract_param_reference_value(param)
+            error_val = _extract_param_error_value(param)
+            if specialized_path:
+                error_val = instrument_adapter.resolve_error_probe(param, error_val)
+            cert_u = _extract_param_cert_u(param)
+            normalized_fields = _normalized_fields_for_llm(param)
+            parser_meta = _get_parser_meta(param)
+            reference_point_hz = (
+                _extract_frequency_hz_from_text(active_selection_context)
+                if _is_reference_frequency_param(param_name, active_selection_context, cert_u)
+                else None
+            )
 
         if selected_candidate and reference_point_hz is not None:
             if not _candidate_matches_frequency_point(active_selection_context, selected_candidate.source or {}):
@@ -1084,6 +1332,7 @@ def run_agentic_batch(
                 reason=_format_explanation_block(notes),
             )
         elif selected_kb:
+            date_policy = getattr(cfg, "cnas_effective_date_policy", "strict")
             evaluation = _evaluate_selected_kb_results(
                 selection_result=selection_result,
                 selected_candidate=selected_candidate,
@@ -1094,6 +1343,7 @@ def run_agentic_batch(
                 error_val=error_val,
                 cert_u=cert_u,
                 rule_context=rule_context,
+                cnas_effective_date_policy=date_policy,
             )
             kb_source = evaluation["kb_source"]
             kb_range = evaluation["kb_range"]
@@ -1109,6 +1359,7 @@ def run_agentic_batch(
             range_result = evaluation["range_result"]
             error_result = evaluation["error_result"]
             u_result = evaluation["u_result"]
+            capability_date_result = evaluation.get("capability_date_result") or {}
 
             semantic_auditor_execution = _run_parameter_semantic_auditor(
                 llm_client=client,
@@ -1151,6 +1402,7 @@ def run_agentic_batch(
                     error_val=error_val,
                     cert_u=cert_u,
                     rule_context=rule_context,
+                    cnas_effective_date_policy=date_policy,
                 )
                 kb_source = evaluation["kb_source"]
                 kb_range = evaluation["kb_range"]
@@ -1166,6 +1418,7 @@ def run_agentic_batch(
                 range_result = evaluation["range_result"]
                 error_result = evaluation["error_result"]
                 u_result = evaluation["u_result"]
+                capability_date_result = evaluation.get("capability_date_result") or {}
             semantic_auditor_note = semantic_auditor_execution.note
             if semantic_auditor_execution.trace:
                 planner_traces.append(semantic_auditor_execution.trace)
@@ -1177,6 +1430,7 @@ def run_agentic_batch(
                 u_result,
                 source_anomaly,
                 semantic_ambiguity,
+                capability_date_result=capability_date_result,
             )
             # A per-item ▽ mark is an explicit user-approved exception: the
             # result is outside CNAS scope, so a KB/U comparison must not
@@ -1207,7 +1461,36 @@ def run_agentic_batch(
                 _summarize_check_result("范围", range_result),
                 _summarize_check_result("误差", error_result),
                 _summarize_check_result("不确定度", u_result),
+                _coerce_text(capability_date_result.get("reason")),
             ]
+            date_evidence = kb_source.get("__date_evidence") or {}
+            if date_evidence.get("生效日期") and date_evidence.get("source_page"):
+                notes.append(
+                    f"能力附件 PDF 第 {date_evidence['source_page']} 页，"
+                    f"条目生效日期 {date_evidence['生效日期']}"
+                )
+
+            review_code = ""
+            if status == "REVIEW":
+                if capability_date_result.get("status") == "REVIEW":
+                    review_code = _coerce_text(capability_date_result.get("reason_code"))
+                if not review_code:
+                    review_code = _coerce_text(range_result.get("reason_code"))
+                if not review_code and u_result.get("status") == "REVIEW":
+                    review_code = _uncertainty_review_reason_code(u_result)
+            parser_meta = _get_parser_meta(param)
+            location_parts = []
+            if isinstance(parser_meta.get("source_page"), int):
+                location_parts.append(f"证书 PDF 第{parser_meta['source_page']}页")
+            if isinstance(parser_meta.get("source_table"), int):
+                location_parts.append(f"表{parser_meta['source_table'] + 1}")
+            if isinstance(parser_meta.get("source_table_row"), int):
+                location_parts.append(f"解析行{parser_meta['source_table_row']}")
+            evidence_location = " / ".join(location_parts)
+            if review_code:
+                notes.append(f"原因码 {review_code}")
+                if evidence_location:
+                    notes.append(f"原文位置 {evidence_location}")
 
             match_value = _resolve_match_display_value(selected_kb, measure_val, range_probe_value) or "N/A"
             cert_error_display = _coerce_text(error_val, "N/A") or "N/A"
@@ -1240,6 +1523,12 @@ def run_agentic_batch(
                 status=status,
                 reason=explanation,
             )
+            if review_code:
+                row_dict.update({
+                    "review_reason_code": review_code,
+                    "review_scope": "point",
+                    "evidence_location": evidence_location,
+                })
         elif _is_cnas_out_of_scope_row(param):
             # The triangle is a certificate-level scope marker, not a KB
             # selection result.  Apply the approved PASS override even when
@@ -1359,6 +1648,16 @@ def run_agentic_batch(
             row_dict["specialized_parameter_path"] = True
 
         planner_summary = dict(getattr(getattr(selection_result, "audit", None), "planner_summary", {}) or {})
+        if applied_field_bindings:
+            planner_summary["applied_field_bindings"] = applied_field_bindings
+            row_dict["planner_field_bindings"] = applied_field_bindings
+            binding_note = "字段绑定复算：" + "; ".join(
+                f"{target} ← {item.get('source_header', '')} = {item.get('source_value', '')}"
+                for target, item in applied_field_bindings.items()
+            )
+            row_dict["说明"] = _format_explanation_block(
+                [_coerce_text(row_dict.get("说明")), binding_note]
+            )
         if planner_summary:
             row_dict.update(
                 {
@@ -1444,6 +1743,9 @@ def run_agentic_batch(
             planner_summary=planner_summary,
             semantic_auditor_summary=semantic_auditor_summary,
             display_fields=row_dict,
+            review_reason_code=_coerce_text(row_dict.get("review_reason_code")),
+            review_scope=_coerce_text(row_dict.get("review_scope")),
+            evidence_location=_coerce_text(row_dict.get("evidence_location")),
         )
         rows.append(_record_to_param_check_row(evaluation_record))
         report.add_section(_row_to_markdown_line(idx, rows[-1]))

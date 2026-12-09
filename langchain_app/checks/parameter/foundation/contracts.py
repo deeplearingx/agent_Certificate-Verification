@@ -451,6 +451,28 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
             "comparison_mode": "limit_error",
             "agent_eligible": False,
         },
+        "power_stability": {
+            "text_aliases": ("功率稳定度", "power stability", "stability of power"),
+            "kb_aliases": ("功率稳定度", "power stability", "stability of power"),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "measure_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "range_measure",
+            "agent_eligible": False,
+        },
+        "power_level_control": {
+            "text_aliases": ("信号电平控制", "signal level control", "levecon"),
+            "kb_aliases": ("信号电平控制", "signal level control", "levecon"),
+            "allowed_unit_families": {"voltage_power"},
+            "range_probe_role": "measure_value",
+            "error_probe_role": "error_value",
+            "uncertainty_probe_role": "measure_value",
+            "axis_probe_role": "condition_value",
+            "comparison_mode": "range_measure",
+            "agent_eligible": False,
+        },
         "power_range": {
             "text_aliases": (
                 "功率范围",
@@ -458,12 +480,7 @@ SUBTYPE_REGISTRY: Dict[str, Dict[str, Dict[str, Any]]] = {
                 "功率电平",
                 "power level",
                 "rf level",
-                "signal level control",
-                "levecon",
-                "power stability",
                 "playback signal power level",
-                "信号电平控制",
-                "功率稳定度",
                 "回放信号功率电平",
                 "电平",
             ),
@@ -784,7 +801,10 @@ def _looks_like_input_sensitivity_context(
         return True
     if _coerce_text(unit_family).lower() not in {"voltage_power", "unknown"}:
         return False
-    if _coerce_text(condition_axis).lower() not in {"carrier_frequency", "period_band", "frequency_band", "gate_time"}:
+    if _coerce_text(condition_axis).lower() not in {"carrier_frequency", "period_band", "frequency_band", "gate_time"} and not (
+        _coerce_text(section_rule).lower() == "period_range"
+        and _coerce_text(unit_family).lower() == "voltage_power"
+    ):
         return False
     context = " | ".join(part for part in (project_title, item_label) if _coerce_text(part))
     return _contains_any_text(context, ("input sensitivity", "trigger sensitivity", "灵敏度", "敏度", "触发"))
@@ -1783,6 +1803,13 @@ def build_parameter_contract(
         limit_value=limit_value,
         unit_family=unit_family,
     )
+    if (
+        semantic_target == "reference_oscillator"
+        and semantic_subtype == "comparison_uncertainty"
+        and unit_family == "time"
+        and condition_axis == "gate_time"
+    ):
+        unit_family = "frequency"
 
     confidence = 0.7
     if row_shape != "generic_structured_row":

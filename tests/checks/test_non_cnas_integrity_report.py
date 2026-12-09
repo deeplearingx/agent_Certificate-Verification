@@ -419,3 +419,49 @@ def test_verification_graph_short_circuits_non_cnas_before_parse_json(tmp_path, 
     assert called["parse_json"] is False
     assert final_state.final_report is not None
     assert "# [跳过] 非CNAS文件，跳过核验" in final_state.final_report
+
+
+def test_integrity_accepts_explicit_slash_placeholder_for_manufacturer_and_model(tmp_path):
+    config = _build_config(tmp_path)
+    for field_overrides in (
+        {"制造商": "/", "型号规格": "E5-024-C0400"},
+        {"制造商": "CEPREI", "型号规格": "/"},
+    ):
+        json_path = config.local_json_dir / "placeholder.json"
+        props = {
+            "证书编号": "TEST-PLACEHOLDER",
+            "CNAS": "是",
+            "仪器名称": "Counter",
+            "温度": "24℃",
+            "相对湿度": "32%",
+            **field_overrides,
+        }
+        json_path.write_text(
+            json.dumps({"properties": {"证书列表": {"items": {"properties": props}}}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        report = check_certificate_integrity(str(json_path), cfg=config)
+        assert "> **状态**：PASS 信息完整" in report
+        assert "标注“/”占位符" in report
+
+
+def test_integrity_still_reviews_blank_manufacturer_or_slash_environment(tmp_path):
+    config = _build_config(tmp_path)
+    for field_overrides in (
+        {"制造商": "", "型号规格": "E5-024-C0400", "温度": "24℃", "相对湿度": "32%"},
+        {"制造商": "CEPREI", "型号规格": "E5-024-C0400", "温度": "/", "相对湿度": "32%"},
+        {"仪器名称": "/", "制造商": "CEPREI", "型号规格": "E5-024-C0400", "温度": "24℃", "相对湿度": "32%"},
+    ):
+        json_path = config.local_json_dir / "incomplete.json"
+        props = {
+            "证书编号": "TEST-INCOMPLETE",
+            "CNAS": "是",
+            "仪器名称": "Counter",
+            **field_overrides,
+        }
+        json_path.write_text(
+            json.dumps({"properties": {"证书列表": {"items": {"properties": props}}}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        report = check_certificate_integrity(str(json_path), cfg=config)
+        assert "> **状态**：REVIEW 数据不完整" in report

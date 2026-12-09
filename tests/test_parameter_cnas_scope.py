@@ -1,6 +1,6 @@
 """CNAS scope precheck must not hide KB availability failures as out-of-scope."""
 
-from langchain_app.checks.parameter.parameter import _resolve_cnas_scope
+from langchain_app.checks.parameter.parameter import _filter_non_accredited_criteria, _resolve_cnas_scope
 from langchain_app.checks.parameter.reporting.batch import _is_cnas_out_of_scope_row
 from langchain_app.checks.parameter.rule_sets.cnas_scope_rules import (
     is_cnas_scope_excluded_parameter,
@@ -32,6 +32,13 @@ def test_cnas_scope_marks_same_basis_hit_as_in_scope():
 
     assert state == "in_scope"
     assert note == ""
+
+
+def test_explicit_non_accredited_basis_is_excluded_with_edition_preserved():
+    criteria = ["JJF 1471-2014", "JJF1922-2021", "JJF 1922-2024"]
+    eligible, excluded = _filter_non_accredited_criteria(criteria, ["JJF 1922-2021"])
+    assert eligible == ["JJF 1471-2014", "JJF 1922-2024"]
+    assert excluded == ["JJF1922-2021"]
 
 
 def test_cnas_scope_marks_normal_empty_result_as_out_of_scope():

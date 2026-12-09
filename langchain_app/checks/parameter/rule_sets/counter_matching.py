@@ -511,8 +511,33 @@ def adapt_counter_parameter(param: Dict[str, Any]) -> Dict[str, Any]:
             cert_u=relative_cert_u,
         )
 
-    if "输入灵敏度" in title or "inputsensitivity" in title_key:
-        frequency = _detail_value(param, ("频率", "frequency"))
+    if any(
+        token in title
+        for token in (
+            "输入灵敏度",
+            "频率测量范围及灵敏度",
+            "周期测量范围及灵敏度",
+            "频率测量范围及输入灵敏度",
+            "周期测量范围及输入灵敏度",
+        )
+    ) or any(
+        token in title_key
+        for token in (
+            "inputsensitivity",
+            "frequencymeasurementandsensitivity",
+            "frequencymeasurementrangeandsensitivity",
+            "frequencymeasurementrangeandinputsensitivity",
+            "periodmeasurementandsensitivity",
+            "periodmeasurementrangeandsensitivity",
+            "periodmeasurementrangeandinputsensitivity",
+        )
+    ):
+        is_period_sensitivity = "周期" in title or "period" in title_key
+        condition_value = (
+            _detail_value(param, ("周期", "period", "频率", "frequency"))
+            if is_period_sensitivity
+            else _detail_value(param, ("频率", "frequency", "周期", "period"))
+        )
         sensitivity = _detail_value(param, ("灵敏度", "sensitivity"))
         return _apply_contract(
             param,
@@ -520,8 +545,8 @@ def adapt_counter_parameter(param: Dict[str, Any]) -> Dict[str, Any]:
             semantic_subtype="counter_input_sensitivity",
             unit_family="voltage_power",
             item_label=channel,
-            condition_axis="carrier_frequency",
-            condition_value=frequency,
+            condition_axis="period_band" if is_period_sensitivity else "carrier_frequency",
+            condition_value=condition_value,
             measure_value=sensitivity,
             cert_u=cert_u,
         )
@@ -625,12 +650,26 @@ def resolve_counter_direct_decision(param: Mapping[str, Any]) -> Optional[Dict[s
     ):
         return None
 
-    required_fields = {
-        "核验点名称": _project_name(param),
-        "通道": _text(contract.get("item_label")),
-        "频率": _text(contract.get("condition_value")),
-        "灵敏度": _text(contract.get("measure_value")),
+    project_name = _project_name(param)
+    condition_axis = _text(contract.get("condition_axis"))
+    condition_label = "周期" if condition_axis == "period_band" else "频率"
+    details_map = param.get("数据明细") if isinstance(param.get("数据明细"), Mapping) else {}
+    has_channel_col = any(
+        "通道" in str(k) or "channel" in str(k).lower()
+        for k in details_map.keys()
+    )
+    channel_required = (
+        has_channel_col
+        or "输入灵敏度" in project_name
+        or "inputsensitivity" in _key(project_name)
+    )
+    required_fields: Dict[str, str] = {
+        "核验点名称": project_name,
     }
+    if channel_required:
+        required_fields["通道"] = _text(contract.get("item_label"))
+    required_fields[condition_label] = _text(contract.get("condition_value"))
+    required_fields["灵敏度"] = _text(contract.get("measure_value"))
     missing_fields = [
         name
         for name, value in required_fields.items()
@@ -664,10 +703,14 @@ def resolve_counter_direct_decision(param: Mapping[str, Any]) -> Optional[Dict[s
             "checked_fields": required_fields,
         }
 
+    if channel_required and condition_label == "频率":
+        pass_fields_desc = "核验点名称、通道、频率和灵敏度"
+    else:
+        pass_fields_desc = "、".join(required_fields.keys())
     return {
         "status": "PASS",
         "reason": (
-            "输入灵敏度数据质量检查PASS：核验点名称、通道、频率和灵敏度数据均完整，"
+            f"输入灵敏度数据质量检查PASS：{pass_fields_desc}数据均完整，"
             "且未检测到乱码；按频率计/计数器专属规则直接PASS，不执行范围、误差和不确定度比较。"
         ),
         "rule_id": COUNTER_INPUT_SENSITIVITY_RULE_ID,

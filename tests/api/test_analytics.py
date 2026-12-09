@@ -1,6 +1,13 @@
 from api.analytics import build_analytics, classify_check
 
 
+def test_parameter_status_includes_pending_and_policy_points():
+    header = "## 最终核验统计\n- **通过(PASS)**: 0\n- **失败(FAIL)**: 0\n"
+    assert classify_check("parameter", header + "- **策略放行(PASS)**: 2") == "PASS"
+    assert classify_check("parameter", header + "- **策略放行(PASS)**: 2\n- **未完成**: 1") == "REVIEW"
+    assert classify_check("parameter", header.replace("**失败(FAIL)**: 0", "**失败(FAIL)**: 1") + "- **未完成**: 1") == "FAIL"
+
+
 def test_check_classifier_uses_explicit_markers_only():
     assert classify_check("integrity", "**是否CNAS**：PASS 是\n> **状态**：REVIEW 数据不完整") == "REVIEW"
     assert classify_check("location", "### 结论\n- 判定: **FAIL**") == "FAIL"

@@ -6,13 +6,17 @@
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
+from collections import defaultdict
+import base64
 import hashlib
 import html
 import json
 import math
 import re
 import sys
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Optional, List, Dict, Tuple, Type, Literal, Callable
@@ -105,6 +109,9 @@ class TableArtifact:
     table_data: list[list[str]]
     source_order: int = -1
     system_context: Optional[SystemContext] = None
+    source_page: Optional[int] = None
+    source_table: Optional[int] = None
+    source_bbox: Optional[tuple[float, float, float, float]] = None
 
 
 @dataclass(frozen=True)
@@ -259,6 +266,8 @@ COLUMN_ALIASES = {
         "frequency",
         "周期",
         "period",
+        "比对不确定度",
+        "comparison uncertainty",
         "示值",
         "指示值",
         "indicated",
@@ -266,6 +275,10 @@ COLUMN_ALIASES = {
         "measurement value",
         "reading",
         "readout",
+        "上升时间",
+        "rise time",
+        "下降时间",
+        "fall time",
     ],
     "reference_value": [
         "标准值",
@@ -313,6 +326,7 @@ COLUMN_ALIASES = {
         "不确定度",
         "证书u",
         "u(k=2)",
+        "u(r)",
         "urel(k=2)",
         "urel",
         "u",
@@ -2329,6 +2343,18 @@ def extract_certificate_specs(text: str, meta: Dict[str, Any]):
                 unique_specs.append(normalized)
         meta["校准依据"] = unique_specs
 
+    non_accredited = []
+    for line in source_text.splitlines():
+        match = re.search(r"非\s*CNAS\s*认可范围的技术依据\s*[：:]\s*(.*)", line, re.IGNORECASE)
+        if not match:
+            continue
+        for pattern in spec_patterns:
+            non_accredited.extend(re.findall(pattern, match.group(1), flags=re.IGNORECASE))
+    if non_accredited:
+        meta["非CNAS认可范围的技术依据"] = list(dict.fromkeys(
+            re.sub(r"\s+", " ", item).strip() for item in non_accredited
+        ))
+
 
 def extract_conclusion(text: str, meta: Dict[str, Any]):
     """提取证书结论（泛用性）"""
@@ -3656,6 +3682,112 @@ def _build_measurement_row(
     return row
 
 
+_PARALLEL_CHANNEL_HEADER_SUFFIX = re.compile(
+    r"(?:^|\s)(T\d+|CH\s*\d+|CHANNEL\s*\d+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _parallel_channel_header(header: str) -> str:
+    """Return a channel suffix only when it is explicit at the end of a header."""
+    text = _clean_header_text(header)
+    # Units are commonly appended after the channel: ``Reference T1 (s)``.
+    text = re.sub(r"\s*\([^()]*\)\s*$", "", text).strip()
+    match = _PARALLEL_CHANNEL_HEADER_SUFFIX.search(text)
+    return re.sub(r"\s+", "", match.group(1)).upper() if match else ""
+
+
+def _expand_parallel_channel_measurement_row(
+    row: dict[str, Any],
+    headers: list[str],
+) -> list[dict[str, Any]]:
+    """Split explicit repeated channel columns into independently auditable rows.
+
+    Some certificate tables place T1/T2 (or CH1/CH2) in separate columns for
+    both a result and its error. The generic alias matcher can bind only the
+    first such column. Once at least two related result fields share the same
+    explicit channel suffixes, clone the parsed row per channel and bind every
+    repeated field to that channel. Raw ``数据明细`` and source row metadata stay
+    intact on each clone.
+    """
+    headers_by_field_channel: dict[str, dict[str, list[str]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    for header in headers:
+        canonical_field, _ = _match_column_alias(str(header))
+        if canonical_field not in {
+            "measure_value", "reference_value", "error_value", "limit_value", "cert_u"
+        }:
+            continue
+        channel = _parallel_channel_header(str(header))
+        if channel:
+            headers_by_field_channel[canonical_field][channel].append(str(header))
+
+    related_field_pairs = (
+        ("reference_value", "error_value"),
+        ("measure_value", "error_value"),
+        ("reference_value", "limit_value"),
+        ("measure_value", "limit_value"),
+    )
+    channels: set[str] = set()
+    for left, right in related_field_pairs:
+        shared = set(headers_by_field_channel.get(left, {})) & set(
+            headers_by_field_channel.get(right, {})
+        )
+        unique_shared = {
+            channel
+            for channel in shared
+            if len(headers_by_field_channel[left][channel]) == 1
+            and len(headers_by_field_channel[right][channel]) == 1
+        }
+        if len(unique_shared) > len(channels):
+            channels = unique_shared
+
+    if len(channels) < 2:
+        return [row]
+
+    details = row.get("数据明细") if isinstance(row.get("数据明细"), dict) else {}
+    normalized_base = row.get("__normalized_fields")
+    contract_base = row.get("__parameter_contract")
+    meta_base = row.get("__parser_meta")
+    if not all(isinstance(value, dict) for value in (normalized_base, contract_base, meta_base)):
+        return [row]
+
+    channel_rows: list[dict[str, Any]] = []
+    for channel in sorted(channels, key=lambda value: (int(re.search(r"\d+", value).group()), value)):
+        expanded = copy.deepcopy(row)
+        normalized = expanded["__normalized_fields"]
+        contract = expanded["__parameter_contract"]
+        parser_meta = expanded["__parser_meta"]
+        header_rules = parser_meta.setdefault("header_rules", {})
+        source_headers = contract.setdefault("source_headers", {})
+        selected_headers: dict[str, str] = {}
+
+        for field_name, channel_headers in headers_by_field_channel.items():
+            candidates = channel_headers.get(channel, [])
+            if len(candidates) != 1:
+                continue
+            header = candidates[0]
+            selected_headers[field_name] = header
+            value = str(details.get(header) or "").strip()
+            normalized[field_name] = value
+            contract[field_name] = value
+            header_rules[field_name] = header
+            source_headers[field_name] = header
+
+        normalized["point_value"] = channel
+        contract["item_label"] = channel
+        parser_meta["parallel_measurement_channel"] = channel
+        parser_meta["parallel_channel_headers"] = selected_headers
+        parser_meta["parallel_channel_evidence"] = {
+            field_name: {"header": header, "value": str(details.get(header) or "").strip()}
+            for field_name, header in selected_headers.items()
+        }
+        channel_rows.append(expanded)
+
+    return channel_rows
+
+
 def _annotate_nominal_reference_error_convention(rows: list[dict[str, Any]]) -> None:
     """Record one auditable error-sign convention for a parsed source table.
 
@@ -3668,13 +3800,25 @@ def _annotate_nominal_reference_error_convention(rows: list[dict[str, Any]]) -> 
     candidates: list[tuple[dict[str, Any], bool, bool]] = []
     plus_votes = 0
     minus_votes = 0
+    non_linear_skipped = 0
 
     for row in rows:
         contract = row.get("__parameter_contract", {}) if isinstance(row, dict) else {}
-        if not isinstance(contract, dict) or contract.get("row_shape") not in {
+        if not isinstance(contract, dict):
+            continue
+        row_shape = contract.get("row_shape")
+        source_headers = contract.get("source_headers")
+        has_explicit_nominal_reference_error_columns = (
+            isinstance(source_headers, dict)
+            and all(
+                str(source_headers.get(field) or "").strip()
+                for field in ("nominal_value", "reference_value", "error_value")
+            )
+        )
+        if row_shape not in {
             "nominal_reference_error_u",
             "item_nominal_reference_error_u",
-        }:
+        } and not has_explicit_nominal_reference_error_columns:
             continue
         explicit_rows.append(row)
         nominal = str(contract.get("nominal_value") or "").strip()
@@ -3687,9 +3831,11 @@ def _annotate_nominal_reference_error_convention(rows: list[dict[str, Any]]) -> 
             # exposed by the low-level numeric regex.  The contract already
             # resolved the row as count-valued, so use that family directly.
             units = ("count", "count", "count")
+        elif any(str(unit).lower().startswith("db") for unit in units if unit):
+            non_linear_skipped += 1
+            continue
         elif (
             not all(units)
-            or any(str(unit).lower().startswith("db") for unit in units)
             or unit_dimension(units[0]) == "unknown"
             or len({unit_dimension(unit) for unit in units}) != 1
         ):
@@ -3711,7 +3857,11 @@ def _annotate_nominal_reference_error_convention(rows: list[dict[str, Any]]) -> 
     if not explicit_rows:
         return
     if not candidates:
-        convention = "insufficient_evidence"
+        convention = (
+            "not_applicable_non_linear_unit"
+            if non_linear_skipped == len(explicit_rows)
+            else "insufficient_evidence"
+        )
     elif plus_votes > 0 and minus_votes == 0:
         convention = "reference_plus_error_equals_nominal"
     elif minus_votes > 0 and plus_votes == 0:
@@ -4012,18 +4162,27 @@ def _request_llm_parameter_row_repair(
     llm_client: Any,
 ) -> Optional[ParserFallbackDecision]:
     if llm_client is None:
+        parser_meta = row.setdefault("__parser_meta", {})
+        if isinstance(parser_meta, dict):
+            parser_meta["llm_fallback_status"] = "client_missing"
         return None
 
     parser_meta = row.get("__parser_meta", {}) if isinstance(row.get("__parser_meta"), dict) else {}
     normalized_fields = row.get("__normalized_fields", {}) if isinstance(row.get("__normalized_fields"), dict) else {}
     parameter_contract = row.get("__parameter_contract", {}) if isinstance(row.get("__parameter_contract"), dict) else {}
+    source_header_units = parser_meta.get("source_header_units", {})
+    source_page = parser_meta.get("source_page")
+    source_table = parser_meta.get("source_table")
     output_model = _build_parser_fallback_output_model(details)
     prompt = "\n".join(
         [
             "你是受约束的MD参数行修复器。",
-            "目标：仅当当前行的deterministic parser明显脏时，给出最小结构化修复方案。",
+            "目标：根据章节名、原始表头、单位行和原始单元格，识别当前行的字段角色并给出最小修复。",
             "禁止编造不存在的header、数值或单位。",
             f"project_title: {project_title}",
+            f"source_location: {json.dumps({'page': source_page, 'table': source_table}, ensure_ascii=False)}",
+            f"original_headers: {json.dumps(list(details.keys()), ensure_ascii=False)}",
+            f"header_units: {json.dumps(source_header_units, ensure_ascii=False, sort_keys=True)}",
             f"raw_details: {json.dumps(details, ensure_ascii=False, sort_keys=True)}",
             f"current_parser_meta: {json.dumps(parser_meta, ensure_ascii=False, sort_keys=True)}",
             f"current_normalized_fields: {json.dumps(normalized_fields, ensure_ascii=False, sort_keys=True)}",
@@ -4041,9 +4200,24 @@ def _request_llm_parameter_row_repair(
                 "不得输出PASS/FAIL。"
             ),
         )
-    except Exception:
+    except Exception as exc:
+        from langchain_app.core.llm_client import describe_llm_exception
+
+        details = describe_llm_exception(exc)
+        parser_meta["llm_fallback_status"] = "request_failed"
+        parser_meta["llm_fallback_error_stage"] = details.get("error_stage", "")
+        parser_meta["llm_fallback_error_code"] = details.get("error_code", "")
         return None
-    return _coerce_parser_fallback_decision(decision)
+    coerced = _coerce_parser_fallback_decision(decision)
+    if coerced is None:
+        parser_meta["llm_fallback_status"] = "invalid_response"
+        return None
+    if str(getattr(coerced, "action", "") or "").strip().lower() != "suggest":
+        parser_meta["llm_fallback_status"] = "abstained"
+        parser_meta["llm_fallback_abstain_reason"] = str(
+            getattr(coerced, "reason", "") or ""
+        ).strip()
+    return coerced
 
 
 def _apply_llm_parameter_row_repair(
@@ -4051,19 +4225,26 @@ def _apply_llm_parameter_row_repair(
     decision: Optional[ParserFallbackDecision],
 ) -> dict[str, Any]:
     decision = _normalize_parser_fallback_decision(row, decision)
-    if not isinstance(row, dict) or decision is None:
+    if not isinstance(row, dict):
+        return row
+    parser_meta = row.setdefault("__parser_meta", {})
+    if decision is None:
+        parser_meta.setdefault("llm_fallback_status", "no_valid_decision")
         return row
 
     action = str(getattr(decision, "action", "") or "").strip().lower()
     if action != "suggest":
+        parser_meta.setdefault("llm_fallback_status", "abstained")
         return row
 
     section_rule = str(getattr(decision, "section_rule", "") or "").strip().lower()
     if section_rule not in PARSER_FALLBACK_SECTION_RULES or section_rule == "unknown":
+        parser_meta["llm_fallback_status"] = "invalid_section_binding"
         return row
 
     details = row.get("数据明细")
     if not isinstance(details, dict) or not details:
+        parser_meta["llm_fallback_status"] = "raw_row_unavailable"
         return row
 
     detail_header_lookup = {str(key): str(key) for key in details.keys() if str(key).strip()}
@@ -4088,11 +4269,20 @@ def _apply_llm_parameter_row_repair(
         resolved_value = str(details.get(resolved_header) or "").strip()
         if not resolved_value:
             continue
+        if canonical_name in {"measure_value", "reference_value", "error_value", "limit_value", "cert_u"}:
+            numeric_value, _ = parse_value_with_unit(resolved_value, keep_sign=True)
+            if numeric_value is None:
+                parser_meta["llm_fallback_status"] = "invalid_value_binding"
+                parser_meta["llm_fallback_invalid_binding"] = {
+                    "field": canonical_name, "header": resolved_header, "value": resolved_value,
+                }
+                return row
         normalized_fields[canonical_name] = resolved_value
         header_rules[canonical_name] = resolved_header
         bound_headers[canonical_name] = resolved_header
 
     if not bound_headers:
+        parser_meta["llm_fallback_status"] = "no_valid_bindings"
         return row
 
     parser_meta = dict(row.get("__parser_meta") or {})
@@ -4128,6 +4318,7 @@ def _apply_llm_parameter_row_repair(
             "section_rule_confidence": max(float(parser_meta.get("section_rule_confidence") or 0.0), decision_confidence),
             "header_rules": header_rules,
             "llm_fallback_applied": True,
+            "llm_fallback_status": "applied",
             "llm_fallback_reason": str(getattr(decision, "reason", "") or "").strip(),
             "llm_fallback_confidence": decision_confidence,
             "llm_fallback_bindings": bound_headers,
@@ -4137,6 +4328,25 @@ def _apply_llm_parameter_row_repair(
     row["__parameter_contract"] = repaired_contract
     row["__parser_meta"] = _align_parser_meta_with_contract(parser_meta, repaired_contract)
     return row
+
+
+def _parameter_row_repair_cache_key(row: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+    parser_meta = row.get("__parser_meta") if isinstance(row.get("__parser_meta"), dict) else {}
+    page = parser_meta.get("source_page")
+    table = parser_meta.get("source_table")
+    details = row.get("数据明细")
+    if not isinstance(page, int) or not isinstance(table, int) or not isinstance(details, dict):
+        return None
+    units = parser_meta.get("source_header_units") if isinstance(parser_meta.get("source_header_units"), dict) else {}
+    header_signature = tuple(
+        sorted((str(header), str(units.get(header, ""))) for header in details.keys())
+    )
+    return (
+        page,
+        table,
+        str(parser_meta.get("section_rule") or ""),
+        header_signature,
+    )
 
 
 def _repair_parameter_rows_with_llm(
@@ -4157,6 +4367,7 @@ def _repair_parameter_rows_with_llm(
 
     repaired_rows: list[dict[str, Any]] = []
     repaired_count = 0
+    validated_bindings_by_table: dict[tuple[Any, ...], ParserFallbackDecision] = {}
     for row in rows:
         if not _row_needs_llm_fallback(row):
             repaired_rows.append(row)
@@ -4173,13 +4384,33 @@ def _repair_parameter_rows_with_llm(
                 total_candidates,
                 str(row.get("测量值") or row.get("项目名称") or ""),
             )
-        decision = _request_llm_parameter_row_repair(
-            project_title=str(row.get("测量值") or row.get("项目名称") or ""),
-            details=details,
-            row=row,
-            llm_client=llm_client,
-        )
-        repaired_rows.append(_apply_llm_parameter_row_repair(row, decision))
+        cache_key = _parameter_row_repair_cache_key(row)
+        decision = validated_bindings_by_table.get(cache_key) if cache_key is not None else None
+        if decision is None:
+            request_started = time.perf_counter()
+            parser_meta = row.setdefault("__parser_meta", {})
+            parser_meta["llm_fallback_request_count"] = 1
+            decision = _request_llm_parameter_row_repair(
+                project_title=str(row.get("项目名称") or row.get("测量值") or ""),
+                details=details,
+                row=row,
+                llm_client=llm_client,
+            )
+            parser_meta["llm_fallback_elapsed_ms"] = round((time.perf_counter() - request_started) * 1000, 1)
+        else:
+            parser_meta = row.setdefault("__parser_meta", {})
+            parser_meta["llm_fallback_request_count"] = 0
+            parser_meta["llm_fallback_reused_mapping"] = True
+        repaired_row = _apply_llm_parameter_row_repair(row, decision)
+        if (
+            cache_key is not None
+            and decision is not None
+            and bool((repaired_row.get("__parser_meta") or {}).get("llm_fallback_applied"))
+        ):
+            # The accepted mapping is tied to this exact page/table, section,
+            # header set and unit row. Values are still read and validated per row.
+            validated_bindings_by_table.setdefault(cache_key, decision)
+        repaired_rows.append(repaired_row)
     if progress_callback is not None and total_candidates:
         progress_callback("row_llm_fallback_done", total_candidates, total_candidates, "参数行 LLM 修补完成")
     return repaired_rows
@@ -4865,7 +5096,12 @@ def _collect_top_header_rows(table_data: list[list[str]]) -> tuple[list[list[str
     if not _has_duplicate_nonempty_headers(header_rows[0]):
         return header_rows, data_start_idx
     for row in table_data[1:]:
-        if _is_pure_unit_row(row) or _is_effective_unit_row(row) or not _row_has_numeric_measurement(row):
+        if (
+            _is_pure_unit_row(row)
+            or _is_effective_unit_row(row)
+            or _is_structural_header_row(row)
+            or not _row_has_numeric_measurement(row)
+        ):
             header_rows.append([_clean_header_text(cell) for cell in row])
             data_start_idx += 1
             continue
@@ -4873,10 +5109,21 @@ def _collect_top_header_rows(table_data: list[list[str]]) -> tuple[list[list[str
     return header_rows, data_start_idx
 
 
+def _is_structural_token_cell(text: str) -> bool:
+    clean = _clean_header_text(text)
+    lowered = clean.lower()
+    if lowered in {"t1", "t2", "t3", "t4", "ch1", "ch2", "ch3", "ch4", "u", "n", "p", "f", "on-timer", "off-timer"}:
+        return True
+    if _is_plain_cert_u_header(clean):
+        return True
+    return False
+
+
 def _row_has_numeric_measurement(row: list[str]) -> bool:
     return any(
         re.search(r'\d', str(cell or "").strip())
         and not (str(cell or "").strip().startswith("(") and str(cell or "").strip().endswith(")"))
+        and not _is_structural_token_cell(str(cell or ""))
         for cell in row
         if str(cell or "").strip()
     )
@@ -4890,15 +5137,15 @@ def _is_structural_header_row(row: list[str]) -> bool:
         return False
     label_like = 0
     for text in non_empty:
-        lowered = text.lower()
-        if lowered in {"t1", "t2", "u", "n", "p", "f", "on-timer", "off-timer"}:
+        clean = _clean_header_text(text)
+        if _is_structural_token_cell(clean):
             label_like += 1
             continue
-        canonical_name, _ = _match_column_alias(text)
-        if canonical_name != "unknown":
+        canonical_name, _ = _match_column_alias(clean)
+        if canonical_name:
             label_like += 1
             continue
-        if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.+\-/%() ]*", text):
+        if not re.search(r"\d", clean) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.+\-/%() ]*", clean):
             label_like += 1
             continue
     return label_like == len(non_empty)
@@ -4983,6 +5230,9 @@ def _phase2_collect_artifacts(blocks: list[ContextualBlock]) -> tuple[list[Table
                     continue
                 table_data = parse_table_cells(table_html)
                 if table_data:
+                    source_page = _html_table_source_int(table_html, "page")
+                    source_table = _html_table_source_int(table_html, "table")
+                    source_bbox = _html_table_source_bbox(table_html)
                     project_title = title
                     system_context = block.system_context
                     source_order = block.source_order
@@ -5000,6 +5250,9 @@ def _phase2_collect_artifacts(blocks: list[ContextualBlock]) -> tuple[list[Table
                             table_data=table_data,
                             source_order=source_order,
                             system_context=system_context,
+                            source_page=source_page,
+                            source_table=source_table,
+                            source_bbox=source_bbox,
                         )
                     )
         else:
@@ -5012,6 +5265,30 @@ def _phase2_collect_artifacts(blocks: list[ContextualBlock]) -> tuple[list[Table
                 )
             )
     return table_artifacts, flat_artifacts
+
+
+def _html_table_source_int(table_html: str, name: str) -> Optional[int]:
+    match = re.search(
+        rf'data-docverify-source-{re.escape(name)}\s*=\s*["\'](\d+)["\']',
+        str(table_html or ""),
+        flags=re.IGNORECASE,
+    )
+    return int(match.group(1)) if match else None
+
+
+def _html_table_source_bbox(table_html: str) -> Optional[tuple[float, float, float, float]]:
+    match = re.search(
+        r'data-docverify-source-bbox\s*=\s*["\']\s*([^"\']+)\s*["\']',
+        str(table_html or ""),
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    try:
+        values = tuple(float(part.strip()) for part in match.group(1).split(","))
+    except (TypeError, ValueError):
+        return None
+    return values if len(values) == 4 else None
 
 
 def _attach_system_context_to_rows(
@@ -5038,6 +5315,24 @@ def _phase4_parse_artifact_rows(table_artifacts: list[TableArtifact], flat_artif
     rows: list[dict[str, Any]] = []
     for artifact in table_artifacts:
         artifact_rows = parse_table_to_rows(artifact.table_data, artifact.project_title)
+        # An empty HTML row is omitted by parse_table_cells; in that case its
+        # list indexes no longer prove positions in the original <tr> sequence.
+        raw_row_count = len(re.findall(r"(?is)<tr\b.*?>.*?</tr>", artifact.table_html))
+        raw_indexes_reliable = (
+            raw_row_count == len(artifact.table_data)
+            and len(re.findall(r"(?i)<table\b", artifact.table_html)) == 1
+        )
+        for row_index, row in enumerate(artifact_rows, start=1):
+            parser_meta = row.setdefault("__parser_meta", {})
+            parser_meta["source_table_row"] = row_index
+            if not raw_indexes_reliable:
+                parser_meta.pop("source_table_raw_row", None)
+            if artifact.source_page is not None:
+                parser_meta["source_page"] = artifact.source_page
+            if artifact.source_table is not None:
+                parser_meta["source_table"] = artifact.source_table
+            if artifact.source_bbox is not None:
+                parser_meta["source_bbox"] = list(artifact.source_bbox)
         rows.extend(_attach_system_context_to_rows(artifact_rows, artifact.system_context))
     for artifact in flat_artifacts:
         artifact_rows = _parse_flat_parameter_block(artifact.project_title, artifact.content)
@@ -5135,7 +5430,8 @@ def _split_embedded_section_tables(
 
     MinerU occasionally emits a second parameter heading as a ``colspan`` row
     inside the preceding ``<table>``.  ``parse_table_cells`` expands that row
-    to identical cells, so the normal header/data classifier would otherwise
+    to identical cells, or retains it in the first cell with empty trailing
+    cells, so the normal header/data classifier would otherwise
     treat the heading as a measurement row and apply the previous table's
     headers to it.  Only split rows whose cells are identical and whose text
     resolves to a known parameter section; ordinary repeated measurement
@@ -5147,7 +5443,7 @@ def _split_embedded_section_tables(
     boundaries: list[tuple[int, str]] = []
     for index, row in enumerate(table_data[1:], start=1):
         values = [str(cell or "").strip() for cell in row]
-        if not values or not values[0] or any(value != values[0] for value in values[1:]):
+        if not values or not values[0] or any(value not in ("", values[0]) for value in values[1:]):
             continue
         marker = values[0]
         # A merged heading is normally numbered (e.g. ``10 1s...``) and
@@ -5199,6 +5495,74 @@ def _phase5_assemble_result(
     }
 
 
+def _repair_split_k2_uncertainty_column(table_data: list[list[str]]) -> list[list[str]]:
+    """Join a rowspan-split U(k=2) header when its trailing column is empty.
+
+    MinerU can split the coverage-factor text and unit out of a rowspan U
+    header into an extra rightmost column, while putting all numeric U values
+    in the preceding ``U (R)`` cell. Repair only when the U column is explicit,
+    the extra header says k=2, all measurement rows leave that extra column
+    empty, and the unit row provides a unit to move back to U.
+    """
+    if not table_data:
+        return table_data
+    source_table = [list(row) for row in table_data]
+    header_rows, data_start_idx = _collect_top_header_rows(source_table)
+    headers = _dedupe_headers(_merge_header_rows(header_rows))
+    if len(headers) < 4:
+        return table_data
+
+    u_column = len(headers) - 2
+    spill_column = len(headers) - 1
+    if _match_column_alias(headers[u_column])[0] != "cert_u":
+        return table_data
+    if not re.search(r"\bk\s*=\s*2\b", headers[spill_column], re.IGNORECASE):
+        return table_data
+
+    measurement_rows = [
+        row
+        for row in source_table[data_start_idx:]
+        if _classify_table_row(row, headers) == "data"
+    ]
+    if not measurement_rows:
+        return table_data
+    if any(
+        len(row) <= u_column
+        or not str(row[u_column] or "").strip()
+        or any(str(cell or "").strip() for cell in row[spill_column:])
+        for row in measurement_rows
+    ):
+        return table_data
+
+    repaired: list[list[str]] = []
+    for row_index, source_row in enumerate(source_table):
+        row = list(source_row)
+        if len(row) <= spill_column:
+            repaired.append(row)
+            continue
+
+        preceding = str(row[u_column] or "").strip()
+        trailing = str(row[spill_column] or "").strip()
+        if row_index == 0:
+            if not trailing:
+                return table_data
+            row[u_column] = f"{preceding} {trailing}".strip()
+        elif row_index < data_start_idx or _classify_table_row(source_row, headers) == "unit":
+            if trailing and preceding:
+                # Two populated neighboring unit/header cells could be two
+                # real columns; leave that ambiguous table for manual review.
+                return table_data
+            if trailing:
+                row[u_column] = row[spill_column]
+        elif trailing:
+            return table_data
+
+        row.pop(spill_column)
+        repaired.append(row)
+
+    return repaired
+
+
 def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list[dict]:
     """Override table parsing to carry forward unit rows into numeric cells."""
     if not table_data:
@@ -5209,6 +5573,9 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
         split_rows: list[dict] = []
         for segment_title, segment_data in embedded_segments:
             split_rows.extend(parse_table_to_rows(segment_data, segment_title))
+        # Segment-local indexes are not original HTML row indexes.
+        for row in split_rows:
+            row.get("__parser_meta", {}).pop("source_table_raw_row", None)
         return split_rows
 
     section_rule = _match_section_rule(project_title)
@@ -5259,6 +5626,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 section_rule=_match_section_rule(row_project_title),
             )
             if row:
+                row["__parser_meta"]["source_table_raw_row"] = 0
                 if source_header_units:
                     row["__parser_meta"]["source_header_units"] = source_header_units
                 row["__parser_meta"]["unit_inherited"] = _should_mark_unit_inherited(
@@ -5286,6 +5654,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 return [row]
         return []
 
+    table_data = _repair_split_k2_uncertainty_column(table_data)
     rows = []
     header_rows, data_start_idx = _collect_top_header_rows(table_data)
     headers = _dedupe_headers(_merge_header_rows(header_rows))
@@ -5432,6 +5801,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
             )
             if not row_data:
                 continue
+            row_data["__parser_meta"]["source_table_raw_row"] = data_start_idx + relative_index
             if has_pulse_amplitude and _PULSE_AMPLITUDE_VALUE.fullmatch(details.get(headers[0], "")):
                 row_data["__parser_meta"]["pulse_amplitude_header"] = headers[0]
             if source_header_units:
@@ -5456,7 +5826,7 @@ def parse_table_to_rows(table_data: list[list[str]], project_title: str) -> list
                 row_data["__parser_meta"]["header_rules"],
                 section_rule=row_data["__parser_meta"]["section_rule"],
             )
-            rows.append(row_data)
+            rows.extend(_expand_parallel_channel_measurement_row(row_data, headers))
 
     _annotate_nominal_reference_error_convention(rows)
     _apply_table_nominal_derivations(rows)
@@ -5518,6 +5888,32 @@ def parse_md_to_json(
         context.meta_debug,
         context.blocks,
     )
+    if "PDF_PARSE_FALLBACK: pymupdf-text" in md_text[:1200]:
+        result["__document_parser_meta"]["pdf_text_fallback"] = True
+    table_warnings = []
+    warning_matches = re.finditer(r"<!-- TABLE_CELL_WARNINGS_BASE64:(.*?) -->", md_text)
+    for warning_match in warning_matches:
+        try:
+            warnings = json.loads(base64.b64decode(warning_match.group(1), validate=True))
+            if not isinstance(warnings, list):
+                raise ValueError("table warning metadata must be a list")
+            table_warnings.extend(warnings)
+        except (ValueError, UnicodeError):
+            table_warnings.append({"reason": "warning_metadata_invalid"})
+    if table_warnings:
+        result["__document_parser_meta"]["table_cell_warnings"] = table_warnings
+    table_resolutions = []
+    resolution_matches = re.finditer(r"<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:(.*?) -->", md_text)
+    for resolution_match in resolution_matches:
+        try:
+            resolutions = json.loads(base64.b64decode(resolution_match.group(1), validate=True))
+            if not isinstance(resolutions, list):
+                raise ValueError("table warning resolution metadata must be a list")
+            table_resolutions.extend(item for item in resolutions if isinstance(item, dict))
+        except (ValueError, UnicodeError):
+            result["__document_parser_meta"]["table_cell_warning_resolution_metadata_invalid"] = True
+    if table_resolutions:
+        result["__document_parser_meta"]["table_cell_warning_resolutions"] = table_resolutions
 
     if out_dir:
         out_dir = Path(out_dir)

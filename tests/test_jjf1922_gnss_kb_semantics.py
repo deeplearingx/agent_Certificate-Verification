@@ -1,5 +1,6 @@
 from langchain_app.checks.parameter.foundation.contracts import infer_semantic_subtype
 from langchain_app.checks.parameter.knowledge.semantic import infer_kb_capability
+from langchain_app.checks.parameter.knowledge.semantic import select_basis_with_audit
 from langchain_app.checks.parameter.parsing.parser_domain import (
     _parse_range_to_base_units,
     _parse_value_to_base_unit,
@@ -60,6 +61,42 @@ def test_power_linearity_is_not_output_power_level_subtype():
     assert cert_subtype == "power_linearity"
     assert kb_subtype == "power_range"
     assert cert_subtype != kb_subtype
+
+
+def test_power_stability_and_level_control_are_not_output_power_range():
+    for label, expected in [("功率稳定度(Stability of Power)", "power_stability"),
+                            ("信号电平控制(Levecon)", "power_level_control")]:
+        subtype, _, _ = infer_semantic_subtype("power_accuracy", section_label=label, unit_family="voltage_power")
+        assert subtype == expected
+    assert infer_kb_capability(_entry("功率范围", "(-130～-20)dBm", "U=0.2dB")).semantic_subtype == "power_range"
+    assert infer_kb_capability(_entry("功率稳定度", "0～2dB", "U=0.2dB")).semantic_subtype == "power_stability"
+    assert infer_kb_capability(_entry("信号电平控制", "0～2dB", "U=0.2dB")).semantic_subtype == "power_level_control"
+
+
+def test_stability_cannot_select_output_level_range_as_its_capability():
+    entry = _entry("功率范围", "(-130～-20)dBm，1000MHz～3000MHz", "U=0.2dB")
+    result = select_basis_with_audit(
+        param_name="功率稳定度(Stability of Power)",
+        section_label="功率稳定度(Stability of Power)",
+        point_text="频率 1561 MHz 测量值 0.10 dB",
+        cert_u="0.20 dB", kb_entries=[entry], basis_code="JJF1922",
+        measure_value="0.10 dB", reference_value="", error_value="", point_value="",
+    )
+    assert result.selected_candidate is None
+    assert not result.selected
+
+
+def test_stability_can_select_matching_stability_capability():
+    entry = _entry("功率稳定度", "0～2dB", "U=0.1dB")
+    result = select_basis_with_audit(
+        param_name="功率稳定度(Stability of Power)",
+        section_label="功率稳定度(Stability of Power)",
+        point_text="测量值 0.10 dB", cert_u="0.20 dB", kb_entries=[entry],
+        basis_code="JJF1922", measure_value="0.10 dB", reference_value="",
+        error_value="", point_value="",
+    )
+    assert result.selected_candidate is not None
+    assert result.selected_candidate.semantic_subtype == "power_stability"
 
 
 def test_dbm_capability_scope_values_preserve_signed_logarithmic_scale():

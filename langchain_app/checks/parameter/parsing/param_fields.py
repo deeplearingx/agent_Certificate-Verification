@@ -92,10 +92,24 @@ def _build_measure_context_from_detail(detail: Dict[str, Any], param_name: str =
 def _extract_param_condition_text(param: Dict[str, Any]) -> str:
     contract = _get_parameter_contract(param)
     contract_condition_value = contract_source_value(contract, "condition_value")
+    condition_parts = []
     if contract_condition_value:
         header = contract_source_header(contract, "condition_value")
         label = header or contract_source_value(contract, "condition_axis") or "条件"
-        return f"{label}: {contract_condition_value}"
+        condition_parts.append(f"{label}: {contract_condition_value}")
+
+    normalized = _get_normalized_mapping(param)
+    for field_name, label in (
+        ("frequency_condition", "频率"),
+        ("offset_condition", "偏置"),
+        ("signal_condition", "信号"),
+        ("modulation_condition", "调制"),
+    ):
+        value = _coerce_text(normalized.get(field_name))
+        if value and not any(value == part.rsplit(": ", 1)[-1] for part in condition_parts):
+            condition_parts.append(f"{label}: {value}")
+    if condition_parts:
+        return "; ".join(condition_parts)
 
     source = _get_detail_mapping(param) or param
     if not isinstance(source, dict) or not source:
@@ -179,6 +193,9 @@ def _extract_param_condition_text(param: Dict[str, Any]) -> str:
 
 
 def _extract_param_measure_value(param: Dict[str, Any]) -> str:
+    planner_value = _planner_effective_field_value(param, "measure_value")
+    if planner_value:
+        return planner_value
     contract = _get_parameter_contract(param)
     # Tables headed ``标称值 / 标准值 / 误差`` describe the standard reading
     # against a nominal set point.  Keep that pair distinct so the source
@@ -377,6 +394,9 @@ def _point_value_can_serve_as_measure(
 
 
 def _extract_param_reference_value(param: Dict[str, Any]) -> str:
+    planner_value = _planner_effective_field_value(param, "reference_value")
+    if planner_value:
+        return planner_value
     contract = _get_parameter_contract(param)
     row_shape = _coerce_text(contract.get("row_shape"))
     contract_nominal = contract_source_value(contract, "nominal_value")
@@ -472,10 +492,16 @@ def _extract_param_error_value(param: Dict[str, Any]) -> str:
             or "误差" in _coerce_text(error_header)
         )
         if explicit_error_header:
+            planner_value = _planner_effective_field_value(param, "error_value")
+            if planner_value:
+                return planner_value
             return contract_error or _coerce_text(
                 _get_normalized_mapping(param).get("error_value")
             )
         return ""
+    planner_value = _planner_effective_field_value(param, "error_value")
+    if planner_value:
+        return planner_value
     if contract_error:
         return contract_error
 
@@ -528,6 +554,9 @@ def _extract_param_error_value(param: Dict[str, Any]) -> str:
 
 
 def _extract_param_point_value(param: Dict[str, Any]) -> str:
+    planner_value = _planner_effective_field_value(param, "point_value")
+    if planner_value:
+        return _normalize_point_value(planner_value)
     contract = _get_parameter_contract(param)
     contract_item = contract_source_value(contract, "item_label")
     if contract_item:
@@ -595,6 +624,11 @@ def _format_delta_value(delta: float, unit: str) -> str:
     return f"{rounded:.12g} {unit}".strip()
 
 
+def _planner_effective_field_value(param: Dict[str, Any], field_name: str) -> str:
+    fields = param.get("__planner_effective_fields") if isinstance(param, dict) else None
+    return _coerce_text(fields.get(field_name)) if isinstance(fields, dict) else ""
+
+
 def _derive_power_error_from_point_and_reference(param: Dict[str, Any]) -> str:
     point_value = _extract_param_point_value(param)
     reference_value = _extract_param_reference_value(param)
@@ -614,6 +648,9 @@ def _derive_power_error_from_point_and_reference(param: Dict[str, Any]) -> str:
 
 
 def _extract_param_limit_value(param: Dict[str, Any]) -> str:
+    planner_value = _planner_effective_field_value(param, "limit_value")
+    if planner_value:
+        return planner_value
     contract = _get_parameter_contract(param)
     contract_limit = contract_source_value(contract, "limit_value")
     if contract_limit:
@@ -646,6 +683,9 @@ def _extract_param_limit_value(param: Dict[str, Any]) -> str:
 
 
 def _extract_param_cert_u(param: Dict[str, Any]) -> str:
+    planner_value = _planner_effective_field_value(param, "cert_u")
+    if planner_value:
+        return _sanitize_cert_u_text(planner_value)
     contract = _get_parameter_contract(param)
     contract_u = contract_source_value(contract, "cert_u")
     if contract_u:

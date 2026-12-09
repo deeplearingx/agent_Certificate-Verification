@@ -12,6 +12,7 @@ import re
 import time
 import hashlib
 import logging
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from ..foundation.param_access import (
     _get_parameter_contract,
     _get_parser_meta,
 )
+from ..foundation.contracts import normalize_parameter_contract
 from ..parsing.param_fields import (
     _extract_param_measure_value,
     _extract_param_reference_value,
@@ -225,6 +227,13 @@ def _is_missing_like_planner_binding_value(value: Any) -> bool:
     }
 
 
+def _unapplied_planner_bindings(bound_values: Dict[str, str], normalized_fields: Dict[str, str]) -> Dict[str, str]:
+    return {
+        key: value for key, value in bound_values.items()
+        if _coerce_text(value).strip() != _coerce_text(normalized_fields.get(key)).strip()
+    }
+
+
 def _apply_planner_field_bindings(
     *,
     decision: Any,
@@ -263,6 +272,102 @@ def _apply_planner_field_bindings(
     if skipped_headers:
         return True, f"planner field bindings accepted (skipped empty: {', '.join(skipped_headers)})", bound_values, "; ".join(condition_parts)
     return True, "planner field bindings accepted", bound_values, "; ".join(condition_parts)
+
+
+def _prepare_planner_effective_param(
+    *,
+    param: Dict[str, Any],
+    bound_values: Dict[str, str],
+    decision: Any,
+    normalized_fields: Dict[str, str],
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, str]]]:
+    """Copy validated source-cell bindings into the fields used by judgment.
+
+    The source row is kept intact for evidence. Only the copied parameter
+    contract/normalized fields are changed, so downstream selection and
+    deterministic range/error/uncertainty checks all evaluate the same values.
+    """
+    effective_param = deepcopy(param)
+    if not bound_values:
+        return effective_param, {}
+
+    raw_source = _planner_raw_field_source(param)
+    raw_bindings = model_dump_compat(decision).get("field_bindings") or {}
+    provenance: Dict[str, Dict[str, str]] = {}
+    contract_field_by_target = {
+        "measure_value": "measure_value",
+        "reference_value": "reference_value",
+        "error_value": "error_value",
+        "cert_u": "cert_u",
+        "point_value": "item_label",
+        "condition_value": "condition_value",
+    }
+    condition_axis_by_target = {
+        "frequency_condition": "frequency",
+        "offset_condition": "offset",
+        "signal_condition": "signal",
+        "modulation_condition": "modulation",
+    }
+    normalized = deepcopy(_get_normalized_mapping(param))
+    contract = normalize_parameter_contract(_get_parameter_contract(param))
+    contract_present = any(
+        isinstance(param.get(key), dict)
+        for key in ("__parameter_contract", "parameter_contract")
+    )
+    condition_slot_bindings: List[Tuple[str, str, str]] = []
+
+    for target, value in bound_values.items():
+        source_header = _coerce_text(raw_bindings.get(target))
+        source_value = _coerce_text(raw_source.get(source_header)) if source_header else ""
+        if not source_header or source_value != _coerce_text(value):
+            # _apply_planner_field_bindings already checked this. Keep this
+            # second check at the application boundary to make stale or
+            # malformed proposals fail closed.
+            continue
+        provenance[target] = {
+            "source_header": source_header,
+            "source_value": source_value,
+            "previous_value": _coerce_text(normalized_fields.get(target)),
+        }
+        normalized[target] = value
+        contract_field = contract_field_by_target.get(target)
+        if contract_field:
+            contract[contract_field] = value
+            source_headers = dict(contract.get("source_headers") or {})
+            source_headers[contract_field] = source_header
+            contract["source_headers"] = source_headers
+        elif target in condition_axis_by_target:
+            condition_slot_bindings.append((target, value, source_header))
+
+    if condition_slot_bindings:
+        distinct_values = {value for _, value, _ in condition_slot_bindings}
+        if len(distinct_values) == 1 and not contract.get("condition_value"):
+            target, value, source_header = condition_slot_bindings[0]
+            contract["condition_value"] = value
+            contract["condition_axis"] = condition_axis_by_target[target]
+            source_headers = dict(contract.get("source_headers") or {})
+            source_headers["condition_value"] = source_header
+            contract["source_headers"] = source_headers
+
+    effective_param["__normalized_fields"] = normalized
+    effective_param["__planner_effective_fields"] = dict(bound_values)
+    if isinstance(effective_param.get("normalized_fields"), dict):
+        effective_param["normalized_fields"] = deepcopy(normalized)
+    if contract_present or condition_slot_bindings:
+        if isinstance(effective_param.get("parameter_contract"), dict):
+            existing = deepcopy(effective_param["parameter_contract"])
+            existing.update(contract)
+            effective_param["parameter_contract"] = existing
+        if isinstance(effective_param.get("__parameter_contract"), dict):
+            existing = deepcopy(effective_param["__parameter_contract"])
+            existing.update(contract)
+            effective_param["__parameter_contract"] = existing
+        if not any(
+            isinstance(effective_param.get(key), dict)
+            for key in ("__parameter_contract", "parameter_contract")
+        ):
+            effective_param["__parameter_contract"] = contract
+    return effective_param, provenance
 
 
 def _build_planner_selection_context(
@@ -867,6 +972,7 @@ def _run_parameter_semantic_auditor(
         selection_result,
         limit=parameter_semantic_auditor_candidate_limit(cfg),
     )
+    request_started = time.perf_counter()
     request_result = request_semantic_auditor_decision(
         llm_client=llm_client,
         criterion=criterion,
@@ -881,6 +987,7 @@ def _run_parameter_semantic_auditor(
         semantic_whitelist=semantic_whitelist,
         suspicion_signals=signals,
     )
+    request_elapsed_ms = round((time.perf_counter() - request_started) * 1000, 1)
     validation_ok, validation_reason, sanitized = validate_semantic_auditor_decision(
         request_result=request_result,
         semantic_whitelist=semantic_whitelist,
@@ -924,12 +1031,19 @@ def _run_parameter_semantic_auditor(
             "selected_target_relation": _coerce_text(getattr(getattr(selection_result, "audit", None), "selected_target_relation", "")),
         },
         "parser_meta": parser_meta,
+        "certificate_source": {
+            key: parser_meta.get(key)
+            for key in ("source_page", "source_table", "source_table_row", "source_bbox")
+            if parser_meta.get(key) is not None
+        },
         "normalized_fields": normalized_fields,
         "candidate_summaries": candidate_summaries,
         "semantic_whitelist": list(semantic_whitelist),
         "client": client_state,
         "request": {
             "ok": request_result.request_ok,
+            "attempt_count": 0 if request_result.error_stage in {"client_missing", "client_init"} else 1,
+            "elapsed_ms": request_elapsed_ms,
             "error_stage": _coerce_text(request_result.error_stage),
             "error_code": _coerce_text(request_result.error_code),
             "error_message": _coerce_text(request_result.error_message),
@@ -1075,6 +1189,7 @@ def _run_parameter_planner(
         same_basis_pool=same_basis_pool,
         limit=max(candidate_limit, min(len(same_basis_pool), 50)),
     )
+    request_started = time.perf_counter()
     request_result = request_planner_decision(
         llm_client=llm_client,
         criterion=criterion,
@@ -1087,6 +1202,7 @@ def _run_parameter_planner(
         candidate_summaries=candidate_summaries,
         semantic_whitelist=semantic_whitelist,
     )
+    request_elapsed_ms = round((time.perf_counter() - request_started) * 1000, 1)
     validation_ok, validation_reason, sanitized_decision = validate_planner_decision(
         request_result=request_result,
         semantic_whitelist=semantic_whitelist,
@@ -1117,6 +1233,9 @@ def _run_parameter_planner(
         "client": client_state,
         "request": {
             "ok": request_result.request_ok,
+            "attempt_count": int(getattr(request_result, "attempt_count", 0) or 0),
+            "retried_structured_parse": bool(getattr(request_result, "retried_structured_parse", False)),
+            "elapsed_ms": request_elapsed_ms,
             "error_stage": _coerce_text(request_result.error_stage),
             "error_code": _coerce_text(request_result.error_code),
             "error_message": _coerce_text(request_result.error_message),
@@ -1211,10 +1330,35 @@ def _run_parameter_planner(
             trace=trace,
         )
 
-    planned_measure_val = bound_values.get("measure_value", measure_val)
-    planned_reference_val = bound_values.get("reference_value", reference_val)
-    planned_error_val = bound_values.get("error_value", error_val)
-    planned_point_val = bound_values.get("point_value", point_value if point_value != "N/A" else "")
+    planned_param, binding_provenance = _prepare_planner_effective_param(
+        param=param,
+        bound_values=bound_values,
+        decision=sanitized_decision,
+        normalized_fields=normalized_fields,
+    )
+    trace["bindings"]["provenance"] = binding_provenance
+    if len(binding_provenance) != len(bound_values):
+        binding_ok = False
+        binding_reason = "planner field binding source changed before application"
+        summary["planner_reason"] = binding_reason
+        attached_result = _attach_planner_summary(selection_result, trace_id=trace_id, planner_summary=summary)
+        trace["summary"] = summary
+        return PlannerExecutionResult(
+            selection_result=attached_result,
+            selected_candidate=default_selected_candidate,
+            selected_kb=default_selected_kb,
+            selection_context=selection_context,
+            note=_format_explanation_block(_planner_note_lines(summary)),
+            trace=trace,
+        )
+
+    planned_measure_val = _extract_param_measure_value(planned_param)
+    planned_reference_val = _extract_param_reference_value(planned_param)
+    planned_error_val = _extract_param_error_value(planned_param)
+    planned_cert_u = _extract_param_cert_u(planned_param)
+    planned_point_val = _extract_param_point_value(planned_param) or (
+        point_value if point_value != "N/A" else ""
+    )
     planned_selection_context = _build_planner_selection_context(
         original_point_blob=point_blob,
         point_value=planned_point_val,
@@ -1259,7 +1403,7 @@ def _run_parameter_planner(
             planner_prior_result = select_basis_with_audit(
                 param_name=param_name,
                 point_text=planned_selection_context,
-                cert_u=_extract_param_cert_u(param),
+                cert_u=planned_cert_u,
                 kb_entries=planner_prior_entries,
                 basis_code=criterion,
                 section_label=param_name,
@@ -1267,8 +1411,8 @@ def _run_parameter_planner(
                 reference_value=planned_reference_val,
                 error_value=planned_error_val,
                 point_value=planned_point_val,
-                parameter_contract=_get_parameter_contract(param),
-                parser_meta=_get_parser_meta(param),
+                parameter_contract=_get_parameter_contract(planned_param),
+                parser_meta=_get_parser_meta(planned_param),
                 semantic_target_override=sanitized_decision.semantic_target,
                 candidate_target_preference=replay_target_preference,
                 llm_nominated_candidate_ids=list(sanitized_decision.candidate_ids),
@@ -1290,7 +1434,7 @@ def _run_parameter_planner(
         retry_result = select_basis_with_audit(
             param_name=param_name,
             point_text=planned_selection_context,
-            cert_u=_extract_param_cert_u(param),
+            cert_u=planned_cert_u,
             kb_entries=same_basis_entries or kb_items,
             basis_code=criterion,
             section_label=param_name,
@@ -1298,8 +1442,8 @@ def _run_parameter_planner(
             reference_value=planned_reference_val,
             error_value=planned_error_val,
             point_value=planned_point_val,
-            parameter_contract=_get_parameter_contract(param),
-            parser_meta=_get_parser_meta(param),
+            parameter_contract=_get_parameter_contract(planned_param),
+            parser_meta=_get_parser_meta(planned_param),
             semantic_target_override=sanitized_decision.semantic_target,
             candidate_target_preference=replay_target_preference,
             llm_nominated_candidate_ids=list(sanitized_decision.candidate_ids),
@@ -1334,6 +1478,7 @@ def _run_parameter_planner(
         cfg=cfg,
         assessment=assessment,
     )
+    changed_bindings = _unapplied_planner_bindings(bound_values, normalized_fields)
     trace["live"] = {
         "allowed": live_allowed,
         "reason": live_reason,
@@ -1361,7 +1506,10 @@ def _run_parameter_planner(
     elif live_allowed:
         summary["planner_reason"] = sanitized_decision.reason or live_reason
     else:
-        summary["planner_reason"] = sanitized_decision.reason or live_reason
+        summary["planner_reason"] = (
+            live_reason if changed_bindings and trace.get("unapplied_bindings")
+            else sanitized_decision.reason or live_reason
+        )
 
     trace["summary"] = summary
 
@@ -1375,6 +1523,8 @@ def _run_parameter_planner(
             trace_id=trace_id,
             planner_summary=summary,
         )
+        if binding_provenance:
+            trace["applied_field_bindings"] = binding_provenance
         return PlannerExecutionResult(
             selection_result=attached_retry_result,
             selected_candidate=retry_candidate,
@@ -1382,6 +1532,8 @@ def _run_parameter_planner(
             selection_context=planned_selection_context,
             note=_format_explanation_block(_planner_note_lines(summary)),
             trace=trace,
+            effective_param=planned_param,
+            applied_field_bindings=binding_provenance,
         )
 
     trace["final"] = {

@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import mimetypes
 import os
 import re
 import shutil
+
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+mimetypes.add_type("application/wasm", ".wasm")
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +16,10 @@ from threading import Event, Lock, Timer
 from typing import Any, Optional
 from urllib.parse import urlsplit
 from uuid import uuid4
+
+from langchain_app.windows_error_mode import suppress_windows_crash_dialogs
+
+suppress_windows_crash_dialogs()
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
@@ -22,6 +32,7 @@ from langchain_app.utils import AppConfig, get_app_config
 from api import task_store
 from api import cnas_uploads
 from api import model_settings
+from api import system_settings
 from api.analytics import CHECKS, build_analytics, classify_check, overall_outcome
 from api.knowledge_catalog import describe_catalog
 
@@ -51,6 +62,18 @@ EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="verify-api")
 EMBEDDER_LOCK = Lock()
 EMBEDDER_CACHE: dict[str, Any] = {}
 CNAS_SYNC_LOCK = Lock()
+STEM_LOCKS_GUARD = Lock()
+STEM_LOCKS: dict[str, Lock] = {}
+
+
+def _get_stem_lock(stem: str) -> Lock:
+    key = str(stem or "").strip().lower()
+    with STEM_LOCKS_GUARD:
+        lock = STEM_LOCKS.get(key)
+        if lock is None:
+            lock = Lock()
+            STEM_LOCKS[key] = lock
+        return lock
 
 
 class HealthResponse(BaseModel):
@@ -108,6 +131,19 @@ class VerificationSettingsUpdate(BaseModel):
     model: str
     api_key: str = ""
     api_base: Optional[str] = None
+
+
+class SystemSettingsUpdate(BaseModel):
+    llm: Optional[dict[str, Any]] = None
+    verification: Optional[dict[str, Any]] = None
+    paths: Optional[dict[str, Any]] = None
+
+
+class LlmConnectionTestRequest(BaseModel):
+    provider: str = "server"
+    model: str = ""
+    api_key: str = ""
+    api_base: str = ""
 
 
 class ReviewRequest(BaseModel):
@@ -452,34 +488,41 @@ def _run_verification_task(task_id: str) -> None:
             final_state["value"] = state
             _update_task(task_id, checks=state.get_all_results())
 
-        report = run_verification(
-            pdf_file_path=pdf_path,
-            config=config,
-            hooks=_task_hooks(task_id),
-            stop_event=stop_event,
-            embedder=embedder,
-            on_result=_capture_result,
-        )
+        with _get_stem_lock(pdf_path.stem):
+            report = run_verification(
+                pdf_file_path=pdf_path,
+                config=config,
+                hooks=_task_hooks(task_id),
+                stop_event=stop_event,
+                embedder=embedder,
+                on_result=_capture_result,
+            )
 
-        with TASK_LOCK:
-            timed_out = TASKS.get(task_id, {}).get("status") == "failed"
+            with TASK_LOCK:
+                timed_out = TASKS.get(task_id, {}).get("status") == "failed"
 
-        if timed_out:
-            # The worker may finish after the watchdog has already exposed a
-            # terminal timeout to the client.  Do not overwrite that status or
-            # publish a late report as if the task had succeeded.
-            return
+            if timed_out:
+                # The worker may finish after the watchdog has already exposed a
+                # terminal timeout to the client.  Do not overwrite that status or
+                # publish a late report as if the task had succeeded.
+                return
 
-        if stop_event.is_set():
-            if report:
-                _save_report(task_id, config, pdf_path, report)
-            _update_task(task_id, status="cancelled", current_step="cancelled")
-            return
+            if stop_event.is_set():
+                if report:
+                    _save_report(task_id, config, pdf_path, report)
+                _update_task(task_id, status="cancelled", current_step="cancelled")
+                return
 
-        if not report:
-            raise RuntimeError("Verification finished without producing a report.")
+            if not report:
+                raise RuntimeError("Verification finished without producing a report.")
 
-        _save_report(task_id, config, pdf_path, report)
+            completed_state = final_state.get("value")
+            if completed_state is not None and getattr(completed_state, "errors", None):
+                # A graph can produce a partial report after a parser/check error.
+                # Preserve the earlier report and expose this task as failed.
+                raise RuntimeError("核验未完成，请查看任务中的错误信息。")
+
+            _save_report(task_id, config, pdf_path, report)
         with TASK_LOCK:
             if TASKS.get(task_id, {}).get("status") == "failed":
                 return
@@ -500,7 +543,9 @@ def _run_verification_task(task_id: str) -> None:
                 )
         else:
             _append_task_message(task_id, "warnings", "未能识别证书编号，本次记录未参与重复替换。")
-    except Exception as exc:
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+            raise
         with TASK_LOCK:
             if TASKS.get(task_id, {}).get("status") == "failed":
                 return
@@ -597,8 +642,16 @@ def _complete_dry_run_task(task_id: str) -> None:
         task.get("config_overrides", {}).pop("api_key", None)
 
 
-@APP.get("/", response_model=HealthResponse)
-def root() -> HealthResponse:
+def _serve_frontend_enabled() -> bool:
+    return os.getenv("DOC_VERIFICATION_SERVE_FRONTEND", "0").strip().lower() in {"1", "true", "yes", "on"}
+
+
+@APP.get("/")
+def root() -> Any:
+    if _serve_frontend_enabled():
+        dist_index = get_app_config().root_dir / "frontend" / "dist" / "index.html"
+        if dist_index.is_file():
+            return FileResponse(dist_index)
     return HealthResponse(
         status="ok",
         service="document-verification-api",
@@ -666,6 +719,53 @@ def save_verification_settings(request: VerificationSettingsUpdate) -> Verificat
     except ValueError as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
     return verification_settings()
+
+
+@APP.get("/api/v1/system-settings")
+def get_system_settings() -> dict[str, Any]:
+    config = get_app_config()
+    return system_settings.read_system_settings(config)
+
+
+@APP.put("/api/v1/system-settings")
+def update_system_settings(request: SystemSettingsUpdate) -> dict[str, Any]:
+    config = get_app_config()
+    payload = request.model_dump(exclude_none=True)
+    previous_embed = str(config.embed_model_path)
+    try:
+        updated = system_settings.save_system_settings(config, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if str(get_app_config().embed_model_path) != previous_embed:
+        with EMBEDDER_LOCK:
+            EMBEDDER_CACHE.clear()
+    return updated
+
+
+@APP.post("/api/v1/system-settings/test-llm")
+async def test_system_llm_connection(request: LlmConnectionTestRequest) -> dict[str, Any]:
+    config = get_app_config()
+    try:
+        return await run_in_threadpool(
+            system_settings.test_llm_connection,
+            config,
+            provider=request.provider,
+            model=request.model,
+            api_key=request.api_key,
+            api_base=request.api_base,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@APP.get("/api/v1/system-settings/diagnostics")
+async def get_system_diagnostics() -> dict[str, Any]:
+    config = get_app_config()
+    return await run_in_threadpool(
+        system_settings.collect_environment_diagnostics,
+        config,
+        {**_KB_CONFIG, "cnas": _CNAS_KB_CONFIG},
+    )
 
 
 @APP.get("/api/v1/overview")
@@ -1185,6 +1285,26 @@ async def sync_knowledge_base(
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@APP.get("/{full_path:path}", include_in_schema=False)
+def serve_spa_fallback(full_path: str) -> FileResponse:
+    if (
+        not _serve_frontend_enabled()
+        or full_path.startswith("api/")
+        or full_path in {"api", "docs", "redoc", "openapi.json"}
+    ):
+        raise HTTPException(status_code=404, detail="Not Found")
+    dist_dir = (get_app_config().root_dir / "frontend" / "dist").resolve()
+    if not (dist_dir / "index.html").is_file():
+        raise HTTPException(status_code=404, detail="Not Found")
+    if full_path:
+        candidate = (dist_dir / full_path).resolve()
+        if candidate.is_relative_to(dist_dir) and candidate.is_file():
+            if candidate.suffix.lower() == ".mjs":
+                return FileResponse(candidate, media_type="application/javascript")
+            return FileResponse(candidate)
+    return FileResponse(dist_dir / "index.html")
 
 
 app = APP

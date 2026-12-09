@@ -1,12 +1,13 @@
 import { lazy, Suspense, useState } from 'react'
 import { Button, Layout, Menu, Skeleton } from 'antd'
-import { BarChartOutlined, BookOutlined, FileTextOutlined, MenuFoldOutlined, MenuUnfoldOutlined, UploadOutlined } from '@ant-design/icons'
+import { BarChartOutlined, BookOutlined, FileTextOutlined, MenuFoldOutlined, MenuUnfoldOutlined, SettingOutlined, UploadOutlined } from '@ant-design/icons'
 import { Link, Navigate, Route, Routes, useLocation } from 'react-router'
 const OverviewPage = lazy(() => import('./pages/OverviewPage'))
 const UploadPage = lazy(() => import('./pages/UploadPage'))
 const RecordsPage = lazy(() => import('./pages/RecordsPage'))
 const DetailPage = lazy(() => import('./pages/DetailPage'))
 const KnowledgePage = lazy(() => import('./pages/KnowledgePage'))
+const SettingsPage = lazy(() => import('./pages/SettingsPage'))
 
 const { Header, Sider, Content } = Layout
 
@@ -33,6 +34,7 @@ export default function App() {
           { key: '/workbench/upload', icon: <UploadOutlined />, label: <Link to="/workbench/upload">任务上传</Link> },
           { key: '/workbench/records', icon: <FileTextOutlined />, label: <Link to="/workbench/records">证书记录</Link> },
           { key: '/workbench/knowledge', icon: <BookOutlined />, label: <Link to="/workbench/knowledge">知识库</Link> },
+          { key: '/workbench/settings', icon: <SettingOutlined />, label: <Link to="/workbench/settings">系统设置</Link> },
         ]} />
       </Sider>}
       <Content className="content"><Suspense fallback={<div className="page"><Skeleton active /></div>}><Routes>
@@ -42,6 +44,7 @@ export default function App() {
         <Route path="/workbench/records" element={<RecordsPage />} />
         <Route path="/workbench/records/:id" element={<DetailPage />} />
         <Route path="/workbench/knowledge" element={<KnowledgePage />} />
+        <Route path="/workbench/settings" element={<SettingsPage />} />
         <Route path="*" element={<Navigate to="/overview" replace />} />
       </Routes></Suspense></Content>
     </Layout>

@@ -284,6 +284,10 @@ def _build_planner_slot_context(
                 "candidate_id": candidate_id,
                 "measured": _coerce_text(entry.get("measured")),
                 "capability_target": _coerce_text(entry.get("capability_target")),
+                "semantic_subtype": _coerce_text(entry.get("semantic_subtype")),
+                "result_quantity": _coerce_text(entry.get("result_quantity")),
+                "condition_axis": _coerce_text(entry.get("condition_axis")),
+                "condition_evidence": _coerce_text(entry.get("condition_evidence")),
             }
         )
         slot_to_candidate_id[index] = candidate_id
@@ -676,6 +680,22 @@ def _format_candidate_uncertainty(source: Dict[str, Any]) -> str:
     return _coerce_text(source.get("u_text"))
 
 
+def _candidate_source_value(source: Dict[str, Any], *keys: str) -> str:
+    for key in keys:
+        value = source.get(key)
+        if isinstance(value, dict):
+            value = next(
+                (value.get(nested) for nested in ("value", "text", "display", "raw") if value.get(nested) not in (None, "")),
+                "",
+            )
+        elif isinstance(value, (list, tuple)):
+            value = ", ".join(_coerce_text(item) for item in value if _coerce_text(item))
+        text = _coerce_text(value)
+        if text:
+            return text
+    return ""
+
+
 def build_candidate_summaries(
     selection_result: Any,
     *,
@@ -698,15 +718,32 @@ def build_candidate_summaries(
     summaries: List[Dict[str, str]] = []
     for candidate in ordered_candidates:
         source = getattr(candidate, "source", {}) or {}
+        if not isinstance(source, dict):
+            source = {}
+        condition_evidence = "; ".join(
+            f"{label}={value}"
+            for label, value in (
+                ("frequency", _candidate_source_value(source, "frequency", "frequency_hz", "frequency_value", "freq")),
+                ("channel", _candidate_source_value(source, "channel", "channel_value", "port")),
+                ("sampling_time", _candidate_source_value(source, "sampling_time", "sample_time", "gate_time", "取样时间")),
+                ("condition", _candidate_source_value(source, "condition_value", "condition", "conditions", "condition_text")),
+            )
+            if value
+        )
         summaries.append(
             {
                 "candidate_id": _coerce_text(getattr(candidate, "candidate_id", "")),
                 "measured": _coerce_text(getattr(candidate, "measured", "")),
+                "basis_code": _coerce_text(getattr(candidate, "basis_code", "") or _candidate_source_value(source, "basis_code", "standard_code", "standard")),
                 "capability_target": _coerce_text(getattr(candidate, "capability_target", "")),
                 "semantic_subtype": _coerce_text(getattr(candidate, "semantic_subtype", "")),
                 "unit_family": _coerce_text(getattr(candidate, "unit_family", "")),
                 "result_quantity": _coerce_text(getattr(candidate, "result_quantity", "")),
                 "condition_axis": _coerce_text(getattr(candidate, "condition_axis", "")),
+                "condition_value": _candidate_source_value(source, "condition_value", "condition", "condition_text"),
+                "condition_evidence": condition_evidence,
+                "source_title": _candidate_source_value(source, "source_title", "document_title", "title", "file_name"),
+                "source_page": _candidate_source_value(source, "source_page", "page", "page_number"),
                 "measure_range_text": _coerce_text(source.get("measure_range_text")),
                 "u_text": _format_candidate_uncertainty(source),
             }
@@ -735,6 +772,7 @@ def _build_prompt(
             "你是受约束的参数语义规划器。",
             "只能输出结构化规划，不得输出 PASS/FAIL。",
             "如果把握不足，必须 action=abstain。",
+            "仅可基于候选条目明确给出的测量量、单位、频点、通道、取样时间及范围作推荐；条件不对应或多个候选同样合理时必须 abstain。",
             f"依据: {criterion}",
             f"参数名: {param_name}",
             f"章节标签: {section_label}",

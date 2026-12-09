@@ -28,6 +28,7 @@ from langchain_app.checks.parameter.parameter import (
     _build_point_key,
     _merge_param_rows,
 )
+from langchain_app.checks.parameter.reporting.report_render import _summarize_structured_rows
 
 
 def _make_row(
@@ -79,6 +80,14 @@ def _make_row(
 
 
 class ParameterMultiBasisMergeTest(unittest.TestCase):
+    def test_policy_pass_count_survives_merge(self):
+        row = _make_row(
+            basis_code="JJF1282", status="PASS", point_key="p1",
+            reason="证书测量点带 ▽，按非CNAS认可范围规则跳过KB判定并判定PASS",
+        )
+        merged = _merge_param_rows([row])
+        self.assertEqual(_summarize_structured_rows(merged)["policy_pass"], 1)
+
     def test_merge_prefers_pass_over_fail(self):
         rows = [
             _make_row(basis_code="JJF1282", status="PASS", point_key="p1"),
@@ -150,6 +159,22 @@ class ParameterMultiBasisMergeTest(unittest.TestCase):
             measure_value="10 MHz",
         )
         self.assertNotEqual(key1, key2)
+
+    def test_same_source_row_is_stable_across_basis_display_fields(self):
+        kwargs = {"param": {"__cert_index": 7}, "param_name": "幅度", "point_value": "CH2"}
+        first = _build_point_key(**kwargs, match_value="10 V", measure_value="10 V")
+        second = _build_point_key(**kwargs, match_value="9.9 V", measure_value="9.9 V")
+        self.assertEqual(first, second)
+
+    def test_table_source_conflict_cannot_be_hidden_by_other_basis_pass(self):
+        warning = _make_row(basis_code="A", status="REVIEW", point_key="p1", reason="PDF 单元格冲突")
+        warning.review_reason_code = "TABLE_WAVE_AMPLITUDE_SOURCE_UNCONFIRMED"
+        warning.evidence_location = "PDF 第5页 / 表1"
+        passing = _make_row(basis_code="B", status="PASS", point_key="p1")
+        merged = _merge_param_rows([warning, passing])
+        self.assertEqual(merged[0].status, "REVIEW")
+        self.assertEqual(merged[0].review_reason_code, warning.review_reason_code)
+        self.assertEqual(merged[0].evidence_location, warning.evidence_location)
 
 
 if __name__ == "__main__":

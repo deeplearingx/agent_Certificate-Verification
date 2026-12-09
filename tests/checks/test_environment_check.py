@@ -5,6 +5,7 @@ from langchain_core.documents import Document
 
 from langchain_app.checks import environment as environment_module
 from langchain_app.retrieval.types import response_from_documents
+from langchain_app.utils.config import get_app_config
 
 
 class _StubTempService:
@@ -67,7 +68,10 @@ def test_environment_check_skips_llm_when_temperature_index_only_returns_blank_r
 
     report = environment_module.check_environment(str(json_path))
 
-    assert "温度环境知识库未返回有效记录" in report
+    assert "默认标准(政策兜底)" in report
+    assert "| 温度 | 15℃～30℃ | 19.6℃ | PASS |" in report
+    assert "| 湿度 | ≤80% | 47.0 % | PASS |" in report
+    assert "| 温差 | ≤2℃ | 单值记录(无区间温差) | PASS |" in report
     assert "20±5" not in report
     assert stub.calls == [
         {
@@ -246,9 +250,27 @@ def test_environment_check_reviews_when_no_same_basis_temperature_requirement(tm
 
     report = environment_module.check_environment(str(json_path))
 
-    assert "温度环境知识库未返回有效记录" in report
+    assert "默认标准(政策兜底)" in report
+    assert "| 温度 | 15℃～30℃ | 21.0℃ | PASS |" in report
     assert "JJG 965-2013 通信用光功率计检定规程" not in report
     assert "LLM辅助" not in report
+
+    # Default policy rejects out-of-range values with FAIL
+    bad_path = tmp_path / "bad_default.json"
+    bad_path.write_text(json.dumps({
+        "properties": {"证书列表": {"items": {"properties": {
+            "仪器名称": "函数信号发生器", "温度": "42℃", "相对湿度": "90%",
+            "校准依据": ["JJG 840-2015"],
+        }}}}
+    }, ensure_ascii=False), encoding="utf-8")
+    bad_report = environment_module.check_environment(str(bad_path))
+    assert "| 温度 | 15℃～30℃ | 42.0℃ | FAIL |" in bad_report
+    assert "| 湿度 | ≤80% | 90.0 % | FAIL |" in bad_report
+
+    # Explicit review mode keeps unavailable table as REVIEW
+    review_cfg = get_app_config().with_overrides(default_fallback_policy="review")
+    review_report = environment_module.check_environment(str(json_path), cfg=review_cfg)
+    assert "温度环境知识库未返回有效记录" in review_report
 
 
 def test_environment_reads_existing_columns_and_reviews_missing_delta(tmp_path, monkeypatch):

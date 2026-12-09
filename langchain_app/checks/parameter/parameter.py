@@ -502,6 +502,36 @@ def _resolve_cnas_scope(response: Any, basis_code_norm: str) -> tuple[str, str]:
     return "out_of_scope", "CNAS 检索正常，但未找到同一规程号的能力记录"
 
 
+def _filter_non_accredited_criteria(criteria: list, excluded: list) -> tuple[list, list]:
+    def matches(criterion: str, entry: str) -> bool:
+        if not extract_basis_code(entry) or norm_code(criterion) != norm_code(entry):
+            return False
+        criterion_year = re.search(r"-\s*(\d{4})\b", str(criterion))
+        entry_year = re.search(r"-\s*(\d{4})\b", str(entry))
+        return not (criterion_year and entry_year and criterion_year.group(1) != entry_year.group(1))
+
+    eligible = [item for item in criteria if not any(matches(item, entry) for entry in excluded)]
+    return eligible, [item for item in criteria if item not in eligible]
+
+
+def _feedback_document_key(data: Dict[str, Any], root: Dict[str, Any], json_file: str) -> str:
+    provenance = data.get("__parse_provenance", {}) if isinstance(data, dict) else {}
+    source = provenance.get("source_pdf", {}) if isinstance(provenance, dict) else {}
+    digest = _coerce_text(source.get("sha256"), "") if isinstance(source, dict) else ""
+    if re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        return digest.lower()
+    certificate_id = _coerce_text(root.get("证书编号"), "") if isinstance(root, dict) else ""
+    if certificate_id:
+        return certificate_id
+    try:
+        source_path = Path(json_file)
+        if source_path.is_file():
+            return hashlib.sha256(source_path.read_bytes()).hexdigest()
+    except OSError:
+        pass
+    return Path(json_file).stem
+
+
 def check_parameters(
     json_file: str,
     cfg: Optional[AppConfig] = None,
@@ -545,10 +575,17 @@ def check_parameters(
         criteria_list = [criteria_list]
     elif not isinstance(criteria_list, list):
         criteria_list = [str(criteria_list)]
+    non_accredited = root.get("非CNAS认可范围的技术依据") or []
+    if isinstance(non_accredited, str):
+        non_accredited = [non_accredited]
+    eligible_criteria, excluded_criteria = _filter_non_accredited_criteria(criteria_list, non_accredited)
+    if eligible_criteria:
+        criteria_list = eligible_criteria
     all_cert_params = collect_certificate_params(data)
     for cert_index, param in enumerate(all_cert_params, 1):
         if isinstance(param, dict):
             param["__cert_index"] = cert_index
+            param["__calibration_date"] = root.get("校准日期") or root.get("CALIBRATION_DATE") or ""
 
     print(f"[证书] {json_file}")
     print(f"[参数量] {len(all_cert_params)}")
@@ -631,6 +668,10 @@ def check_parameters(
     report_lines[len(report_lines) - 1:len(report_lines) - 1] = overview_rule_context.report_lines()
 
     document_review_reason = _resolve_document_parameter_review_reason(data, all_cert_params)
+    if excluded_criteria:
+        report_lines.insert(-1, "- 证书列出的非认可技术依据: " + "、".join(excluded_criteria))
+        if not eligible_criteria:
+            document_review_reason = "证书列出的技术依据均不在其 CNAS 认可范围内，需人工核验"
     if document_review_reason:
         report_lines.insert(
             len(report_lines) - 1,
@@ -806,7 +847,9 @@ def check_parameters(
                 # 使解析、纯规则和 fixture 测试不需要初始化 chromadb。
                 from langchain_app.retrieval.cnas import search_calibration_by_criterion
 
-                _cnas_resp = search_calibration_by_criterion(criterion, cfg, k=1)
+                _cnas_resp = search_calibration_by_criterion(
+                    criterion, cfg, k=1, embedding_function=embedder_obj
+                )
                 _cnas_scope_state, _cnas_scope_note = _resolve_cnas_scope(
                     _cnas_resp,
                     basis_code_norm,
@@ -1113,6 +1156,12 @@ def check_parameters(
                 report_lines.append("")
                 report_lines.append(section)
                 report_lines.append("")
+
+    source_document_key = _feedback_document_key(data, root, json_file)
+    for trace in all_planner_traces:
+        trace.setdefault("source_document_key", source_document_key)
+        if isinstance(root, dict):
+            trace.setdefault("certificate_id", _coerce_text(root.get("证书编号"), ""))
 
     try:
         _write_planner_trace_sidecar(json_file=json_file, cfg=cfg, traces=all_planner_traces)

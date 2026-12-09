@@ -75,6 +75,20 @@ def _coerce_bool(value: Any, default: bool) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _normalize_effective_date_policy(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if text in {"strict", "warn_only"}:
+        return text
+    return "strict"
+
+
+def _normalize_default_fallback_policy(value: Any) -> str:
+    text = str(value or "").strip().lower()
+    if text in {"pass", "review"}:
+        return text
+    return "pass"
+
+
 @dataclass(frozen=True)
 class AppConfig:
     """应用配置类 - 与原始项目完全兼容"""
@@ -126,6 +140,11 @@ class AppConfig:
     sync_collection_prefix: str = "_staging_"
     sync_kb_version: str = "1.0"
     sync_max_deletion_ratio: float = 0.3
+    cnas_effective_date_policy: str = "strict"
+    default_temp_range: str = "15℃～30℃"
+    default_humidity_range: str = "≤80%"
+    default_temp_delta: str = "≤2℃"
+    default_fallback_policy: str = "pass"
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -187,6 +206,15 @@ class AppConfig:
             sync_collection_prefix=_env_str("SYNC_COLLECTION_PREFIX", "_staging_"),
             sync_kb_version=_env_str("SYNC_KB_VERSION", "1.0"),
             sync_max_deletion_ratio=_env_float("SYNC_MAX_DELETION_RATIO", 0.3),
+            cnas_effective_date_policy=_normalize_effective_date_policy(
+                _env_str("CNAS_EFFECTIVE_DATE_POLICY", "strict")
+            ),
+            default_temp_range=_env_str("DEFAULT_TEMP_RANGE", "15℃～30℃"),
+            default_humidity_range=_env_str("DEFAULT_HUMIDITY_RANGE", "≤80%"),
+            default_temp_delta=_env_str("DEFAULT_TEMP_DELTA", "≤2℃"),
+            default_fallback_policy=_normalize_default_fallback_policy(
+                _env_str("DEFAULT_FALLBACK_POLICY", "pass")
+            ),
         )
 
     @classmethod
@@ -313,6 +341,21 @@ class AppConfig:
             sync_max_deletion_ratio=float(
                 _get("SYNC_MAX_DELETION_RATIO", _get("sync_max_deletion_ratio", 0.3))
             ),
+            cnas_effective_date_policy=_normalize_effective_date_policy(
+                _get("CNAS_EFFECTIVE_DATE_POLICY", _get("cnas_effective_date_policy", "strict"))
+            ),
+            default_temp_range=str(
+                _get("DEFAULT_TEMP_RANGE", _get("default_temp_range", "15℃～30℃"))
+            ),
+            default_humidity_range=str(
+                _get("DEFAULT_HUMIDITY_RANGE", _get("default_humidity_range", "≤80%"))
+            ),
+            default_temp_delta=str(
+                _get("DEFAULT_TEMP_DELTA", _get("default_temp_delta", "≤2℃"))
+            ),
+            default_fallback_policy=_normalize_default_fallback_policy(
+                _get("DEFAULT_FALLBACK_POLICY", _get("default_fallback_policy", "pass"))
+            ),
         )
 
     def ensure_directories(self) -> "AppConfig":
@@ -402,6 +445,11 @@ class AppConfig:
             SYNC_COLLECTION_PREFIX=self.sync_collection_prefix,
             SYNC_KB_VERSION=self.sync_kb_version,
             SYNC_MAX_DELETION_RATIO=self.sync_max_deletion_ratio,
+            CNAS_EFFECTIVE_DATE_POLICY=self.cnas_effective_date_policy,
+            DEFAULT_TEMP_RANGE=self.default_temp_range,
+            DEFAULT_HUMIDITY_RANGE=self.default_humidity_range,
+            DEFAULT_TEMP_DELTA=self.default_temp_delta,
+            DEFAULT_FALLBACK_POLICY=self.default_fallback_policy,
         )
 
 

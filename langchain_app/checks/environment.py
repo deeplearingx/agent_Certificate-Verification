@@ -219,8 +219,15 @@ def _check_value_in_range(
                 "deterministic": True,
                 "detail": f"证书{item_name}{'符合' if passed else '超出'}知识库限制{required_text}"}
 
-    if item_name == "温差" and re.fullmatch(r"[±+]?\d+(?:\.\d+)?", compact):
-        req_range = (0.0, abs(float(compact.lstrip("±"))))
+    if item_name == "温差":
+        m_delta = re.fullmatch(
+            r"(?:温度变化)?(?:不超过|不大于|小于等于|≤|<=|<)?\s*[±+]?\s*(\d+(?:\.\d+)?)",
+            compact,
+        )
+        if m_delta:
+            req_range = (0.0, abs(float(m_delta.group(1))))
+        else:
+            req_range = _parse_range(required_text)
     else:
         req_range = _parse_range(required_text)
     if req_range is None:
@@ -260,6 +267,86 @@ def _render_deterministic_environment_table(
         )
     header = "| 项目 | 要求 | 实际 | 判定 | 说明 |\n| --- | --- | --- | --- | --- |\n"
     return header + "\n".join(rows)
+
+
+def _evaluate_environment_values(
+    current_temp_vals: List[float],
+    current_hum_vals: List[float],
+    temp_req: str,
+    hum_req: str,
+    range_req: str,
+    *,
+    single_point_delta_pass: bool = True,
+) -> tuple[dict, dict, dict]:
+    """Compare certificate temperature, humidity, and delta against requirements."""
+    current_temp_val = min(current_temp_vals) if current_temp_vals else None
+    temp_result = _check_value_in_range(
+        current_temp_val,
+        temp_req,
+        "温度",
+        "℃",
+        cert_upper=max(current_temp_vals) if len(current_temp_vals) > 1 else None,
+    )
+    hum_result = _check_value_in_range(
+        min(current_hum_vals) if current_hum_vals else None,
+        hum_req,
+        "湿度",
+        "%",
+        cert_upper=max(current_hum_vals) if len(current_hum_vals) > 1 else None,
+    )
+    range_cert_val = (
+        (max(current_temp_vals) - min(current_temp_vals))
+        if len(current_temp_vals) >= 2
+        else None
+    )
+    if range_cert_val is None and current_temp_val is not None and single_point_delta_pass:
+        range_result = {
+            "pass": True,
+            "required": range_req or "不适用",
+            "actual": "单值记录(无区间温差)",
+            "deterministic": True,
+            "detail": "证书为单值温度记录，不涉及区间温差，默认通过",
+        }
+    else:
+        range_result = _check_value_in_range(range_cert_val, range_req, "温差", "℃")
+    return temp_result, hum_result, range_result
+
+
+def _render_default_environment_fallback_section(
+    code: str,
+    diag_code_value: str,
+    cfg: AppConfig,
+    current_temp_vals: List[float],
+    current_hum_vals: List[float],
+) -> str:
+    """Render environment verification result using default thresholds."""
+    temp_req = getattr(cfg, "default_temp_range", "15℃～30℃")
+    hum_req = getattr(cfg, "default_humidity_range", "≤80%")
+    delta_req = getattr(cfg, "default_temp_delta", "≤2℃")
+    temp_result, hum_result, range_result = _evaluate_environment_values(
+        current_temp_vals,
+        current_hum_vals,
+        temp_req,
+        hum_req,
+        delta_req,
+    )
+    deterministic_table = _render_deterministic_environment_table(
+        temp_result, hum_result, range_result
+    )
+    fail_note = (
+        "> **FAIL** 证书环境条件明确超出默认要求范围\n"
+        if any(
+            r.get("deterministic") and not r.get("pass")
+            for r in (temp_result, hum_result, range_result)
+        )
+        else ""
+    )
+    return (
+        f"## 依据 {code} 核验结果（默认标准兜底）：\n"
+        f"> **默认标准(政策兜底):** 温度知识库未匹配到与 {code} 对应的有效要求（诊断码: {diag_code_value}），"
+        f"已按默认环境条件（温度 {temp_req}，相对湿度 {hum_req}，温差 {delta_req}）核验。\n"
+        f"{fail_note}{deterministic_table}\n"
+    )
 
 
 # ========== LLM 调用模块 ==========
@@ -413,7 +500,9 @@ def check_environment(
             model_name=model_name, criterion=criterion,
         )
 
-        # Phase 2: METADATA_INCOMPLETE → REVIEW，不送入确定性比较或 LLM
+        fallback_policy = getattr(cfg, "default_fallback_policy", "pass")
+
+        # Phase 2: METADATA_INCOMPLETE → 按策略默认兜底或 REVIEW，不送入 LLM
         if diag.code == DiagnosticCode.METADATA_INCOMPLETE and db_entries:
             report.add_section(f"## 依据 {code} 向量数据库检索结果：")
             report.add_section(f"> **知识库版本:** {cfg.sync_kb_version} | **检索来源:** {_retrieval_source_label(temp_response.collection)} | **诊断码:** {diag.code.value}")
@@ -427,13 +516,20 @@ def check_environment(
                     f"{rec['温度要求']} | {rec['相对湿度要求']} | {rec['最大温度变化范围']} | {rec['认可组织']} |"
                 )
             report.add_section("")
-            report.add_section(
-                f"## 依据 {code} 核验结果：\n"
-                "> **REVIEW / 元数据不完整:** 温度知识库返回的条目缺失关键字段（温度要求/相对湿度要求/最大温度变化范围），"
-                "无法自动判断环境条件是否合格，需人工复核。\n"
-                + _render_environment_unavailable_table()
-                + "\n"
-            )
+            if fallback_policy == "pass":
+                report.add_section(
+                    _render_default_environment_fallback_section(
+                        code, diag.code.value, cfg, current_temp_vals, current_hum_vals
+                    )
+                )
+            else:
+                report.add_section(
+                    f"## 依据 {code} 核验结果：\n"
+                    "> **REVIEW / 元数据不完整:** 温度知识库返回的条目缺失关键字段（温度要求/相对湿度要求/最大温度变化范围），"
+                    "无法自动判断环境条件是否合格，需人工复核。\n"
+                    + _render_environment_unavailable_table()
+                    + "\n"
+                )
             continue
 
         if not db_entries:
@@ -446,7 +542,13 @@ def check_environment(
             report.add_section("|  |  |  |  |  |  |  |")
             report.add_section("")
 
-            if diag.code == DiagnosticCode.NO_SAME_BASIS:
+            if fallback_policy == "pass":
+                report.add_section(
+                    _render_default_environment_fallback_section(
+                        code, diag.code.value, cfg, current_temp_vals, current_hum_vals
+                    )
+                )
+            elif diag.code == DiagnosticCode.NO_SAME_BASIS:
                 report.add_section(
                     f"## 依据 {code} 核验结果：\n"
                     f"> **REVIEW / 无对应依据记录:** 当前温度知识库没有与 {code} 对应的有效要求，需人工复核。\n"
@@ -491,18 +593,13 @@ def check_environment(
         hum_req = first_entry.get("相对湿度要求", "")
         range_req = first_entry.get("最大温度变化范围", "")
 
-        temp_result = _check_value_in_range(
-            current_temp_val, temp_req, "温度", "℃",
-            cert_upper=max(current_temp_vals) if len(current_temp_vals) > 1 else None,
+        temp_result, hum_result, range_result = _evaluate_environment_values(
+            current_temp_vals,
+            current_hum_vals,
+            temp_req,
+            hum_req,
+            range_req,
         )
-        hum_result = _check_value_in_range(
-            min(current_hum_vals) if current_hum_vals else None, hum_req, "湿度", "%",
-            cert_upper=max(current_hum_vals) if len(current_hum_vals) > 1 else None,
-        )
-        # 温差：如有证书温差值则比较，否则跳过
-        range_cert = extract_numbers_from_str(temp_text)
-        range_cert_val = (max(range_cert) - min(range_cert)) if len(range_cert) >= 2 else None
-        range_result = _check_value_in_range(range_cert_val, range_req, "温差", "℃")
 
         results = (temp_result, hum_result, range_result)
         deterministic_table = _render_deterministic_environment_table(*results)

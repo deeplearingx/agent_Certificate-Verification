@@ -19,7 +19,9 @@ def _collection_count(directory: Path, collection: str) -> int | None:
             path=str(directory.resolve()), settings=Settings(anonymized_telemetry=False)
         )
         return int(client.get_collection(collection).count())
-    except Exception:
+    except BaseException as exc:
+        if isinstance(exc, (KeyboardInterrupt, SystemExit, GeneratorExit)):
+            raise
         return None
 
 

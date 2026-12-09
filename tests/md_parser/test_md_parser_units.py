@@ -1,11 +1,227 @@
 from md_parser_no_llm import parse_md_to_json, parse_table_cells, parse_table_to_rows
 from langchain_app.services.md_parser_pipeline import (
+    ContextualBlock,
+    _phase2_collect_artifacts,
+    _phase4_parse_artifact_rows,
     _is_recognized_unit,
     _repair_markdown_mojibake,
     parse_md_to_json as parse_pipeline_md_to_json,
 )
 from langchain_app.checks.parameter.foundation.contracts import contract_source_value
 from langchain_app.services.md_parser_pipeline import extract_certificate_specs, extract_meta_generic
+
+
+def test_table_source_warning_survives_markdown_to_parameter_review(tmp_path):
+    import base64
+    import json
+    from langchain_app.checks.parameter.reporting.batch import _resolve_document_parameter_review_reason
+
+    warnings = [{"page": 5, "section": "输出幅度", "warning_code": "TABLE_SOURCE_UNCONFIRMED"}]
+    encoded = base64.b64encode(json.dumps(warnings, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    md_path = tmp_path / "warning.md"
+    md_path.write_text(
+        f"<!-- TABLE_CELL_WARNINGS_BASE64:{encoded} -->\n\n"
+        "2 输出幅度(Output Amplitude)\n\n端口 测量值 U\n\n(Port) (Value of measurement) (k=2)\n\n(/) (V) (V)\n\n1 3.01 0.12\n",
+        encoding="utf-8",
+    )
+    result = parse_pipeline_md_to_json(str(md_path))
+    assert result["__document_parser_meta"]["table_cell_warnings"] == warnings
+    rows = result["依据参数_中间数据"]
+    reason = _resolve_document_parameter_review_reason(result, rows)
+    # This fixture is a nonstandard whitespace table, so its independent
+    # parser policy remains global; the table warning itself is still scoped.
+    assert "flat_text_table" in reason
+    assert rows
+    assert rows[0]["__table_cell_warnings"][0]["warning_code"] == "TABLE_SOURCE_UNCONFIRMED"
+
+
+def test_multiple_table_warning_markers_are_not_lost(tmp_path):
+    import base64
+    import json
+
+    warnings = [{"page": 1}, {"page": 2}]
+    markers = [base64.b64encode(json.dumps([warning]).encode()).decode() for warning in warnings]
+    md_path = tmp_path / "pages.md"
+    md_path.write_text("\n".join(f"<!-- TABLE_CELL_WARNINGS_BASE64:{marker} -->" for marker in markers), encoding="utf-8")
+    result = parse_pipeline_md_to_json(str(md_path))
+    assert result["__document_parser_meta"]["table_cell_warnings"] == warnings
+
+
+def test_table_source_coordinates_reach_parameter_rows():
+    table_html = (
+        '<table data-docverify-source-page="5" data-docverify-source-table="2" '
+        'data-docverify-source-bbox="55,105,497,329">'
+        "<tr><td>频率 (Frequency)</td><td>测量值 (Measurement Value)</td><td>U (k=2)</td></tr>"
+        "<tr><td>10 MHz</td><td>8.9×10-8</td><td>4.0×10-8</td></tr>"
+        "</table>"
+    )
+    blocks = [ContextualBlock(
+        title="9 相对频率偏差(Relative Frequency Deviation)",
+        content=table_html,
+        source_order=0,
+    )]
+
+    table_artifacts, flat_artifacts = _phase2_collect_artifacts(blocks)
+    rows = _phase4_parse_artifact_rows(table_artifacts, flat_artifacts)
+
+    assert len(table_artifacts) == 1
+    assert table_artifacts[0].source_page == 5
+    assert table_artifacts[0].source_table == 2
+    assert table_artifacts[0].source_bbox == (55.0, 105.0, 497.0, 329.0)
+    assert rows
+    assert rows[0]["__parser_meta"]["source_page"] == 5
+    assert rows[0]["__parser_meta"]["source_table"] == 2
+    assert rows[0]["__parser_meta"]["source_bbox"] == [55.0, 105.0, 497.0, 329.0]
+
+
+def test_table_raw_row_indexes_survive_interleaved_unit_rows():
+    html = ('<table data-docverify-source-page="6" data-docverify-source-table="0">'
+            '<tr><td>参数</td><td>标准值</td><td>U</td></tr>'
+            '<tr><td></td><td>(%)</td><td>(%)</td></tr>'
+            '<tr><td>EVM</td><td>4.22</td><td>0.80</td></tr>'
+            '<tr><td></td><td>(°)</td><td>(°)</td></tr>'
+            '<tr><td>Phase Error</td><td>1.05</td><td>0.58</td></tr></table>')
+    artifacts, flats = _phase2_collect_artifacts([ContextualBlock(title="7 信号质量(Signal Quality)", content=html, source_order=0)])
+    rows = _phase4_parse_artifact_rows(artifacts, flats)
+    assert [r["__parser_meta"]["source_table_raw_row"] for r in rows] == [2, 4]
+
+
+def test_empty_html_row_disables_raw_row_provenance():
+    html = ('<table data-docverify-source-page="6" data-docverify-source-table="0">'
+            '<tr><td>参数</td><td>标准值</td><td>U</td></tr><tr></tr>'
+            '<tr><td>EVM</td><td>4.22</td><td>0.80</td></tr></table>')
+    artifacts, flats = _phase2_collect_artifacts([ContextualBlock(title="7 信号质量(Signal Quality)", content=html, source_order=0)])
+    rows = _phase4_parse_artifact_rows(artifacts, flats)
+    assert rows and all("source_table_raw_row" not in row["__parser_meta"] for row in rows)
+
+
+def test_hybrid_page_offset_updates_warning_and_table_coordinates():
+    import base64
+    import json
+    from langchain_app.services.parsing import _offset_table_warning_pages
+
+    warnings = [{"page": 1, "table": 0}]
+    encoded = base64.b64encode(json.dumps(warnings).encode("utf-8")).decode("ascii")
+    resolutions = [{
+        "warning": {"page": 1, "table": 0, "row": 4},
+        "evidence": {"page": 1, "table": 0, "raw_row": 4},
+    }]
+    resolutions_encoded = base64.b64encode(json.dumps(resolutions).encode("utf-8")).decode("ascii")
+    markdown = (
+        f"<!-- TABLE_CELL_WARNINGS_BASE64:{encoded} -->\n"
+        f"<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:{resolutions_encoded} -->\n"
+        '<table data-docverify-source-page="1" data-docverify-source-table="0"><tr><td>x</td></tr></table>'
+    )
+
+    shifted = _offset_table_warning_pages(markdown, 4)
+    shifted_warning = json.loads(base64.b64decode(
+        __import__("re").search(r"TABLE_CELL_WARNINGS_BASE64:([A-Za-z0-9+/=]+)", shifted).group(1)
+    ))
+    shifted_resolutions = json.loads(base64.b64decode(
+        __import__("re").search(r"TABLE_CELL_WARNING_RESOLUTIONS_BASE64:([A-Za-z0-9+/=]+)", shifted).group(1)
+    ))
+
+    assert shifted_warning[0]["page"] == 5
+    assert shifted_resolutions[0]["warning"]["page"] == 5
+    assert shifted_resolutions[0]["evidence"]["page"] == 5
+    assert 'data-docverify-source-page="5"' in shifted
+
+
+def test_parameter_row_llm_reuses_validated_table_mapping(monkeypatch):
+    from langchain_app.services import md_parser_pipeline as pipeline
+
+    rows = []
+    for measured_value in ("10.0002 MHz", "20.0001 MHz"):
+        rows.append({
+            "项目名称": "2 输出频率(Output Frequency)",
+            "测量值": "2 输出频率(Output Frequency)",
+            "数据明细": {
+                "频率 (Frequency)": "10 MHz",
+                "校准结果 (Calibrated Result)": measured_value,
+                "U (k=2)": "0.05 kHz",
+            },
+            "__normalized_fields": {"measure_value": measured_value},
+            "__parameter_contract": {"semantic_target": "unknown"},
+            "__parser_meta": {
+                "parse_source": "html_table",
+                "section_rule": "unknown",
+                "source_page": 5,
+                "source_table": 1,
+                "source_header_units": {
+                    "频率 (Frequency)": "MHz",
+                    "校准结果 (Calibrated Result)": "MHz",
+                    "U (k=2)": "kHz",
+                },
+            },
+        })
+
+    decision = pipeline.ParserFallbackDecision(
+        action="suggest",
+        section_rule="frequency_accuracy",
+        field_bindings={
+            "measure_value": "校准结果 (Calibrated Result)",
+            "cert_u": "U (k=2)",
+        },
+        unit_family="frequency",
+        confidence=0.96,
+        reason="existing result column bound",
+    )
+    calls = []
+
+    def request(**kwargs):
+        calls.append(kwargs)
+        return decision
+
+    monkeypatch.setattr(pipeline, "_request_llm_parameter_row_repair", request)
+    repaired = pipeline._repair_parameter_rows_with_llm(rows, llm_client=object())
+
+    assert len(calls) == 1
+    assert all(row["__parser_meta"]["llm_fallback_applied"] for row in repaired)
+    assert repaired[0]["__normalized_fields"]["measure_value"] == "10.0002 MHz"
+    assert repaired[1]["__normalized_fields"]["measure_value"] == "20.0001 MHz"
+    assert repaired[0]["__normalized_fields"]["cert_u"] == "0.05 kHz"
+
+
+def test_parameter_row_llm_rejects_non_numeric_value_binding():
+    from langchain_app.services import md_parser_pipeline as pipeline
+
+    row = {
+        "项目名称": "输出频率", "数据明细": {"结论": "P", "U": "0.1 Hz"},
+        "__normalized_fields": {}, "__parser_meta": {},
+    }
+    decision = pipeline.ParserFallbackDecision(
+        action="suggest", section_rule="frequency_accuracy",
+        field_bindings={"measure_value": "结论", "cert_u": "U"},
+        confidence=0.99,
+    )
+    result = pipeline._apply_llm_parameter_row_repair(row, decision)
+    assert result["__parser_meta"]["llm_fallback_status"] == "invalid_value_binding"
+    assert result["__normalized_fields"] == {}
+    assert not result["__parser_meta"].get("llm_fallback_applied")
+
+
+def test_invalid_warning_payload_requires_review(tmp_path):
+    from langchain_app.checks.parameter.reporting.batch import _resolve_document_parameter_review_reason
+
+    md_path = tmp_path / "damaged.md"
+    md_path.write_text("<!-- TABLE_CELL_WARNINGS_BASE64:not-base64! -->\n", encoding="utf-8")
+    result = parse_pipeline_md_to_json(str(md_path))
+    assert result["__document_parser_meta"]["table_cell_warnings"] == [{"reason": "warning_metadata_invalid"}]
+    assert "人工" in _resolve_document_parameter_review_reason(result, [])
+
+
+def test_pdf_text_fallback_cannot_produce_automatic_parameter_pass(tmp_path):
+    from langchain_app.checks.parameter.reporting.batch import _resolve_document_parameter_review_reason
+
+    md_path = tmp_path / "fallback.md"
+    md_path.write_text(
+        "<!-- PDF_PARSE_FALLBACK: pymupdf-text -->\n\n"
+        "2 输出幅度\n\n端口 测量值 U\n\n(Port) (Value of measurement) (k=2)\n\n(/) (V) (V)\n\n1 3.01 0.12\n",
+        encoding="utf-8",
+    )
+    result = parse_pipeline_md_to_json(str(md_path))
+    assert result["__document_parser_meta"]["pdf_text_fallback"] is True
+    assert "降级" in _resolve_document_parameter_review_reason(result, [])
 
 
 def test_parse_whitespace_measurement_table_keeps_numeric_rows(tmp_path):
@@ -78,6 +294,27 @@ def test_parse_table_to_rows_splits_embedded_oscillator_section_heading():
     assert rows[0]["__normalized_fields"]["measure_value"] == "8.9×10^-8"
     assert rows[1]["__normalized_fields"]["condition_value"] == "10 MHz"
     assert rows[1]["__normalized_fields"]["measure_value"] == "2.5×10^-10"
+
+    table_data[3] = ["10 1s频率稳定度(1s Frequency Stability)", "", ""]
+    rows = parse_table_to_rows(table_data, "9 相对频率偏差(Relative Frequency Deviation)")
+    assert [row["项目名称"] for row in rows] == [
+        "9 相对频率偏差(Relative Frequency Deviation)",
+        "10 1s频率稳定度(1s Frequency Stability)",
+    ]
+    assert rows[1]["__normalized_fields"]["measure_value"] == "2.5×10^-10"
+
+
+def test_extracts_explicitly_non_accredited_basis():
+    metadata = {}
+    extract_certificate_specs(
+        "3. 本次校准的技术依据及CNAS认可范围\n"
+        "JJF 1471-2014 全球导航卫星系统信号模拟器\n"
+        "非CNAS认可范围的技术依据：JJF1922-2021 GNSS导航信号采集回放仪\n"
+        "4. 其他说明\n",
+        metadata,
+    )
+    assert metadata["非CNAS认可范围的技术依据"] == ["JJF1922-2021"]
+    assert set(metadata["校准依据"]) == {"JJF 1471-2014", "JJF1922-2021"}
 
 
 def test_parse_table_to_rows_backfills_unit_row_emitted_after_first_data_row():
@@ -430,6 +667,44 @@ def test_parse_table_to_rows_attaches_ascii_motion_units_from_unit_rows():
     assert rows[0]["数据明细"]["标准值 (Reference)"] == "36000.005 m/s2"
     assert rows[0]["数据明细"]["误差 (Error)"] == "-0.005 m/s2"
     assert rows[0]["数据明细"]["U (k=2)"] == "0.30 m/s2"
+
+
+def test_parse_table_to_rows_infers_error_convention_for_generic_rows_with_unrecognized_u_header():
+    rows = parse_table_to_rows(
+        [
+            ["标称值 (Nominal)", "标准值 (Reference)", "误差 (Error)", "其他信息"],
+            ["(m/s2)", "(m/s2)", "(m/s2)", "(m/s2)"],
+            ["36000", "36000.003", "-0.003", "0.30"],
+            ["-36000", "-36000.000", "0.000", "0.30"],
+        ],
+        "5.3.2 加速度(Accelerated Speed)",
+    )
+
+    assert rows[0]["__parameter_contract"]["row_shape"] == "generic_structured_row"
+    for row in rows:
+        assert row["__parser_meta"]["nominal_reference_error_convention"] == (
+            "reference_plus_error_equals_nominal"
+        )
+    assert rows[0]["__parser_meta"]["nominal_reference_error_convention_evidence"] == {
+        "reference_plus_error_votes": 1,
+        "reference_minus_error_votes": 0,
+        "eligible_rows": 2,
+    }
+
+
+def test_parse_table_to_rows_recovers_u_k2_value_from_split_rowspan_header():
+    rows = parse_table_to_rows(
+        [
+            ["标称值 (Nominal)", "标准值 (Reference)", "误差 (Error)", "U (R)", "(k=2)"],
+            ["(m/s2)", "(m/s2)", "(m/s2)", "", "(m/s2)"],
+            ["36000", "36000.003", "-0.003", "0.30", ""],
+            ["-36000", "-36000.000", "0.000", "0.30", ""],
+        ],
+        "5.3.2 加速度(Accelerated Speed)",
+    )
+
+    assert rows[0]["__normalized_fields"]["cert_u"] == "0.30 m/s2"
+    assert rows[0]["__parameter_contract"]["cert_u"] == "0.30 m/s2"
 
 
 def test_parse_table_to_rows_derives_missing_nominal_from_reference_minus_error():

@@ -32,11 +32,12 @@ from typing import Any, Iterable, Optional
 from bs4 import BeautifulSoup, Tag
 
 
-TABLE_CELL_REPAIR_VERSION = 7
+TABLE_CELL_REPAIR_VERSION = 9
 FREQUENCY_SOURCE_UNCONFIRMED = "TABLE_FREQUENCY_SOURCE_UNCONFIRMED"
 IMPEDANCE_SOURCE_UNCONFIRMED = "TABLE_INPUT_IMPEDANCE_SOURCE_UNCONFIRMED"
 PULSE_SOURCE_UNCONFIRMED = "TABLE_PULSE_SOURCE_UNCONFIRMED"
 FLATNESS_SOURCE_UNCONFIRMED = "TABLE_FLATNESS_SOURCE_UNCONFIRMED"
+WAVE_AMPLITUDE_SOURCE_UNCONFIRMED = "TABLE_WAVE_AMPLITUDE_SOURCE_UNCONFIRMED"
 BANDWIDTH_SOURCE_UNCONFIRMED = "TABLE_BANDWIDTH_SOURCE_UNCONFIRMED"
 PULSE_TIME_SOURCE_UNCONFIRMED = "TABLE_PULSE_TIME_SOURCE_UNCONFIRMED"
 _ROW_MATCH_THRESHOLD = 0.70
@@ -77,6 +78,10 @@ _ImpedanceRowKey = tuple[str, str, str, tuple[str, ...]]
 _PULSE_PERIOD_ZH = ("标称值", "标准值", "误差", "允许误差", "结论", "u")
 _PULSE_PERIOD_EN = ("(nominal)", "(reference)", "(error)", "(limit)", "(pass/fail)", "(k=2)")
 _VERIFIED_TABLE_HEADERS = {
+    "wave_amplitude": (
+        ("通道", "输出电阻", "标称值", "标准值", "误差", "允许误差", "结论", "u"),
+        ("(channel)", "(impedance)", "(nominal)", "(reference)", "(error)", "(limit)", "(pass/fail)", "(k=2)"),
+    ),
     "amplitude": (("通道", *_PULSE_PERIOD_ZH), ("(channel)", *_PULSE_PERIOD_EN)),
     "period": (_PULSE_PERIOD_ZH, _PULSE_PERIOD_EN),
     "duty_cycle": (
@@ -140,6 +145,13 @@ _FLATNESS_MD_HEADING = re.compile(r"^.*(?:幅度平坦度|Amplitude Flatness).*$
 _FLATNESS_FREQUENCY_UNIT = re.compile(r"\([kMG]?Hz\)")
 _FLATNESS_AMPLITUDE_UNIT = re.compile(r"\(m?Vp-p\)")
 _FLATNESS_REFERENCE_MARK = "(ref.)"
+_WAVE_AMPLITUDE_TITLE = re.compile(
+    r"[0-9]+(?:\.[0-9]+)*[.、]?(?:正弦波|方波|三角波|斜波)输出幅度"
+    r"\((?:sine|square|triangle|ramp)waveamplitude\)(?:\([^()]*\))*"
+)
+_WAVE_AMPLITUDE_MD_HEADING = re.compile(
+    r"^.*(?:正弦波|方波|三角波|斜波)输出幅度.*$", re.MULTILINE | re.IGNORECASE
+)
 
 
 def table_cell_repair_config() -> dict[str, Any]:
@@ -156,6 +168,7 @@ def table_cell_repair_config() -> dict[str, Any]:
         "repair_verified_bandwidth_channel_groups": True,
         "repair_verified_pulse_time_uncertainty_decimal": True,
         "repair_verified_flatness_uncertainty": True,
+        "repair_verified_wave_amplitude_uncertainty": True,
         "min_same_column_anchors": _MIN_SAME_COLUMN_ANCHORS,
     }
 
@@ -739,6 +752,7 @@ def _split_pdf_line_at_boundaries(
     boundaries: list[float],
     *,
     lower_limit_column: int | None = None,
+    allow_impedance_group: bool = False,
 ) -> Optional[list[list[_PdfWord]]]:
     columns: list[list[_PdfWord]] = [[] for _ in range(len(boundaries) + 1)]
     for word in words:
@@ -748,6 +762,11 @@ def _split_pdf_line_at_boundaries(
         columns[column].append(word)
     for column, group in enumerate(columns):
         if len(group) > 1 and not (
+            allow_impedance_group and column == 1 and len(group) == 2
+            and (_normalize_text(group[0].text + group[1].text) == "highz"
+                 or (_TABLE_NUMBER.fullmatch(_normalize_text(group[0].text))
+                     and _normalize_text(group[1].text) == "ω"))
+        ) and not (
             len(group) == 2 and (
                 group[0].text in {"±", "+", "-", "−"}
                 or (column == lower_limit_column and group[0].text in {"≥", ">=", ">"})
@@ -1156,6 +1175,8 @@ def _table_title_key(text: str) -> str:
 
 
 def _verified_table_kind(key: str) -> str | None:
+    if _WAVE_AMPLITUDE_TITLE.fullmatch(key):
+        return "wave_amplitude"
     if _FLATNESS_TITLE.fullmatch(key):
         return "flatness"
     if _DUTY_CYCLE_TITLE.fullmatch(key):
@@ -1214,6 +1235,7 @@ def _verified_html_header(rows: list[_HtmlRow]) -> tuple[str, int] | None:
 
 def _verified_pdf_columns(
     header: list[_PdfWord], body: list[list[_PdfWord]], *, lower_limit_column: int | None = None,
+    allow_impedance_group: bool = False,
 ) -> list[list[list[_PdfWord]]] | None:
     midpoints = [(left.x_center + right.x_center) / 2 for left, right in zip(header, header[1:])]
     columns: list[list[_PdfWord]] = [[] for _ in header]
@@ -1234,7 +1256,10 @@ def _verified_pdf_columns(
         boundaries.append((right_edge + left_edge) / 2)
     rows = []
     for line in body:
-        cells = _split_pdf_line_at_boundaries(line, boundaries, lower_limit_column=lower_limit_column)
+        cells = _split_pdf_line_at_boundaries(
+            line, boundaries, lower_limit_column=lower_limit_column,
+            allow_impedance_group=allow_impedance_group,
+        )
         if cells is None:
             return None
         rows.append(cells)
@@ -1561,6 +1586,7 @@ def _verified_table_warning(kind: str, title: str, reason: str, **details: Any) 
         "flatness": FLATNESS_SOURCE_UNCONFIRMED,
         "bandwidth": BANDWIDTH_SOURCE_UNCONFIRMED,
         "pulse_time": PULSE_TIME_SOURCE_UNCONFIRMED,
+        "wave_amplitude": WAVE_AMPLITUDE_SOURCE_UNCONFIRMED,
     }.get(kind, PULSE_SOURCE_UNCONFIRMED)
     return {"warning_code": code, "section": title, "reason": reason, **details}
 
@@ -1746,6 +1772,8 @@ def _read_verified_pulse_time_table(
 def _read_verified_table(
     rows: list[_HtmlRow], header_count: int, section: _VerifiedTableSection,
 ) -> tuple[list[dict], list[dict]]:
+    if section.kind == "wave_amplitude":
+        return _read_verified_wave_amplitude_table(rows, header_count, section)
     if section.kind == "flatness":
         return _read_verified_flatness_table(rows, header_count, section)
     if section.kind == "duty_cycle":
@@ -1755,6 +1783,151 @@ def _read_verified_table(
     if section.kind == "pulse_time":
         return _read_verified_pulse_time_table(rows, header_count, section)
     return _read_verified_pulse_table(rows, header_count, section)
+
+
+def _read_verified_wave_amplitude_table(
+    rows: list[_HtmlRow], header_count: int, section: _VerifiedTableSection,
+) -> tuple[list[dict], list[dict]]:
+    def unconfirmed(reason: str, **details: Any) -> tuple[list[dict], list[dict]]:
+        return [], [_verified_table_warning(section.kind, section.title, reason, **details)]
+
+    body = rows[header_count:]
+    unsupported_spans = any(
+        row.effective_width != 8 or row.inherited_columns - {0, 1}
+        or any(cell.colspan != 1 or (cell.rowspan != 1 and cell.start_column not in {0, 1})
+               for cell in row.cells)
+        for row in body
+    )
+    source = _verified_pdf_columns(section.header, section.body, allow_impedance_group=True)
+    if source is None or len(source) != len(body):
+        return unconfirmed("pdf_columns_or_row_count_unconfirmed")
+
+    if unsupported_spans:
+        # MinerU may merge an impedance group across the empty channel cell.
+        # Stage the correction and publish it only if the entire table then
+        # agrees with the PDF's column geometry and all measurement anchors.
+        original_table = rows[0].tag.find_parent("table") if rows else None
+        if original_table is None:
+            return unconfirmed("unsupported_html_spans")
+        staged_soup = BeautifulSoup(str(original_table), "html.parser")
+        staged_table = staged_soup.find("table")
+        staged_rows = _expand_html_rows(staged_table)
+        group_repairs = []
+        channel = ""
+        channel_words: list[_PdfWord] = []
+        for index, (row, pdf_cells) in enumerate(zip(staged_rows[header_count:], source)):
+            pdf_channel = _join_column_words(pdf_cells[0])
+            if pdf_channel:
+                channel, channel_words = pdf_channel, pdf_cells[0]
+            for cell in row.cells:
+                if cell.colspan == 1:
+                    continue
+                impedance = _join_column_words(pdf_cells[1])
+                covered_source = source[index + 1:index + cell.rowspan]
+                if not (
+                    cell.start_column == 0 and cell.colspan == 2 and cell.rowspan > 1
+                    and not row.inherited_columns and not pdf_channel
+                    and re.fullmatch(r"ch[1-9][0-9]*", _normalize_text(channel))
+                    and _normalize_text(cell.text) == _normalize_text(impedance)
+                    and re.fullmatch(r"(?:highz|\d+(?:\.\d+)?ω)", _normalize_text(impedance))
+                    and len(covered_source) == cell.rowspan - 1
+                    and all(not next_row[0] and not next_row[1] for next_row in covered_source)
+                    and cell.tag.find(True) is None
+                ):
+                    return unconfirmed("unsupported_html_spans", row=row.index)
+                channel_tag = staged_soup.new_tag("td")
+                channel_tag["rowspan"] = str(cell.rowspan)
+                channel_tag.string = channel
+                cell.tag.insert_before(channel_tag)
+                del cell.tag["colspan"]
+                group_repairs.append({
+                    "repair_type": "wave_amplitude_group_span_from_pdf_text",
+                    "section": section.title,
+                    "row": row.index,
+                    "column": 0,
+                    "old_value": cell.text,
+                    "new_value": f"{channel} / {impedance}",
+                    "source_bbox": _word_bbox_union(pdf_cells[1]),
+                    "source_channel_bbox": _word_bbox_union(channel_words),
+                })
+        if not group_repairs:
+            return unconfirmed("unsupported_html_spans")
+        staged_rows = _expand_html_rows(staged_table)
+        repairs, warnings = _read_verified_wave_amplitude_table(staged_rows, header_count, section)
+        if warnings:
+            return [], warnings
+        original_table.clear()
+        for child in list(staged_table.contents):
+            original_table.append(child.extract())
+        return group_repairs + repairs, []
+
+    html_channel = html_impedance = pdf_channel = pdf_impedance = ""
+    seen = set()
+    edits: list[tuple[_HtmlCell, dict]] = []
+    units_seen = False
+    for row, pdf_cells in zip(body, source):
+        cells = {cell.start_column: cell for cell in row.cells}
+        actual = [_normalize_text(cells[i].text) if i in cells else "" for i in range(8)]
+        pdf_values = [_join_column_words(words) for words in pdf_cells]
+        expected = list(map(_normalize_text, pdf_values))
+        if actual[2:7] != expected[2:7] and expected[2:7] != ["(vp-p)"] * 4 + [""]:
+            columns = [i for i in range(8) if i not in row.inherited_columns]
+            source_values = [expected[i] for i in columns]
+            current_values = [actual[i] for i in columns]
+            alignment = _single_delete_alignment(current_values, source_values)
+            if (alignment is not None and all(source_values)
+                    and len(columns) >= 6 and all(i in cells for i in columns)
+                    and all(cells[i].tag.find(True) is None for i in columns)):
+                for i in columns:
+                    if actual[i] == expected[i]:
+                        continue
+                    edits.append((cells[i], {
+                        "repair_type": "wave_amplitude_row_shift_from_pdf_text",
+                        "section": section.title, "row": row.index, "column": i,
+                        "old_value": cells[i].text, "new_value": pdf_values[i],
+                        "source_bbox": _word_bbox_union(pdf_cells[i]),
+                    }))
+                    actual[i] = expected[i]
+        html_channel = actual[0] or html_channel
+        html_impedance = actual[1] or html_impedance
+        pdf_channel = expected[0] or pdf_channel
+        pdf_impedance = expected[1] or pdf_impedance
+        if expected[2:6] == ["(vp-p)"] * 4 and expected[7] == "(vp-p)":
+            if actual[2:6] != expected[2:6] or actual[7] != expected[7]:
+                return unconfirmed("unit_conflict", row=row.index)
+            units_seen = True
+            continue
+        if not (units_seen and html_channel == pdf_channel and html_impedance == pdf_impedance
+                and re.fullmatch(r"ch[1-9][0-9]*", pdf_channel)
+                and all(_TABLE_NUMBER.fullmatch(value) for value in expected[2:5])
+                and _SYMMETRIC_LIMIT.fullmatch(expected[5]) and expected[6] in {"p", "f"}
+                and _TABLE_NUMBER.fullmatch(expected[7]) and actual[2:7] == expected[2:7]):
+            return unconfirmed("measurement_anchors_disagree", row=row.index)
+        key = (pdf_channel, pdf_impedance, expected[2], expected[3], expected[4])
+        if key in seen:
+            return unconfirmed("duplicate_measurement_key", row=row.index)
+        seen.add(key)
+        if actual[7] == expected[7]:
+            continue
+        cell = cells.get(7)
+        if cell is None or cell.tag.find(True) is not None or not _TABLE_NUMBER.fullmatch(actual[7]):
+            return unconfirmed("uncertainty_unconfirmed", row=row.index)
+        edits.append((cell, {
+            "repair_type": "wave_amplitude_uncertainty_from_pdf_text",
+            "section": section.title, "row": row.index, "column": 7,
+            "field": "uncertainty", "old_value": cell.text, "new_value": pdf_values[7],
+            "source_bbox": _word_bbox_union(pdf_cells[7]),
+        }))
+    if len(seen) < 2:
+        return unconfirmed("insufficient_measurement_rows")
+    for cell, repair in edits:
+        _replace_cell_text(cell, repair["new_value"])
+    return [repair for _, repair in edits], []
+
+
+def repair_cached_wave_amplitude_tables(pdf_path: Path, markdown: str) -> tuple[str, list[dict], list[dict]]:
+    """Verify waveform amplitude uncertainty values against the PDF text layer."""
+    return _repair_cached_verified_tables(pdf_path, markdown, _WAVE_AMPLITUDE_MD_HEADING)
 
 
 def repair_cached_pulse_tables(pdf_path: Path, markdown: str) -> tuple[str, list[dict], list[dict]]:
@@ -1812,7 +1985,16 @@ def _repair_cached_verified_tables(
         repairs, table_warnings = _read_verified_table(rows, header[1], section)
         warnings.extend({"page": section.page, **warning} for warning in table_warnings)
         if repairs:
-            applied_repairs.extend({"page": section.page, **repair} for repair in repairs)
+            location: dict[str, Any] = {"page": section.page}
+            try:
+                source_page = int(table.get("data-docverify-source-page"))
+                source_table = int(table.get("data-docverify-source-table"))
+            except (TypeError, ValueError):
+                pass
+            else:
+                if source_page == section.page and source_table >= 0:
+                    location["table"] = source_table
+            applied_repairs.extend({**location, **repair} for repair in repairs)
             edits.append((match.start(1), match.end(1), str(table)))
 
     for start, end, html in reversed(edits):
@@ -1992,3 +2174,21 @@ def repair_mineru_table_cells_from_pdf_text(
     middle_json["_table_cell_repairs"] = repairs
     middle_json["_table_cell_warnings"] = warnings
     return repairs, warnings
+
+
+def _attach_table_source_attributes(table_html: str, attributes: str) -> str:
+    """Add stable PDF coordinates to the table's opening HTML tag."""
+    text = str(table_html or "")
+    match = re.search(r"<table\b[^>]*>", text, flags=re.IGNORECASE)
+    if not match:
+        return text
+    opening_tag = match.group(0)
+    # Replace only our own attributes so repeated repair passes stay idempotent.
+    opening_tag = re.sub(
+        r'\sdata-docverify-source-(?:page|table|bbox)="[^"]*"',
+        "",
+        opening_tag,
+        flags=re.IGNORECASE,
+    )
+    opening_tag = opening_tag[:-1] + attributes + ">"
+    return text[:match.start()] + opening_tag + text[match.end():]

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+import base64
 import io
+import json
 from pathlib import Path
 import re
 from typing import Any, Iterable, Optional
@@ -27,7 +29,7 @@ from langchain_app.services.mineru_table_cell_repair import (
 )
 
 
-SCOPE_MARK_REPAIR_VERSION = 2
+SCOPE_MARK_REPAIR_VERSION = 3
 CANONICAL_SCOPE_MARK = "▽"
 SCOPE_MARK_FIELD = "CNAS范围标记"
 SCOPE_MARK_VARIANTS = frozenset({"▽", "▼", "∇", "▿"})
@@ -294,15 +296,48 @@ def _matching_html_row(pdf_keys: list[_RowKey], html_keys: list[_RowKey], pdf_in
     return None
 
 
-def _repair_table_marks(page, span: dict, bbox: tuple[float, float, float, float], marks: list[_PdfMark]) -> tuple[list[dict], list[dict]]:
+def _match_sparse_parameter_row(page, table: Tag, bbox, mark: _PdfMark) -> Optional[Tag]:
+    """Match a sparse parameter row only when its full visible text is unique."""
+    header = table.find("tr")
+    header_text = _normalize_text(header.get_text(" ")) if header else ""
+    if not (("参数" in header_text or "parameter" in header_text)
+            and ("标准值" in header_text or "reference" in header_text)
+            and "u" in header_text):
+        return None
+    lines = []
+    for words in _cluster_pdf_words(_extract_words(page, bbox)):
+        non_mark_words = [word for word in words if _clean_cell(word.text)]
+        if not non_mark_words:
+            continue
+        top = min(word.bbox[1] for word in non_mark_words)
+        bottom = max(word.bbox[3] for word in non_mark_words)
+        right = max(word.bbox[2] for word in non_mark_words)
+        if top <= mark.y_center <= bottom and -2 <= mark.bbox[0] - right <= _ROW_MAX_HORIZONTAL_GAP:
+            text = _clean_cell("".join(word.text for word in non_mark_words))
+            if len(re.findall(r"\d+(?:\.\d+)?", text)) >= 2:
+                lines.append(text)
+    if len(lines) != 1:
+        return None
+    matches = []
+    for row in table.find_all("tr")[1:]:
+        cells = row.find_all(["td", "th"], recursive=False)
+        if any(cell.get("rowspan", "1") != "1" or cell.get("colspan", "1") != "1" for cell in cells):
+            continue
+        values = [_clean_cell(cell.get_text(" ", strip=True)) for cell in cells]
+        if _clean_cell("".join(values)) == lines[0]:
+            matches.append(row)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _repair_table_marks(page, span: dict, bbox: tuple[float, float, float, float], marks: list[_PdfMark]) -> tuple[list[dict], list[dict], list[dict]]:
     soup = BeautifulSoup(str(span["html"]), "html.parser")
     table = soup.find("table")
     header = table.find("tr") if table is not None else None
     if header is None:
-        return [], []
+        return [], [], []
     headers = header.find_all(["td", "th"], recursive=False)
     if len(headers) < 2 or any(cell.get("colspan", "1") != "1" for cell in headers):
-        return [], []
+        return [], [], []
     has_channel = _clean_cell(headers[0].get_text(" ")) in _CHANNEL_HEADERS
     pdf_rows = _pdf_scope_rows(page, bbox, len(headers), has_channel)
     html_rows = _html_scope_rows(table, len(headers), has_channel)
@@ -310,6 +345,48 @@ def _repair_table_marks(page, span: dict, bbox: tuple[float, float, float, float
     html_keys = [key for key, _ in html_rows]
     repairs: list[dict] = []
     warnings: list[dict] = []
+    confirmations: list[dict] = []
+
+    def confirm(target: Tag, method: str, evidence: dict) -> None:
+        raw_rows = table.find_all("tr")
+        try:
+            raw_row = raw_rows.index(target)
+        except ValueError:
+            return
+        target_cells = target.find_all(["td", "th"], recursive=False)
+        last_cell_text = target_cells[-1].get_text(" ", strip=True) if target_cells else ""
+        trailing_unlabelled_marker_column = bool(
+            not _clean_cell(headers[-1].get_text(" ", strip=True))
+            and _SCOPE_MARK_PATTERN.search(last_cell_text)
+            and not _clean_cell(last_cell_text)
+        )
+        confirmations.append({
+            "resolution_type": "scope_mark_row_confirmed_from_pdf_text",
+            "raw_row": raw_row,
+            "mark_column": len(headers) - 1,
+            "trailing_unlabelled_marker_column": trailing_unlabelled_marker_column,
+            "match_method": method,
+            "canonical_mark": CANONICAL_SCOPE_MARK,
+            "confidence": 0.99,
+            **evidence,
+        })
+
+    def recover_sparse_row(mark: _PdfMark, evidence: dict) -> bool:
+        sparse_target = _match_sparse_parameter_row(page, table, bbox, mark)
+        if sparse_target is None:
+            return False
+        confirm(sparse_target, "unique_sparse_pdf_row_text", evidence)
+        if not _SCOPE_MARK_PATTERN.search(sparse_target.get_text()):
+            cell = soup.new_tag("td")
+            cell.string = CANONICAL_SCOPE_MARK
+            sparse_target.append(cell)
+            raw_row = table.find_all("tr").index(sparse_target)
+            repairs.append({"repair_type": "scope_mark_sparse_row_from_pdf_text",
+                            "raw_row": raw_row,
+                            "canonical_mark": CANONICAL_SCOPE_MARK,
+                            "confidence": 0.99, **evidence})
+        return True
+
     for mark in marks:
         evidence = {"raw_mark": mark.raw, "source_bbox": list(mark.bbox)}
         candidates = []
@@ -324,33 +401,149 @@ def _repair_table_marks(page, span: dict, bbox: tuple[float, float, float, float
                 and -2 <= mark.bbox[0] - right <= _ROW_MAX_HORIZONTAL_GAP):
                 candidates.append((index, abs(mark.y_center - (top + bottom) / 2)))
         if len(candidates) != 1:
+            if recover_sparse_row(mark, evidence):
+                continue
             warnings.append({"warning_code": "SCOPE_MARK_ROW_ALIGNMENT_AMBIGUOUS", **evidence})
             continue
         pdf_index, distance = candidates[0]
         html_index = _matching_html_row(pdf_keys, html_keys, pdf_index)
         if html_index is None:
+            if recover_sparse_row(mark, evidence):
+                continue
             warnings.append({"warning_code": "SCOPE_MARK_HTML_ROW_AMBIGUOUS", "pdf_row_values": pdf_keys[pdf_index][2], **evidence})
             continue
         target = html_rows[html_index][1]
+        confirm(target, "unique_structured_pdf_row_key", evidence)
         if _SCOPE_MARK_PATTERN.search(target.get_text()):
             continue
         cell = soup.new_tag("td")
         cell.string = CANONICAL_SCOPE_MARK
         target.append(cell)
+        raw_row = table.find_all("tr").index(target)
         repairs.append({
             "repair_type": "scope_mark_table_row_from_pdf_text", "row": html_index,
+            "raw_row": raw_row,
             "canonical_mark": CANONICAL_SCOPE_MARK, "channel": pdf_keys[pdf_index][0],
             "row_y_distance": round(distance, 3), "confidence": 0.99, **evidence,
         })
     if repairs:
         span["html"] = str(table)
-    return repairs, warnings
+    return repairs, warnings, confirmations
+
+
+def _warning_is_explained_by_scope_mark(warning: dict, confirmation: dict) -> bool:
+    """Clear only a same-cell source conflict caused solely by a PDF scope glyph."""
+    if (warning.get("warning_code") != "TABLE_CELL_SOURCE_CONFLICT"
+            or confirmation.get("source_coordinates_confirmed") is not True):
+        return False
+    for key in ("page", "table", "row"):
+        expected_key = "raw_row" if key == "row" else key
+        if warning.get(key) != confirmation.get(expected_key):
+            return False
+    conflicts = warning.get("conflicts")
+    if not isinstance(conflicts, list) or not conflicts:
+        return False
+    for conflict in conflicts:
+        if not isinstance(conflict, dict):
+            return False
+        conflict_column = conflict.get("column")
+        marker_column = confirmation.get("mark_column")
+        if not (
+            conflict_column == marker_column
+            or (
+                confirmation.get("trailing_unlabelled_marker_column") is True
+                and isinstance(conflict_column, int)
+                and conflict_column == marker_column - 1
+            )
+        ):
+            return False
+        pdf_value = str(conflict.get("pdf_text_value") or "")
+        mineru_value = str(conflict.get("mineru_value") or "")
+        if not _SCOPE_MARK_PATTERN.search(pdf_value):
+            return False
+        if _normalize_text(_SCOPE_MARK_PATTERN.sub("", pdf_value)) != _normalize_text(mineru_value):
+            return False
+    return True
+
+
+def _resolve_scope_mark_source_conflicts(warnings: list[dict], confirmations: list[dict]) -> tuple[list[dict], list[dict]]:
+    remaining: list[dict] = []
+    resolutions: list[dict] = []
+    for warning in warnings:
+        proof = next((
+            item for item in confirmations
+            if _warning_is_explained_by_scope_mark(warning, item)
+        ), None)
+        if proof is None:
+            remaining.append(warning)
+            continue
+        resolutions.append({
+            "warning": warning,
+            "resolution_type": "pdf_scope_mark_only_cell_difference",
+            "evidence": proof,
+        })
+    return remaining, resolutions
+
+
+def _resolve_scope_mark_warning_metadata(markdown: str, confirmations: list[dict]) -> tuple[str, list[dict]]:
+    """Resolve eligible warning metadata in source-matched cached Markdown."""
+    pattern = re.compile(r"<!-- TABLE_CELL_WARNINGS_BASE64:([A-Za-z0-9+/=]+) -->")
+    resolutions: list[dict] = []
+
+    def replace(match: re.Match[str]) -> str:
+        try:
+            warnings = json.loads(base64.b64decode(match.group(1), validate=True))
+        except (ValueError, UnicodeError):
+            return match.group(0)
+        if not isinstance(warnings, list):
+            return match.group(0)
+        invalid_items = [item for item in warnings if not isinstance(item, dict)]
+        remaining, resolved = _resolve_scope_mark_source_conflicts(
+            [item for item in warnings if isinstance(item, dict)], confirmations,
+        )
+        remaining.extend(invalid_items)
+        resolutions.extend(resolved)
+        if len(remaining) == len(warnings):
+            return match.group(0)
+        if not remaining:
+            return ""
+        encoded = base64.b64encode(json.dumps(remaining, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        return f"<!-- TABLE_CELL_WARNINGS_BASE64:{encoded} -->"
+
+    return pattern.sub(replace, markdown), resolutions
+
+
+def _append_scope_mark_resolutions(markdown: str, resolutions: list[dict]) -> str:
+    if not resolutions:
+        return markdown
+    marker = "<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:"
+    pattern = re.compile(r"<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:([A-Za-z0-9+/=]+) -->")
+    existing: list[dict] = []
+    for match in pattern.finditer(markdown):
+        try:
+            value = json.loads(base64.b64decode(match.group(1), validate=True))
+            if isinstance(value, list):
+                existing.extend(item for item in value if isinstance(item, dict))
+        except (ValueError, UnicodeError):
+            continue
+    seen = {json.dumps(item, ensure_ascii=False, sort_keys=True) for item in existing}
+    merged = list(existing)
+    for item in resolutions:
+        key = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        if key not in seen:
+            merged.append(item)
+            seen.add(key)
+    encoded = base64.b64encode(json.dumps(merged, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    comment = f"{marker}{encoded} -->"
+    markdown = pattern.sub("", markdown)
+    return f"{comment}\n\n{markdown.lstrip()}"
 
 
 def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[str, Any]) -> tuple[list[dict], list[dict]]:
     """Repair caption/table-row marks in ``middle_json`` using PDF geometry."""
     repairs: list[dict] = []
     warnings: list[dict] = []
+    confirmations: list[dict] = []
     document = None
     plumber_document = None
     try:
@@ -360,6 +553,7 @@ def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[st
         warning = {"warning_code": "SCOPE_MARK_TEXT_LAYER_UNAVAILABLE", "reason": f"pdf_open_failed: {exc}"}
         middle_json["_scope_mark_repairs"] = repairs
         middle_json["_scope_mark_warnings"] = [warning]
+        middle_json["_scope_mark_confirmations"] = confirmations
         return repairs, [warning]
 
     try:
@@ -394,11 +588,22 @@ def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[st
                     captions.append((block, bbox))
 
             table_entries = []
-            for block in page_info.get("para_blocks", []) or []:
-                for span, bbox_value in _iter_table_spans(block):
-                    bbox = _valid_bbox(bbox_value, page_width, page_height)
-                    if bbox:
-                        table_entries.append((span, bbox))
+            for table_position, (span, bbox_value) in enumerate(
+                table_span
+                for block in page_info.get("para_blocks", []) or []
+                for table_span in _iter_table_spans(block)
+            ):
+                bbox = _valid_bbox(bbox_value, page_width, page_height)
+                if bbox:
+                    table_index = span.get("_docverify_source_table_index", table_position)
+                    try:
+                        table_index = int(table_index)
+                    except (TypeError, ValueError):
+                        table_index = table_position
+                    coordinates_confirmed = not span.get("_docverify_cached_scope_table") or bool(
+                        span.get("_docverify_source_coordinates_confirmed")
+                    )
+                    table_entries.append((span, bbox, table_index, coordinates_confirmed))
 
             used_marks: set[int] = set()
             for mark_index, mark in enumerate(marks):
@@ -422,7 +627,7 @@ def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[st
                 if mark_index in used_marks:
                     continue
                 candidates = [
-                    index for index, (_, bbox) in enumerate(table_entries)
+                    index for index, (_, bbox, _, _) in enumerate(table_entries)
                     if bbox[1] - 3 <= mark.y_center <= bbox[3] + 3
                     and bbox[0] - 3 <= mark.x_center <= bbox[2] + _ROW_MAX_HORIZONTAL_GAP
                 ]
@@ -435,11 +640,16 @@ def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[st
                     })
 
             for table_index, assigned_marks in table_marks.items():
-                span, bbox = table_entries[table_index]
-                table_repairs, table_warnings = _repair_table_marks(page, span, bbox, assigned_marks)
-                location = {"page": page_index + 1, "table": table_index}
+                span, bbox, source_table_index, coordinates_confirmed = table_entries[table_index]
+                table_repairs, table_warnings, table_confirmations = _repair_table_marks(page, span, bbox, assigned_marks)
+                location = {"page": page_index + 1, "table": source_table_index}
                 repairs.extend({**location, **record} for record in table_repairs)
                 warnings.extend({**location, **record} for record in table_warnings)
+                confirmations.extend({
+                    **location,
+                    "source_coordinates_confirmed": coordinates_confirmed,
+                    **record,
+                } for record in table_confirmations)
     finally:
         if document is not None:
             document.close()
@@ -448,6 +658,14 @@ def repair_cnas_scope_marks_from_pdf_text(pdf_bytes: bytes, middle_json: dict[st
 
     middle_json["_scope_mark_repairs"] = repairs
     middle_json["_scope_mark_warnings"] = warnings
+    middle_json["_scope_mark_confirmations"] = confirmations
+    table_warnings = middle_json.get("_table_cell_warnings")
+    if isinstance(table_warnings, list) and confirmations:
+        remaining, resolutions = _resolve_scope_mark_source_conflicts(
+            [item for item in table_warnings if isinstance(item, dict)], confirmations,
+        )
+        middle_json["_table_cell_warnings"] = remaining
+        middle_json["_table_cell_warning_resolutions"] = resolutions
     return repairs, warnings
 
 
@@ -462,7 +680,7 @@ def repair_cached_scope_marks(pdf_path: Path, markdown: str) -> tuple[str, int, 
     import fitz
 
     pdf_bytes = pdf_path.read_bytes()
-    section_locations: dict[str, list[tuple[int, list[float]]]] = defaultdict(list)
+    section_locations: dict[str, list[tuple[int, list[float], tuple[float, float]]]] = defaultdict(list)
     with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
         for page in document:
             lines = _cluster_pdf_words(_extract_words(page, tuple(page.rect)))
@@ -481,7 +699,7 @@ def repair_cached_scope_marks(pdf_path: Path, markdown: str) -> tuple[str, int, 
                     if abs(next_line[0].bbox[0] - left) <= 5
                 ), page.rect.y1)
                 bbox = [max(0, left - 8), max(word.bbox[3] for word in line), page.rect.x1, next_top]
-                section_locations[title].append((page.number, bbox))
+                section_locations[title].append((page.number, bbox, (float(page.rect.width), float(page.rect.height))))
 
     spans_by_page: dict[int, list[dict]] = defaultdict(list)
     replacements: list[tuple[re.Match[str], dict]] = []
@@ -489,9 +707,31 @@ def repair_cached_scope_marks(pdf_path: Path, markdown: str) -> tuple[str, int, 
         locations = section_locations[title]
         if len(matches) != 1 or len(locations) != 1:
             continue
-        (page_index, bbox), = locations
+        (page_index, section_bbox, page_size), = locations
         match = matches[0]
-        span = {"type": "table", "bbox": bbox, "html": match["table"]}
+        html = match["table"]
+        source_page = re.search(r'\bdata-docverify-source-page=["\'](\d+)["\']', html, re.IGNORECASE)
+        source_table = re.search(r'\bdata-docverify-source-table=["\'](\d+)["\']', html, re.IGNORECASE)
+        source_bbox_match = re.search(
+            r'\bdata-docverify-source-bbox=["\']\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*,\s*([-+0-9.eE]+)\s*["\']',
+            html,
+            re.IGNORECASE,
+        )
+        source_page_matches_pdf = bool(source_page and int(source_page.group(1)) == page_index + 1)
+        source_bbox = None
+        if source_bbox_match:
+            try:
+                source_bbox = _valid_bbox(tuple(map(float, source_bbox_match.groups())), *page_size)
+            except (TypeError, ValueError):
+                source_bbox = None
+        bbox = source_bbox or section_bbox
+        source_coordinates_confirmed = bool(source_page_matches_pdf and source_table and source_bbox)
+        span = {
+            "type": "table", "bbox": bbox, "html": html,
+            "_docverify_cached_scope_table": True,
+            "_docverify_source_table_index": int(source_table.group(1)) if source_table else None,
+            "_docverify_source_coordinates_confirmed": source_coordinates_confirmed,
+        }
         spans_by_page[page_index].append(span)
         replacements.append((match, span))
     if not replacements:
@@ -501,7 +741,11 @@ def repair_cached_scope_marks(pdf_path: Path, markdown: str) -> tuple[str, int, 
         for page_index, spans in spans_by_page.items()
     ]}
     repairs, warnings = repair_cnas_scope_marks_from_pdf_text(pdf_bytes, middle_json)
+    confirmations = middle_json.get("_scope_mark_confirmations") or []
     for match, span in reversed(replacements):
         if span["html"] != match["table"]:
             markdown = markdown[:match.start("table")] + span["html"] + markdown[match.end("table"):]
+    markdown, resolutions = _resolve_scope_mark_warning_metadata(markdown, confirmations)
+    if resolutions:
+        markdown = _append_scope_mark_resolutions(markdown, resolutions)
     return markdown, len(repairs), warnings

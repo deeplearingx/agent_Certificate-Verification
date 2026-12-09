@@ -44,6 +44,11 @@ def normalize(value, default="N/A"):
     return str(value)
 
 
+def _is_explicit_placeholder(value: Any) -> bool:
+    """Return True when the certificate explicitly annotates a field as '/' / '-' / '—'."""
+    return isinstance(value, str) and value.strip() in {"/", "-", "—"}
+
+
 def normalize_cnas_flag(props: Dict[str, Any]) -> str:
     cnas_value = normalize((props or {}).get("CNAS"), default="")
     if cnas_value in {"是", "否", "Yes", "No", "TRUE", "FALSE"}:
@@ -186,8 +191,12 @@ def check_certificate_integrity(
 
     # 3. 提取并规范化字段（canonical keys 已由 load_and_normalize_certificate_json 保证唯一）
     instrument_name = normalize(props.get("仪器名称"))
-    model_name = normalize(props.get("型号规格"))
-    manufacturer = normalize(props.get("制造商"))
+    raw_model = props.get("型号规格")
+    raw_manufacturer = props.get("制造商")
+    model_is_placeholder = _is_explicit_placeholder(raw_model)
+    manufacturer_is_placeholder = _is_explicit_placeholder(raw_manufacturer)
+    model_name = raw_model.strip() if model_is_placeholder else normalize(raw_model)
+    manufacturer = raw_manufacturer.strip() if manufacturer_is_placeholder else normalize(raw_manufacturer)
     serial_no = normalize(props.get("序列号"))
     manage_no = normalize(props.get("管理号"))
     client_name = normalize(props.get("委托单位"))
@@ -252,13 +261,23 @@ def check_certificate_integrity(
 
     report.add_section("## 五、综合结论")
     all_fields = [instrument_name, model_name, manufacturer, temp_raw, hum_raw]
+    placeholder_notes = []
+    if model_is_placeholder:
+        placeholder_notes.append("型号规格")
+    if manufacturer_is_placeholder:
+        placeholder_notes.append("制造厂")
 
     if any(f in ["N/A", ""] for f in all_fields):
         report.add_section("> **状态**：REVIEW 数据不完整")
         report.add_section("> **结论**：证书可能存在缺陷，建议进一步核验。")
     else:
         report.add_section("> **状态**：PASS 信息完整")
-        report.add_section("> **结论**：所有必填字段均已填写，格式符合要求。")
+        if placeholder_notes:
+            report.add_section(
+                f"> **结论**：必填字段均已规范填写（{'、'.join(placeholder_notes)}在证书原件中已按规范标注“/”占位符），格式符合要求。"
+            )
+        else:
+            report.add_section("> **结论**：所有必填字段均已填写，格式符合要求。")
 
     final_report = report.render()
 

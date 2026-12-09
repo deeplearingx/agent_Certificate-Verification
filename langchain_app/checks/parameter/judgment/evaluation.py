@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
+from datetime import date
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -149,7 +151,18 @@ def _evaluate_reference_measure_error_consistency(
             ),
         }
 
-    display_resolution = _display_resolution_as_decimal(error_text)
+    resolution_candidates = []
+    for text_item, require_decimal in (
+        (error_text, False),
+        (comparison_text, True),
+        (reference_text, True),
+    ):
+        if require_decimal and "." not in _coerce_text(text_item):
+            continue
+        res = _display_resolution_as_decimal(text_item)
+        if res is not None and (not require_decimal or res <= max(abs(expected_error), abs(observed_error))):
+            resolution_candidates.append(res)
+    display_resolution = max(resolution_candidates) if resolution_candidates else None
     if display_resolution is not None and abs(abs(expected_error) - abs(observed_error)) <= display_resolution / Decimal(2):
         return {
             "detected": False,
@@ -189,6 +202,10 @@ def _evaluate_nominal_reference_error_consistency(param: Dict[str, Any]) -> Dict
     contract = _get_parameter_contract(param)
     row_shape = _coerce_text(contract.get("row_shape"))
     source_headers = contract.get("source_headers") if isinstance(contract, dict) else {}
+    nominal_header = _coerce_text(source_headers.get("nominal_value")) if isinstance(source_headers, dict) else ""
+    reference_header = _coerce_text(source_headers.get("reference_value")) if isinstance(source_headers, dict) else ""
+    if nominal_header and reference_header and nominal_header == reference_header:
+        return {"detected": False, "reason": ""}
     is_explicit_layout = row_shape in {"nominal_reference_error_u", "item_nominal_reference_error_u"}
     if not is_explicit_layout and not (
         isinstance(source_headers, dict)
@@ -202,6 +219,18 @@ def _evaluate_nominal_reference_error_consistency(param: Dict[str, Any]) -> Dict
         if isinstance(parser_meta, dict)
         else ""
     )
+    if convention == "not_applicable_non_linear_unit":
+        return {"detected": False, "reason": ""}
+
+    nominal_value = contract_source_value(contract, "nominal_value")
+    reference_value = contract_source_value(contract, "reference_value")
+    error_value = contract_source_value(contract, "error_value")
+    nominal_unit = extract_unit_token(nominal_value) if nominal_value else ""
+    reference_unit = extract_unit_token(reference_value) if reference_value else ""
+    error_unit = extract_unit_token(error_value) if error_value else ""
+    if any(unit and unit.lower().startswith("db") for unit in (nominal_unit, reference_unit, error_unit)):
+        return {"detected": False, "reason": ""}
+
     if convention in {
         "ambiguous_mixed_sign_conventions",
         "zero_error_or_insufficient_evidence",
@@ -214,15 +243,9 @@ def _evaluate_nominal_reference_error_consistency(param: Dict[str, Any]) -> Dict
             "reason": "同一参数表无法稳定识别标准值/误差的符号约定，需人工确认",
         }
 
-    nominal_value = contract_source_value(contract, "nominal_value")
-    reference_value = contract_source_value(contract, "reference_value")
-    error_value = contract_source_value(contract, "error_value")
     if not nominal_value or not reference_value or not error_value:
         return {"detected": False, "reason": ""}
 
-    nominal_unit = extract_unit_token(nominal_value)
-    reference_unit = extract_unit_token(reference_value)
-    error_unit = extract_unit_token(error_value)
     if (
         not nominal_unit
         or not reference_unit
@@ -665,6 +688,44 @@ def _certificate_one_sided_limit_result(
     return result
 
 
+def _capability_date_review(param: Dict[str, Any], source: Dict[str, Any]) -> str:
+    """Reject a capability whose stated effective date is after calibration."""
+    metadata = source.get("meta") or source.get("metadata") or {}
+    metadata = metadata if isinstance(metadata, dict) else {}
+
+    def parse_date(value: Any) -> Optional[date]:
+        match = re.search(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})", _coerce_text(value))
+        if not match:
+            return None
+        try:
+            return date(*(int(part) for part in match.groups()))
+        except ValueError:
+            return None
+
+    calibrated = parse_date(param.get("__calibration_date"))
+    if not calibrated and metadata.get("source_type") == "cnas":
+        return "证书校准日期缺失或无法解析，无法确认所选认可能力的适用时间"
+    raw_effective = (source.get("生效日期") or source.get("effective_date")
+                     or metadata.get("生效日期") or metadata.get("effective_date"))
+    if calibrated and not raw_effective and metadata.get("source_type") == "cnas":
+        try:
+            from langchain_app.services.cnas_date_evidence import find_date_evidence
+
+            evidence = find_date_evidence(metadata)
+            raw_effective = evidence.get("生效日期")
+            if evidence:
+                source["__date_evidence"] = evidence
+        except Exception:
+            logging.getLogger(__name__).exception("Unable to recover CNAS capability effective date")
+            raw_effective = None
+    effective = parse_date(raw_effective)
+    if calibrated and not effective and metadata.get("source_type") == "cnas":
+        return f"无法确认能力条目在校准日期 {calibrated} 是否已生效，请核对认可范围"
+    if calibrated and effective and effective > calibrated:
+        return f"能力条目生效日期 {effective} 晚于校准日期 {calibrated}，需核对当日有效的认可范围"
+    return ""
+
+
 def _evaluate_selected_kb_results(
     *,
     selection_result: Any,
@@ -676,8 +737,9 @@ def _evaluate_selected_kb_results(
     error_val: str,
     cert_u: str,
     rule_context: Optional[ParameterRuleContext] = None,
+    cnas_effective_date_policy: str = "strict",
 ) -> Dict[str, Any]:
-    kb_source = selected_candidate.source if selected_candidate is not None else (selected_kb.source or {})
+    kb_source = dict((selected_candidate.source if selected_candidate is not None else selected_kb.source) or {})
     kb_range = _coerce_text(kb_source.get("measure_range_text")) or "N/A"
     kb_error = _extract_kb_error_limit(
         kb_source,
@@ -770,14 +832,23 @@ def _evaluate_selected_kb_results(
     else:
         source_anomaly = _evaluate_nominal_reference_error_consistency(param)
         if not source_anomaly.get("detected"):
-            # A range probe can use the nominal point as reference_val. Use the
-            # reference field from a confirmed nominal/reference/error layout.
-            consistency_reference = source_reference if source_anomaly.get("formula") else reference_val
+            # Only pass nominal_value separately when the table provides distinct
+            # nominal and reference source columns; otherwise reference_val already
+            # carries the nominal/set-point value and passing both would subtract
+            # the same column from itself.
+            nominal_header = contract_source_header(contract, "nominal_value")
+            reference_header = contract_source_header(contract, "reference_value")
+            has_distinct_nominal_and_reference = bool(
+                source_nominal
+                and source_reference
+                and nominal_header != reference_header
+            )
+            consistency_reference = source_reference if has_distinct_nominal_and_reference else reference_val
             source_anomaly = _evaluate_reference_measure_error_consistency(
                 consistency_reference,
                 measure_val,
                 error_val,
-                nominal_value=source_nominal,
+                nominal_value=source_nominal if has_distinct_nominal_and_reference else "",
             )
     if not source_anomaly.get("detected"):
         source_anomaly = _evaluate_warmup_heading_nominal_frequency_consistency(
@@ -812,6 +883,14 @@ def _evaluate_selected_kb_results(
         error_result = certificate_one_sided_result
         error_limit_source = "certificate_one_sided_limit"
         display_limit = explicit_limit_text or "N/A"
+    elif (
+        error_applicability["mode"] == "not_applicable_zero_error"
+        and _coerce_text(explicit_limit_text).lower()
+        not in {"", "n/a", "na", "none", "null", "无", "未提供", "-", "--", "/"}
+    ):
+        # Zero is still a measured error: compare it when a certificate limit exists.
+        error_result = json.loads(verify_error_logic(error_val, explicit_limit_text, measure_val))
+        error_limit_source = "certificate_error_limit"
     elif not error_applicability["required"]:
         error_result = {
             "status": "PASS",
@@ -822,16 +901,6 @@ def _evaluate_selected_kb_results(
             "limit_value": "",
         }
         error_limit_source = "not_applicable"
-    elif not explicit_limit_text and specialized_adapter.profile_id:
-        error_result = {
-            "status": "REVIEW",
-            "reason": "证书存在非零误差，但未提供允许误差，无法完成误差比较",
-            "comparison_mode": "missing_certificate_error_limit",
-            "calc_type": "error",
-            "error_value": _coerce_text(error_val),
-            "limit_value": "",
-        }
-        error_limit_source = "missing_certificate_error_limit"
     else:
         error_result = json.loads(verify_error_logic(error_val, limit_for_check, measure_val))
         error_limit_source = "certificate_error_limit" if explicit_limit_text else "missing_certificate_error_limit"
@@ -935,6 +1004,60 @@ def _evaluate_selected_kb_results(
                 )
             )
 
+            # Printed certificate values may have been rounded.  When the
+            # gap is smaller than half the last displayed decimal place,
+            # the printed value alone cannot establish a CMC violation.
+            printed = re.fullmatch(r"\s*(\d+\.\d+)\s*([^\d%]*)\s*", _coerce_text(cert_u))
+            if printed and u_result.get("status") == "FAIL" and u_result.get("comparison_mode") == "normalized_abs":
+                value = Decimal(printed.group(1))
+                cert_compared = u_result.get("cert_u")
+                kb_compared = u_result.get("kb_u")
+                if value > 0 and isinstance(cert_compared, (int, float)) and isinstance(kb_compared, (int, float)):
+                    half_place = Decimal(1).scaleb(value.as_tuple().exponent) / 2
+                    uncertainty = abs(cert_compared) * float(half_place / value)
+                    if 0 < kb_compared - cert_compared <= uncertainty:
+                        u_result = {
+                            **u_result,
+                            "status": "REVIEW",
+                            "reason": "证书不确定度低于 CMC，但差异处于证书显示末位的修约区间，需核对未修约数据和折算基准",
+                            "comparison_mode": "rounding_ambiguity",
+                        }
+
+    normalized_date_policy = str(cnas_effective_date_policy or "strict").strip().lower()
+    if normalized_date_policy not in {"strict", "warn_only"}:
+        normalized_date_policy = "strict"
+    date_review = _capability_date_review(param, kb_source)
+    if date_review:
+        if "晚于校准日期" in date_review:
+            date_code = "CAPABILITY_EFFECTIVE_AFTER_CALIBRATION"
+        elif "校准日期缺失" in date_review:
+            date_code = "CALIBRATION_DATE_UNCONFIRMED"
+        else:
+            date_code = "CAPABILITY_DATE_UNCONFIRMED"
+        # Honor warn_only policy when explicitly enabled (Option B), emitting a
+        # traceable warning without blocking PASS when numeric checks succeed.
+        if normalized_date_policy == "warn_only":
+            capability_date_result = {
+                "status": "WARN",
+                "reason": f"[日期提示] {date_review}",
+                "reason_code": date_code,
+                "policy": "warn_only",
+            }
+        else:
+            capability_date_result = {
+                "status": "REVIEW",
+                "reason": date_review,
+                "reason_code": date_code,
+                "policy": "strict",
+            }
+    else:
+        capability_date_result = {
+            "status": "PASS",
+            "reason": "",
+            "reason_code": "",
+            "policy": normalized_date_policy,
+        }
+
     return {
         "kb_source": kb_source,
         "kb_range": kb_range,
@@ -954,6 +1077,7 @@ def _evaluate_selected_kb_results(
         "range_result": range_result,
         "error_result": error_result,
         "u_result": u_result,
+        "capability_date_result": capability_date_result,
     }
 
 
@@ -963,6 +1087,7 @@ def _resolve_selected_kb_status(
     u_result: Dict[str, Any],
     source_anomaly: Dict[str, Any],
     semantic_ambiguity: Optional[Dict[str, Any]] = None,
+    capability_date_result: Optional[Dict[str, Any]] = None,
 ) -> str:
     statuses = {
         range_result.get("status"),
@@ -974,6 +1099,8 @@ def _resolve_selected_kb_status(
     if "ERROR" in statuses:
         return "ERROR"
     if "REVIEW" in statuses:
+        return "REVIEW"
+    if dict(capability_date_result or {}).get("status") == "REVIEW":
         return "REVIEW"
     if source_anomaly.get("detected"):
         return "REVIEW"
@@ -1007,6 +1134,11 @@ def _build_point_key(
     point_value: str,
     measure_value: str,
 ) -> str:
+    cert_index = param.get("__cert_index")
+    if cert_index is not None:
+        # The same source row can be displayed using different fields by
+        # different basis adapters. Its identity must not depend on that text.
+        return f"cert_row:{cert_index}"
     param_token = _normalize_merge_token(param_name) or "unknown"
     key_parts: List[str] = [param_token]
 
@@ -1027,10 +1159,6 @@ def _build_point_key(
             json.dumps(_param_signature_payload(param), ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()[:12]
         key_parts.append(f"raw:{signature}")
-
-    cert_index = param.get("__cert_index")
-    if cert_index is not None:
-        key_parts.append(f"idx:{cert_index}")
 
     return "|".join(key_parts)
 
@@ -1093,6 +1221,9 @@ def _build_evaluation_record(
     semantic_auditor_summary: Optional[Dict[str, Any]] = None,
     display_fields: Optional[Dict[str, str]] = None,
     review_reason_type: str = "",
+    review_reason_code: str = "",
+    review_scope: str = "",
+    evidence_location: str = "",
 ) -> EvaluationRecord:
     normalized_status = _coerce_text(status, "REVIEW") or "REVIEW"
     normalized_reason = _coerce_text(reason)
@@ -1133,6 +1264,9 @@ def _build_evaluation_record(
         planner_summary=dict(planner_summary or {}),
         semantic_auditor_summary=dict(semantic_auditor_summary or {}),
         display_fields=rendered_fields,
+        review_reason_code=_coerce_text(review_reason_code),
+        review_scope=_coerce_text(review_scope),
+        evidence_location=_coerce_text(evidence_location),
     )
 
 
@@ -1160,4 +1294,7 @@ def _record_to_param_check_row(record: EvaluationRecord) -> ParamCheckRow:
         raw_row=row_dict,
         review_reason_type=record.review_reason_type,
         evaluation_record=record,
+        review_reason_code=record.review_reason_code,
+        review_scope=record.review_scope,
+        evidence_location=record.evidence_location,
     )

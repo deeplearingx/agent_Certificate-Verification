@@ -328,7 +328,17 @@ def _resolve_range_probe_value(
     if not selected_kb:
         return measure_probe
     if selected_kb.capability_target == "period_range":
-        return reference_probe or measure_probe
+        direct_probe = reference_probe or measure_probe
+        if direct_probe:
+            return direct_probe
+        contract = _get_parameter_contract(param) if isinstance(param, dict) else {}
+        if re.search(
+            r"(?<![A-Za-z])s/d\b",
+            f"{error_probe} {contract_source_value(contract, 'cert_u')}",
+            re.IGNORECASE,
+        ):
+            return "24 h"
+        return ""
     # For count accuracy, both table layouts are valid: one exposes an
     # indicated count and the other only reference/nominal count.  The
     # reference count is the calibration point in either case.
@@ -336,6 +346,11 @@ def _resolve_range_probe_value(
         return reference_probe or measure_probe
     if param is not None:
         contract = _get_parameter_contract(param)
+        if contract.get("semantic_target") in {"cnr_consistency", "position_consistency"}:
+            condition = _coerce_text(contract_source_value(contract, "condition_value"))
+            measured = _coerce_text(contract_source_value(contract, "measure_value") or measure_probe)
+            if condition and measured == condition:
+                return _coerce_text(contract_source_value(contract, "error_value") or error_probe)
         effective_subtype = _resolve_effective_probe_subtype(
             selected_kb,
             param=param,
@@ -419,6 +434,16 @@ def _resolve_range_probe_value(
         role_value = _coerce_text(role_map.get(role))
         if role_value:
             return role_value
+        if role_name == "error_probe_role":
+            if (
+                role == "error_value"
+                and selected_kb.capability_target == "reference_oscillator"
+                and effective_subtype == "relative_frequency_deviation"
+            ):
+                cand_measure = _coerce_text(role_map.get("measure_value"))
+                if cand_measure and not _is_plausible_reference_oscillator_frequency(cand_measure):
+                    return cand_measure
+            return ""
     if selected_kb.capability_target == "reference_oscillator":
         source = selected_kb.source or {}
         candidate_range = _coerce_text(source.get("measure_range_text") or source.get("measure_range"))

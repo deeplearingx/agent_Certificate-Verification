@@ -24,6 +24,7 @@ from langchain_app.retrieval.types import (
     RetrievalResponse,
     response_from_documents,
 )
+from langchain_app.utils.config import get_app_config
 
 
 class _DiagStubTempService:
@@ -165,9 +166,14 @@ def test_env_check_low_similarity_shows_review(tmp_path, monkeypatch):
     monkeypatch.setattr(environment_module, "create_temperature_retrieval_service", lambda cfg: stub)
 
     report = environment_module.check_environment(json_path)
-    assert "REVIEW" in report
-    assert "低相似度" in report
+    assert "PASS" in report
+    assert "默认标准(政策兜底)" in report
     assert "LOW_SIMILARITY" in report and "诊断码" in report
+
+    review_cfg = get_app_config().with_overrides(default_fallback_policy="review")
+    review_report = environment_module.check_environment(json_path, cfg=review_cfg)
+    assert "REVIEW" in review_report
+    assert "低相似度" in review_report
 
 
 # ── METADATA_INCOMPLETE ─────────────────────────────────
@@ -206,10 +212,15 @@ def test_env_check_metadata_incomplete_shows_review(tmp_path, monkeypatch):
     monkeypatch.setattr(environment_module, "verify_with_llm", fake_llm)
 
     report = environment_module.check_environment(json_path)
-    assert "REVIEW" in report
-    assert "元数据不完整" in report
+    assert "PASS" in report
+    assert "默认标准(政策兜底)" in report
     assert "METADATA_INCOMPLETE" in report and "诊断码" in report
     assert not llm_called, "METADATA_INCOMPLETE 不应调用 LLM"
+
+    review_cfg = get_app_config().with_overrides(default_fallback_policy="review")
+    review_report = environment_module.check_environment(json_path, cfg=review_cfg)
+    assert "REVIEW" in review_report
+    assert "元数据不完整" in review_report
 
 
 # ── 系统异常路径 ─────────────────────────────────────────
@@ -265,7 +276,12 @@ def test_env_check_empty_collection_shows_review(tmp_path, monkeypatch):
 
     report = environment_module.check_environment(json_path)
     assert "EMPTY_COLLECTION" in report and "诊断码" in report
-    assert "空白占位数据" in report
+    assert "PASS" in report
+    assert "默认标准(政策兜底)" in report
+
+    review_cfg = get_app_config().with_overrides(default_fallback_policy="review")
+    review_report = environment_module.check_environment(json_path, cfg=review_cfg)
+    assert "空白占位数据" in review_report
 
 
 # ── fallback_used 标记 ──────────────────────────────────

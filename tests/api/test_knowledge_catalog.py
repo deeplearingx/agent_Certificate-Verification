@@ -1,6 +1,21 @@
 import json
 
-from api.knowledge_catalog import describe_catalog
+from api.knowledge_catalog import _collection_count, describe_catalog
+
+
+def test_catalog_handles_native_database_panic(tmp_path, monkeypatch):
+    import chromadb
+
+    class NativePanic(BaseException):
+        pass
+
+    (tmp_path / "chroma.sqlite3").touch()
+
+    def panic(**kwargs):
+        raise NativePanic("database failure")
+
+    monkeypatch.setattr(chromadb, "PersistentClient", panic)
+    assert _collection_count(tmp_path, "test") is None
 
 
 def test_catalog_uses_real_collection_count_and_sync_history(tmp_path):

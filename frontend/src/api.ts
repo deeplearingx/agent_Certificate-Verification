@@ -9,6 +9,76 @@ export type ModelProvider = 'server' | 'deepseek' | 'qwen' | 'zhipu' | 'siliconf
 export type VerificationSettings = { model: string; has_api_key: boolean; selected_provider: ModelProvider; saved: Record<ModelProvider, { model: string; api_base: string; has_api_key: boolean }> }
 export type TaskVerificationOptions = { provider: ModelProvider; model: string }
 export type VerificationSettingsUpdate = { provider: ModelProvider; model: string; api_key: string; api_base: string }
+export type SystemLlmSettings = {
+  api_base: string
+  model: string
+  has_server_api_key: boolean
+  server_api_key_masked: string
+  temperature: number
+  max_tokens: number
+  topk: number
+  batch_size: number
+  max_workers: number
+  use_llm_verification: boolean
+  use_llm_location_check: boolean
+}
+export type SystemVerificationSettings = {
+  cnas_effective_date_policy: 'strict' | 'warn_only'
+  default_fallback_policy: 'pass' | 'review'
+  default_cycle: string
+  default_temp_range: string
+  default_humidity_range: string
+  default_temp_delta: string
+  parameter_enable_branch_adapters: boolean
+  parameter_planner_mode: 'live' | 'shadow' | 'off'
+  parameter_semantic_auditor_mode: 'live' | 'shadow' | 'off'
+  task_timeout_seconds: number
+  mineru_parse_timeout_seconds: number
+  reuse_stale_md_source_match: boolean
+}
+export type SystemPathsSettings = {
+  embed_model_path: string
+  cnas_db_dir: string
+  temperature_db_dir: string
+  general_cycle_db_dir: string
+  huawei_cycle_db_dir: string
+  address_db_dir: string
+  local_pdf_dir: string
+  local_md_dir: string
+  local_json_dir: string
+  final_reports_dir: string
+  reports_dir: string
+}
+export type PathStatusItem = { resolved: string; exists: boolean; ready: boolean }
+export type SystemSettings = {
+  env_file: string
+  env_exists: boolean
+  llm: SystemLlmSettings
+  verification: SystemVerificationSettings
+  paths: SystemPathsSettings
+  path_status: Record<string, PathStatusItem>
+}
+export type SystemSettingsUpdate = {
+  llm?: Partial<Omit<SystemLlmSettings, 'has_server_api_key' | 'server_api_key_masked'>> & {
+    server_api_key?: string
+    clear_server_api_key?: boolean
+  }
+  verification?: Partial<SystemVerificationSettings>
+  paths?: Partial<SystemPathsSettings>
+}
+export type LlmTestRequest = { provider: ModelProvider; model?: string; api_key?: string; api_base?: string }
+export type LlmTestResult = { ok: boolean; provider: string; model: string; api_base: string; latency_ms: number; message: string }
+export type EnvironmentDiagnostics = {
+  python: { version: string; executable: string; platform: string; recommended_ok: boolean }
+  torch: { installed: boolean; version: string; cuda_available: boolean; device_count: number; device_name: string; error?: string }
+  mineru: { installed: boolean; version: string }
+  dependencies: Array<{ name: string; installed: boolean }>
+  embedding_model: { path: string; exists: boolean; ready: boolean }
+  env_config: { env_file: string; env_exists: boolean; has_server_api_key: boolean; encryption_key_ready: boolean }
+  frontend_build: { dist_index: string; ready: boolean }
+  install_meta: Record<string, unknown>
+  knowledge_bases: KnowledgeStatus[]
+}
 export type Overview = { total: number; counts: Record<string, number>; recent: Task[] }
 export type AnalyticsOutcome = 'PASS' | 'REVIEW' | 'FAIL' | 'ERROR' | 'UNKNOWN'
 export type Analytics = {
@@ -49,6 +119,10 @@ export const api = {
   activeTasks: () => request<TaskList>('/api/v1/tasks?active=true&limit=200'),
   verificationSettings: () => request<VerificationSettings>('/api/v1/verification-settings'),
   saveVerificationSettings: (settings: VerificationSettingsUpdate) => request<VerificationSettings>('/api/v1/verification-settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings) }),
+  systemSettings: () => request<SystemSettings>('/api/v1/system-settings'),
+  saveSystemSettings: (settings: SystemSettingsUpdate) => request<SystemSettings>('/api/v1/system-settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(settings) }),
+  testLlmConnection: (payload: LlmTestRequest) => request<LlmTestResult>('/api/v1/system-settings/test-llm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) }),
+  environmentDiagnostics: () => request<EnvironmentDiagnostics>('/api/v1/system-settings/diagnostics'),
   task: (id: string) => request<Task>(`/api/v1/tasks/${id}`),
   overview: () => request<Overview>('/api/v1/overview'),
   analytics: (start: string, end: string, instrument = '') => request<Analytics>(`/api/v1/analytics?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&instrument=${encodeURIComponent(instrument)}`),

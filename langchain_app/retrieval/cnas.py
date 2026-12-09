@@ -202,7 +202,8 @@ def _criterion_file_code(criterion: str) -> str:
 def search_calibration_by_criterion(
     criterion: str,
     config,
-    k: int = 3
+    k: int = 3,
+    embedding_function=None,
 ) -> RetrievalResponse:
     """
     根据校准依据搜索校准数据
@@ -215,7 +216,7 @@ def search_calibration_by_criterion(
     Returns:
         RetrievalResponse: 检索结果（含诊断码）
     """
-    service = create_cnas_retrieval_service(config)
+    service = create_cnas_retrieval_service(config, embedding_function=embedding_function)
     file_code = _criterion_file_code(criterion)
     filter_condition = {"file_code": file_code} if file_code else None
     return service.search_calibration_data(criterion, k, filter_condition)

@@ -22,6 +22,7 @@ from langchain_app.retrieval.types import (
     RetrievalResponse,
     response_from_documents,
 )
+from langchain_app.utils.config import get_app_config
 
 
 class _DiagStubCycleService:
@@ -152,11 +153,15 @@ def test_cycle_check_policy_fallback_marked(tmp_path, monkeypatch):
     monkeypatch.setattr(cycle_module, "create_cycle_retrieval_service", lambda cfg: stub)
 
     report = cycle_module.check_cycle_reasonableness(json_path)
-    # 政策兜底标记
+    # 政策兜底标记（满足默认条件即 PASS）
     assert "政策兜底" in report
-    assert "REVIEW" in report
-    # 不应伪装为知识库命中
+    assert "| PASS |" in report
+    assert "[PASS / 政策兜底]" in report
     assert "[政策兜底]" in report or "默认标准(兜底)" in report
+
+    review_cfg = get_app_config().with_overrides(default_fallback_policy="review")
+    review_report = cycle_module.check_cycle_reasonableness(json_path, cfg=review_cfg)
+    assert "REVIEW" in review_report
 
 
 def test_cycle_check_kb_hit_not_marked_as_fallback(tmp_path, monkeypatch):

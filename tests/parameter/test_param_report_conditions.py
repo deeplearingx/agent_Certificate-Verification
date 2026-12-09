@@ -500,6 +500,23 @@ def test_explicit_nominal_reference_error_layout_accepts_table_level_plus_error_
     assert "标准值＋误差应等于标称值" in inconsistent["reason"]
 
 
+def test_generic_nominal_reference_error_rows_keep_inferred_convention_in_evaluation():
+    rows = parse_table_to_rows(
+        [
+            ["标称值 (Nominal)", "标准值 (Reference)", "误差 (Error)", "其他信息"],
+            ["(m/s2)", "(m/s2)", "(m/s2)", "(m/s2)"],
+            ["36000", "36000.003", "-0.003", "0.30"],
+            ["-36000", "-36000.000", "0.000", "0.30"],
+        ],
+        "5.3.2 加速度(Accelerated Speed)",
+    )
+
+    result = _evaluate_nominal_reference_error_consistency(rows[0])
+
+    assert result["detected"] is False
+    assert result["formula"] == "reference_plus_error_equals_nominal"
+
+
 def test_ambiguous_nominal_reference_error_table_requires_review():
     result = _evaluate_nominal_reference_error_consistency(
         {
@@ -816,6 +833,150 @@ def test_reference_oscillator_metric_interval_uses_metric_probe_for_range_check(
     assert evaluation["range_result"]["status"] == "PASS"
 
 
+def test_capability_effective_after_calibration_requires_review():
+    from langchain_app.checks.parameter.judgment.evaluation import _resolve_selected_kb_status
+
+    selected_kb = SimpleNamespace(
+        capability_target="reference_oscillator", semantic_subtype="relative_frequency_deviation",
+        measured="频率", source={
+            "file_code": "JJF1957", "measured": "频率",
+            "measure_range_text": "相对频率偏差：±(2×10^-10～1×10^-11)",
+            "uncertainty": {"type": "Urel", "value_display": "Urel=1.6×10⁻¹¹"},
+            "meta": {"生效日期": "2025-11-27"},
+        },
+    )
+    param = {
+        "param_name": "相对频率偏差",
+        "__calibration_date": "2025-01-26",
+        "__parameter_contract": {"condition_value": "10 MHz", "error_value": "3×10^-11"},
+    }
+    # 1) Numeric evaluation is preserved even when strict date review triggers;
+    #    real U < CMC FAIL must still dominate over date REVIEW.
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=None, selected_candidate=None, selected_kb=selected_kb,
+        param=param, measure_val="10 MHz", reference_val="10 MHz",
+        error_val="3×10^-11", cert_u="3×10^-12",
+    )
+    assert evaluation["range_result"]["status"] == "PASS"
+    assert evaluation["u_result"]["status"] == "FAIL"
+    assert evaluation["capability_date_result"]["status"] == "REVIEW"
+    assert "2025-11-27" in evaluation["capability_date_result"]["reason"]
+    assert _resolve_selected_kb_status(
+        evaluation["range_result"],
+        evaluation["error_result"],
+        evaluation["u_result"],
+        evaluation["source_anomaly"],
+        evaluation["semantic_ambiguity"],
+        capability_date_result=evaluation["capability_date_result"],
+    ) == "FAIL"
+
+    # 2) In strict mode a later effective date produces REVIEW; warn_only turns it into WARN -> PASS.
+    eval_pass_strict = _evaluate_selected_kb_results(
+        selection_result=None, selected_candidate=None, selected_kb=selected_kb,
+        param=param, measure_val="10 MHz", reference_val="10 MHz",
+        error_val="3×10^-11", cert_u="3×10^-11",
+        cnas_effective_date_policy="strict",
+    )
+    assert _resolve_selected_kb_status(
+        eval_pass_strict["range_result"],
+        eval_pass_strict["error_result"],
+        eval_pass_strict["u_result"],
+        eval_pass_strict["source_anomaly"],
+        eval_pass_strict["semantic_ambiguity"],
+        capability_date_result=eval_pass_strict["capability_date_result"],
+    ) == "REVIEW"
+
+    eval_pass_warn = _evaluate_selected_kb_results(
+        selection_result=None, selected_candidate=None, selected_kb=selected_kb,
+        param=param, measure_val="10 MHz", reference_val="10 MHz",
+        error_val="3×10^-11", cert_u="3×10^-11",
+        cnas_effective_date_policy="warn_only",
+    )
+    assert eval_pass_warn["capability_date_result"]["status"] == "WARN"
+    assert eval_pass_warn["capability_date_result"]["reason_code"] == "CAPABILITY_EFFECTIVE_AFTER_CALIBRATION"
+    assert "2025-11-27" in eval_pass_warn["capability_date_result"]["reason"]
+    assert _resolve_selected_kb_status(
+        eval_pass_warn["range_result"],
+        eval_pass_warn["error_result"],
+        eval_pass_warn["u_result"],
+        eval_pass_warn["source_anomaly"],
+        eval_pass_warn["semantic_ambiguity"],
+        capability_date_result=eval_pass_warn["capability_date_result"],
+    ) == "PASS"
+
+    param["__calibration_date"] = "2025-11-27"
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=None, selected_candidate=None, selected_kb=selected_kb,
+        param=param, measure_val="10 MHz", reference_val="10 MHz",
+        error_val="3×10^-11", cert_u="3×10^-12",
+    )
+    assert evaluation["capability_date_result"]["status"] == "PASS"
+    assert evaluation["u_result"]["status"] == "FAIL"
+
+
+def test_missing_capability_date_uses_verified_source_or_requires_review(monkeypatch):
+    from langchain_app.checks.parameter.judgment.evaluation import _capability_date_review
+    import langchain_app.services.cnas_date_evidence as evidence
+
+    metadata = {"source_type": "cnas", "source_file": "scope.txt"}
+    param = {"__calibration_date": "2025-01-26"}
+    monkeypatch.setattr(evidence, "find_date_evidence", lambda _: {"生效日期": "2025-11-27"})
+    assert "晚于校准日期" in _capability_date_review(param, {"meta": metadata})
+    monkeypatch.setattr(evidence, "find_date_evidence", lambda _: {})
+    assert "无法确认" in _capability_date_review(param, {"meta": metadata})
+
+
+def test_uncertainty_close_to_display_precision_is_review():
+    selected_kb = SimpleNamespace(
+        capability_target="power_accuracy", semantic_subtype="voltage_amplitude", measured="幅度",
+        source={"file_code": "JJG840", "measured": "幅度", "measure_range_text": "100mV～100V",
+                "uncertainty": {"value_display": "Urel=0.05%"}},
+    )
+    param = {"param_name": "方波输出幅度", "__parameter_contract": {
+        "semantic_target": "power_accuracy", "semantic_subtype": "voltage_amplitude",
+        "measure_value": "10.023 Vp-p", "reference_value": "10.023 Vp-p",
+        "error_value": "-0.023 Vp-p", "cert_u": "0.005 Vp-p",
+    }}
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=None, selected_candidate=None, selected_kb=selected_kb, param=param,
+        measure_val="10.023 Vp-p", reference_val="10.023 Vp-p",
+        error_val="-0.023 Vp-p", cert_u="0.005 Vp-p",
+    )
+    assert evaluation["u_result"]["status"] == "REVIEW"
+    assert evaluation["u_result"]["comparison_mode"] == "rounding_ambiguity"
+
+    from langchain_app.checks.parameter.reporting.batch import _uncertainty_review_reason_code
+
+    assert _uncertainty_review_reason_code(evaluation["u_result"]) == "UNCERTAINTY_ROUNDING_AMBIGUITY"
+
+
+@pytest.mark.parametrize(
+    ("limit", "expected_status"),
+    [("±0.011 Vp-p", "PASS"), ("<0 Vp-p", "FAIL"), ("±0.011 Hz", "REVIEW")],
+)
+def test_zero_error_is_compared_against_explicit_certificate_limit(limit, expected_status):
+    selected_kb = SimpleNamespace(
+        capability_target="power_accuracy", semantic_subtype="voltage_amplitude", measured="幅度",
+        source={"file_code": "JJG840", "measured": "幅度", "measure_range_text": "100mV～100V",
+                "uncertainty": {"value_display": "Urel=0.05%"}},
+    )
+    param = {"param_name": "正弦波输出幅度", "__parameter_contract": {
+        "semantic_target": "power_accuracy", "semantic_subtype": "voltage_amplitude",
+        "measure_value": "1.000 Vp-p", "reference_value": "1.000 Vp-p",
+        "error_value": "0.000 Vp-p", "limit_value": limit,
+        "cert_u": "0.001 Vp-p",
+    }}
+
+    evaluation = _evaluate_selected_kb_results(
+        selection_result=None, selected_candidate=None, selected_kb=selected_kb, param=param,
+        measure_val="1.000 Vp-p", reference_val="1.000 Vp-p", error_val="0.000 Vp-p", cert_u="0.001 Vp-p",
+    )
+
+    assert evaluation["error_result"]["status"] == expected_status
+    assert evaluation["error_result"]["comparison_target_source"] == "certificate_error_limit"
+    assert evaluation["error_result"].get("comparison_mode") != "not_applicable_zero_error"
+
+
 def test_allowable_error_display_and_check_use_certificate_limit_only():
     selected_kb = SimpleNamespace(
         capability_target="frequency_accuracy",
@@ -1053,3 +1214,116 @@ def test_period_range_axis_display_ignores_noisy_point_text():
     noisy_point_text = "{\"schema_version\": 2, \"reference_value\": \"10.00000 min\", \"error_value\": \"0.02 s\"}"
 
     assert _format_cert_axis_for_candidate(candidate, "10 min", "10.00000 min", "", noisy_point_text) == "600 s"
+def test_pdf_table_warning_forces_document_review_before_standard_rows():
+    from langchain_app.checks.parameter.reporting.batch import _resolve_document_parameter_review_reason
+
+    data = {"__document_parser_meta": {"table_cell_warnings": [
+        {"page": 5, "section": "输出幅度", "warning_code": "TABLE_SOURCE_UNCONFIRMED"}
+    ]}}
+    reason = _resolve_document_parameter_review_reason(data, [{"__parser_meta": {"parse_source": "standard_table"}}])
+    assert "第5页" in reason
+    assert "输出幅度" in reason
+    assert "TABLE_SOURCE_UNCONFIRMED" in reason
+
+
+def test_local_table_warning_only_reviews_matching_measurement_table():
+    from langchain_app.checks.parameter.reporting.batch import (
+        _build_review_rows_for_params,
+        _resolve_document_parameter_review_reason,
+    )
+    from langchain_app.checks.parameter.reporting.report_render import _classify_review_reason
+
+    affected = {
+        "param_name": "3 正弦波输出幅度(Sine Wave Amplitude)",
+        "测量值": "3 正弦波输出幅度(Sine Wave Amplitude)",
+        "__parser_meta": {"parse_source": "html_table", "source_page": 5, "source_table": 0},
+    }
+    unrelated = {
+        "param_name": "2 输出频率(Output Frequency)",
+        "测量值": "2 输出频率(Output Frequency)",
+        "__parser_meta": {"parse_source": "html_table", "source_page": 5, "source_table": 1},
+    }
+    same_name_other_page = {
+        "param_name": "3 正弦波输出幅度(Sine Wave Amplitude)",
+        "测量值": "3 正弦波输出幅度(Sine Wave Amplitude)",
+        "__parser_meta": {"parse_source": "html_table", "source_page": 4, "source_table": 0},
+    }
+    root = {"__document_parser_meta": {"table_cell_warnings": [{
+        "page": 5,
+        "table": 0,
+        "section": "3 正弦波输出幅度(Sine Wave Amplitude)(Cont'd)",
+        "warning_code": "TABLE_WAVE_AMPLITUDE_SOURCE_UNCONFIRMED",
+        "reason": "unsupported_html_spans",
+    }]}}
+
+    document_reason = _resolve_document_parameter_review_reason(
+        root, [affected, unrelated, same_name_other_page]
+    )
+
+    assert document_reason == ""
+    assert affected["__table_cell_warnings"][0]["scope"] == "table"
+    assert "__table_cell_warnings" not in unrelated
+    assert "__table_cell_warnings" not in same_name_other_page
+    review_row = _build_review_rows_for_params(
+        [affected], basis_code="JJF0001", reason="", batch_index=1
+    )[0]
+    assert review_row.status == "REVIEW"
+    assert review_row.review_reason_type == "source_field_gap"
+    assert review_row.review_reason_code == "TABLE_WAVE_AMPLITUDE_SOURCE_UNCONFIRMED"
+    assert review_row.review_scope == "table"
+    assert review_row.evidence_location == "PDF 第5页 / 表1 / 3 正弦波输出幅度(Sine Wave Amplitude)(Cont'd)"
+    assert review_row.evaluation_record.anomaly_flags == ()
+    assert _classify_review_reason(review_row.reason) == "source_field_gap"
+    second_basis_row = _build_review_rows_for_params(
+        [affected], basis_code="JJF0002", reason="", batch_index=2
+    )[0]
+    assert second_basis_row.review_reason_code == review_row.review_reason_code
+
+
+def test_missing_row_location_keeps_document_review_conservative():
+    from langchain_app.checks.parameter.reporting.batch import _resolve_document_parameter_review_reason
+
+    root = {"__document_parser_meta": {"table_cell_warnings": [{
+        "page": 5,
+        "table": 0,
+        "warning_code": "TABLE_SOURCE_UNCONFIRMED",
+    }]}}
+    params = [{"param_name": "未知参数", "__parser_meta": {"parse_source": "html_table"}}]
+
+    reason = _resolve_document_parameter_review_reason(root, params)
+
+    assert "无法可靠映射" in reason
+    assert "第5页" in reason
+    assert "TABLE_SOURCE_UNCONFIRMED" in reason
+
+
+def test_row_conflict_scopes_only_verified_raw_row_and_falls_back_for_legacy():
+    from langchain_app.checks.parameter.reporting.batch import _resolve_document_parameter_review_reason
+
+    warning = {"page": 6, "table": 0, "row": 4, "warning_code": "TABLE_CELL_SOURCE_CONFLICT"}
+    root = {"__document_parser_meta": {"table_cell_warnings": [warning]}}
+    rows = [{"param_name": name, "__parser_meta": {"parse_source": "html_table", "source_page": 6,
+             "source_table": 0, "source_table_raw_row": raw}} for name, raw in [("EVM", 2), ("Phase", 4)]]
+    assert _resolve_document_parameter_review_reason(root, rows) == ""
+    assert "__table_cell_warnings" not in rows[0]
+    assert rows[1]["__table_cell_warnings"][0]["scope"] == "row"
+    from langchain_app.checks.parameter.reporting.batch import _build_review_rows_for_params
+    for basis in ("JJF0001", "JJF0002"):
+        result = _build_review_rows_for_params([rows[1]], basis_code=basis, reason="")[0]
+        assert result.review_scope == "row"
+        assert "原表第5行" in result.evidence_location
+
+    legacy = [{"param_name": "EVM", "__parser_meta": {"parse_source": "html_table", "source_page": 6, "source_table": 0}},
+              {"param_name": "Phase", "__parser_meta": {"parse_source": "html_table", "source_page": 6, "source_table": 0}}]
+    assert _resolve_document_parameter_review_reason(root, legacy) == ""
+    assert all(row["__table_cell_warnings"][0]["scope"] == "table" for row in legacy)
+
+    absent = [{"param_name": "EVM", "__parser_meta": {"parse_source": "html_table", "source_page": 6,
+               "source_table": 0, "source_table_raw_row": 2}}]
+    assert _resolve_document_parameter_review_reason(root, absent) == ""
+    assert absent[0]["__table_cell_warnings"][0]["scope"] == "table"
+
+    duplicate = [{"param_name": name, "__parser_meta": {"parse_source": "html_table", "source_page": 6,
+                  "source_table": 0, "source_table_raw_row": 4}} for name in ("a", "b")]
+    assert _resolve_document_parameter_review_reason(root, duplicate) == ""
+    assert all(row["__table_cell_warnings"][0]["scope"] == "table" for row in duplicate)

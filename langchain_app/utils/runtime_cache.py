@@ -57,11 +57,24 @@ def resolve_mineru_backend(backend: str) -> str:
     return override or "hybrid-transformers"
 
 
+def _project_fallback_ai_cache_root() -> Path:
+    return Path(__file__).resolve().parents[2] / ".runtime" / "ai_cache"
+
+
+def _default_windows_ai_cache_root() -> Path:
+    if DEFAULT_WINDOWS_AI_CACHE_ROOT.exists():
+        return DEFAULT_WINDOWS_AI_CACHE_ROOT
+    anchor = DEFAULT_WINDOWS_AI_CACHE_ROOT.anchor
+    if anchor and Path(anchor).exists():
+        return DEFAULT_WINDOWS_AI_CACHE_ROOT
+    return _project_fallback_ai_cache_root()
+
+
 def resolve_windows_ai_cache_root() -> Path | None:
     if not _is_windows_platform():
         return None
     configured = str(os.getenv("AI_CACHE_ROOT", "") or "").strip()
-    return Path(configured) if configured else DEFAULT_WINDOWS_AI_CACHE_ROOT
+    return Path(configured) if configured else _default_windows_ai_cache_root()
 
 
 def _find_local_mineru_models(root: Path) -> dict[str, Path] | None:
@@ -121,14 +134,25 @@ def _configure_local_mineru_vlm(root: Path) -> None:
         return
 
 
+def _ensure_cache_tree(root: Path) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    for relative in set(_WINDOWS_CACHE_SUBDIRS.values()):
+        (root / relative).mkdir(parents=True, exist_ok=True)
+
+
 def apply_default_windows_ai_cache_env() -> Path | None:
     root = resolve_windows_ai_cache_root()
     if root is None:
         return None
 
-    root.mkdir(parents=True, exist_ok=True)
-    for relative in set(_WINDOWS_CACHE_SUBDIRS.values()):
-        (root / relative).mkdir(parents=True, exist_ok=True)
+    try:
+        _ensure_cache_tree(root)
+    except OSError:
+        fallback = _project_fallback_ai_cache_root()
+        if fallback == root:
+            raise
+        root = fallback
+        _ensure_cache_tree(root)
 
     for env_name, relative in _WINDOWS_CACHE_SUBDIRS.items():
         os.environ.setdefault(env_name, str(root / relative))

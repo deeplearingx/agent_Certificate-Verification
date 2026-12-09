@@ -657,6 +657,20 @@ def _verify_range_with_selected_candidate(measure_val: Any, range_str: str, sele
         return None
 
     if band_kind == "discrete":
+        measure_unit_token = extract_primary_unit_token(measure_val)
+        if (
+            axis_family == "frequency_band"
+            and measure_unit_token
+            and unit_dimension(measure_unit_token) != "frequency"
+        ):
+            return {
+                "status": "REVIEW",
+                "reason": (
+                    f"范围核验:REVIEW(证书值为 {measure_token}，单位维度为 {unit_dimension(measure_unit_token)}，"
+                    f"与 KB 离散频点 [{range_str}] 不一致，无法确认适用频点)"
+                ),
+                "calc_type": "range",
+            }
         discrete_points = tuple(getattr(selected_candidate, "discrete_points", ()) or ())
         matched = None
         for point in discrete_points:
@@ -850,6 +864,19 @@ def verify_range_logic(measure_val, range_str, selected_candidate=None):
 
         discrete_points = _parse_frequency_point_list(str(range_str))
         if discrete_points and _is_discrete_frequency_point_list(str(range_str)):
+            raw_measure_unit = extract_primary_unit_token(measure_val)
+            if raw_measure_unit and unit_dimension(raw_measure_unit) != "frequency":
+                return json.dumps(
+                    {
+                        "status": "REVIEW",
+                        "reason": (
+                            f"范围核验:REVIEW(证书值为 {measure_token}，单位维度为 {unit_dimension(raw_measure_unit)}，"
+                            f"与 KB 离散频点 [{range_str}] 不一致，无法确认适用频点)"
+                        ),
+                        "calc_type": "range",
+                    },
+                    ensure_ascii=False,
+                )
             matched_point = None
             for candidate in discrete_points:
                 if abs(m_val - candidate) <= 0.0:

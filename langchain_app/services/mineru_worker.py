@@ -20,6 +20,8 @@ import traceback
 from pathlib import Path
 from typing import Any
 
+from langchain_app.windows_error_mode import suppress_windows_crash_dialogs
+
 
 def _load_spec(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -124,6 +126,10 @@ def _run_server() -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # MinerU and its multiprocessing descendants load native CUDA/Arrow code.
+    # Keep Windows' crash UI from blocking the supervised worker; the parent
+    # process still observes its exit or timeout and records a fallback.
+    suppress_windows_crash_dialogs()
     args = list(argv if argv is not None else sys.argv[1:])
     if args == ["--server"]:
         try:

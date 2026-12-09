@@ -3,6 +3,10 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from langchain_app.windows_error_mode import suppress_windows_crash_dialogs
+
+suppress_windows_crash_dialogs()
+
 import requests
 import streamlit as st
 

@@ -28,6 +28,10 @@ from langchain_app.retrieval import AddressRetrievalService, create_address_retr
 from langchain_app.retrieval import CnasRetrievalService, create_cnas_retrieval_service
 from langchain_app.retrieval.types import DiagnosticCode
 from langchain_app.services.field_normalizer import load_and_normalize_certificate_json
+from langchain_app.checks.parameter.parsing.parser_core import (
+    extract_basis_code as _shared_extract_basis_code,
+    norm_code as _shared_norm_code,
+)
 
 
 # ========== 配置系统 ==========
@@ -40,27 +44,13 @@ def get_config(cfg: Optional[AppConfig] = None):
 # ========== 工具函数 ==========
 
 def extract_basis_code(text: str) -> Optional[str]:
-    """规程代号解析/归一化"""
-    if not text:
-        return None
-    s = str(text)
-    m = re.search(
-        r"\b(JJ[GF]|GJB)\s*(?:[\(（][^)\）]*[\)）])?\s*(\d+)(?:\s*-\s*\d{4})?\b",
-        s,
-        flags=re.IGNORECASE,
-    )
-    if not m:
-        return None
-    return f"{m.group(1).upper()} {m.group(2)}"
+    """规程代号解析/归一化（保留专业限定符，如 JJF(电子)0029）"""
+    return _shared_extract_basis_code(text)
 
 
 def norm_code(code: str) -> str:
-    """归一化代码格式"""
-    code = (code or "").strip()
-    m = re.search(r"\b(JJ[GF]|GJB)\s*(\d+)", code, flags=re.IGNORECASE)
-    if m:
-        return f"{m.group(1).upper()}{m.group(2)}"
-    return re.sub(r"\s+", "", code).upper()
+    """归一化代码格式（保留专业限定符，如 JJF电子0029）"""
+    return _shared_norm_code(code)
 
 
 def has_star_mark(name: str) -> bool:
@@ -107,11 +97,11 @@ def is_specific_location(text: str) -> bool:
     if re.search(room_pat, s, flags=re.IGNORECASE):
         return True
 
-    building_pat = r"(实验楼|办公楼|楼宇|大楼|园区|厂房|A座|B座|C座|D座|[A-Z]座|\d+栋|\d+号楼|\d+楼)"
+    building_pat = r"(实验楼|办公楼|楼宇|大楼|园区|厂房|总厂|分厂|A座|B座|C座|D座|[A-Z]座|\d+栋|[A-Za-z]\d+栋|\d+号楼|\d+楼|负?[一二三四五六七八九十\d]+楼|\d+\s*[Ff层])"
     if re.search(building_pat, s):
         return True
 
-    facility_pat = r"(恒温恒湿|屏蔽室|暗室|洁净室|计量室|校准室|检测室|标准室|无尘室|温湿度|振动|电磁兼容|车间|生产线|厂区|工位)"
+    facility_pat = r"(恒温恒湿|屏蔽室|暗室|洁净室|计量室|校准室|检测室|标准室|无尘室|实验室|库房|仓库|工具房|温湿度|振动|电磁兼容|车间|生产线|厂区|工位)"
     if re.search(facility_pat, s):
         return True
 
@@ -165,7 +155,7 @@ def llm_is_specific_location(llm_client: Optional[LLMClient], location_text: str
 
     client = llm_client
     if client is None:
-        return {"is_specific": False, "reason": "LLM客户端未初始化", "signals": []}
+        return {"is_specific": False, "reason": "LLM客户端未初始化", "signals": [], "unavailable": True}
 
     try:
         result = client.invoke_structured(user_prompt, LocationSpecificityResult, system_prompt)
@@ -177,10 +167,10 @@ def llm_is_specific_location(llm_client: Optional[LLMClient], location_text: str
             txt = re.sub(r"^```json\s*|\s*```$", "", txt, flags=re.IGNORECASE).strip()
             payload = json.loads(txt)
         except Exception as e:
-            return {"is_specific": False, "reason": f"LLM调用/解析失败: {e}", "signals": []}
+            return {"is_specific": False, "reason": f"LLM调用/解析失败: {e}", "signals": [], "unavailable": True}
 
     if not isinstance(payload, dict) or "is_specific" not in payload:
-        return {"is_specific": False, "reason": "LLM输出JSON结构异常", "signals": []}
+        return {"is_specific": False, "reason": "LLM输出JSON结构异常", "signals": [], "unavailable": True}
 
     signals = payload.get("signals")
     return {
@@ -197,6 +187,7 @@ def search_instruments_by_basis_code(
     basis_or_criterion: str,
     use_where_document: bool = True,
     where_variants: Optional[List[str]] = None,
+    embedding_function=None,
 ) -> Dict[str, Any]:
     """CNAS库检索：按规程找“仪器是否带*”"""
     basis = extract_basis_code(basis_or_criterion)
@@ -204,7 +195,8 @@ def search_instruments_by_basis_code(
         raise ValueError(f"无法从输入中解析规程代号：{basis_or_criterion}")
     basis_norm = norm_code(basis)
 
-    cnas_service = create_cnas_retrieval_service(cfg)
+    cnas_service = (create_cnas_retrieval_service(cfg, embedding_function=embedding_function)
+                    if embedding_function is not None else create_cnas_retrieval_service(cfg))
 
     query_text = f"{basis} {basis_or_criterion}".strip()
 
@@ -214,7 +206,20 @@ def search_instruments_by_basis_code(
     last_res = None
     used_where = None
 
-    cnas_response = cnas_service.search_calibration_data(query_text)
+    cnas_response = cnas_service.search_calibration_data(
+        query_text,
+        k=max(getattr(cfg, "topk", 20), 20),
+        filter_condition={"file_code": basis_norm},
+    )
+    if (
+        not cnas_response.diagnostic.code.is_system_error
+        and not list(cnas_response)
+        and cnas_response.diagnostic.code != DiagnosticCode.EMPTY_COLLECTION
+    ):
+        # 兼容未写入 file_code 字段的历史测试或旧集合：回退到无过滤语义检索后本地过滤
+        cnas_response = cnas_service.search_calibration_data(query_text)
+    else:
+        used_where = {"file_code": basis_norm}
 
     diag = cnas_response.diagnostic
     if diag.code.is_system_error:
@@ -261,7 +266,7 @@ def search_instruments_by_basis_code(
     raw_hits: List[Dict[str, Any]] = []
     for hit in cnas_response:
         metadata = hit.metadata
-        fc = metadata.get("校准依据", "未知规程")
+        fc = metadata.get("file_code") or metadata.get("校准依据") or "未知规程"
         if norm_code(fc) != basis_norm:
             continue
         inst = metadata.get("仪器名称", "N/A")
@@ -270,7 +275,7 @@ def search_instruments_by_basis_code(
             "has_star": has_star_mark(inst),
             "has_cnas_mark": has_any_cnas_restrictive_mark(inst),
             "cnas_marks": get_cnas_restrictive_marks(inst),
-            "file_code": fc,
+            "file_code": metadata.get("校准依据") or fc,
             "distance": hit.metadata.get("distance", 0.0),
             "kb_basis_text": metadata.get("校准依据"),
             # 文档规范 §4.6: 标记来源页和解析证据（由 PDF 解析组写入）
@@ -317,9 +322,10 @@ def search_instruments_by_basis_code(
     }
 
 
-def search_address_in_db(cfg: AppConfig, location_text: str, topk: int = 5) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def search_address_in_db(cfg: AppConfig, location_text: str, topk: int = 5, embedding_function=None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """地址库检索，返回 (hits, addr_diagnostic_info)"""
-    address_service = create_address_retrieval_service(cfg)
+    address_service = (create_address_retrieval_service(cfg, embedding_function=embedding_function)
+                       if embedding_function is not None else create_address_retrieval_service(cfg))
     addr_response = address_service.search_addresses(location_text, topk)
 
     diag = addr_response.diagnostic
@@ -500,21 +506,21 @@ def verify_calibration_location(
 
         if cfg.use_llm_location_check:
             llm_judge = llm_is_specific_location(llm_client, loc)
-            if llm_judge["is_specific"]:
-                return {
-                    "status": "PASS",
-                    "reason": "仪器带*：地点未命中地址库，但LLM判定地点描述足够具体",
-                    "has_star": True,
-                    "matched_db": False,
-                    "contains_hit": contains_hit,
-                    "contains_addr": contains_addr,
-                    "best_dist": best_dist,
-                    "threshold": thr,
-                    "specificity_source": "llm",
-                    "specificity_detail": llm_judge,
-                    "db_hits": hits,
-                }
-            else:
+            if not llm_judge.get("unavailable"):
+                if llm_judge["is_specific"]:
+                    return {
+                        "status": "PASS",
+                        "reason": "仪器带*：地点未命中地址库，但LLM判定地点描述足够具体",
+                        "has_star": True,
+                        "matched_db": False,
+                        "contains_hit": contains_hit,
+                        "contains_addr": contains_addr,
+                        "best_dist": best_dist,
+                        "threshold": thr,
+                        "specificity_source": "llm",
+                        "specificity_detail": llm_judge,
+                        "db_hits": hits,
+                    }
                 return {
                     "status": "FAIL",
                     "reason": "仪器带*：地点未命中地址库，且LLM判定描述不够具体（需具体到楼栋/楼层/房间/设施/车间等）",
@@ -659,7 +665,7 @@ def render_cnas_instrument_table(basis_details: List[Dict[str, Any]]) -> str:
                 lines.append(f"> 依据号: {detail.get('basis', 'N/A')}，CNAS 检索诊断码: {detail.get('_diagnostic_code', 'N/A')}")
         else:
             lines.append("> CNAS 仪器库未检索到与证书依据一致的仪器记录（instruments=0）。")
-        lines.append("- *号最终判定：**False**（未检到仪器，默认False）")
+        lines.append("- *号最终判定：**未知**（未检到仪器，需人工复核）")
         return "\n".join(lines)
 
     lines.append("| 序号 | 依据 | used_where | 仪器名称 | 限制标记 | file_code | distance | 来源追溯 |")
@@ -733,6 +739,7 @@ def check_location(
             cfg=cfg,
             basis_or_criterion=criterion,
             use_where_document=True,
+            embedding_function=embedder_obj,
         )
         basis_details.append(out)
 
@@ -747,6 +754,7 @@ def check_location(
         for out in basis_details if not out.get("_error")
         for it in out["instruments"]
     )
+    mark_unknown = any(out.get("_error") or not out.get("instruments") for out in basis_details)
     # 汇总所有 CNAS 标记详情用于报告追溯
     all_cnas_marks: list[tuple[str, str, str]] = []  # (instrument, mark, meaning)
     for out in basis_details:
@@ -764,7 +772,7 @@ def check_location(
             client = None
 
     # Phase 5: do address retrieval at check_location level for traceability
-    addr_hits, addr_diag = search_address_in_db(cfg, location_text, topk=5)
+    addr_hits, addr_diag = search_address_in_db(cfg, location_text, topk=5, embedding_function=embedder_obj)
     loc_res = verify_calibration_location(
         cfg=cfg,
         location_text=location_text,
@@ -774,6 +782,8 @@ def check_location(
         _preloaded_hits=addr_hits,
         _addr_diagnostic_code=addr_diag.get("_diagnostic_code"),
     )
+    if mark_unknown and location_text and not loc_res.get("matched_db") and loc_res.get("status") in {"PASS", "FAIL"}:
+        loc_res = {**loc_res, "status": "REVIEW", "reason": "CNAS仪器未完整匹配，限制标记未知；地点结论需人工复核。原判断：" + loc_res.get("reason", "")}
 
     # ============ 报告输出 ============
     report_header = "## [完成] 校准地点核验报告"
@@ -789,7 +799,7 @@ def check_location(
     report.add_section(f"- 仪器(证书): {instrument_in_json}")
     report.add_section(f"- 校准地点(证书): {location_text}")
     report.add_section(_location_region_notice(location_text))
-    report.add_section(f"- 是否带*(来自CNAS库): {has_star}")
+    report.add_section(f"- 是否带*(来自CNAS库): {'未知' if mark_unknown else has_star}")
     if all_cnas_marks:
         marks_str = "; ".join(
             f"{inst} 含{mark}({meaning})" for inst, mark, meaning in all_cnas_marks

@@ -124,7 +124,7 @@ export default function UploadPage() {
 
       <section className="panel verification-panel"><div className="section-title"><h2>核验项目与设置</h2></div>
         <ol className="verification-checks">{verificationChecks.map((check, index) => <li key={check.key}><span className="verification-number">{index + 1}</span><strong>{check.label}</strong></li>)}</ol>
-        <div className="verification-settings"><div className="verification-settings-title"><strong>模型设置</strong><span>{savingSettings ? '正在保存…' : settingsSaveError ? '保存失败' : settingsDirty ? '修改后自动保存' : provider !== 'server' && !hasSavedKey ? '尚未配置' : '已保存'}</span></div>
+        <div className="verification-settings"><div className="verification-settings-title"><strong>模型设置</strong><span>{savingSettings ? '正在保存…' : settingsSaveError ? '保存失败' : settingsDirty ? '修改后自动保存' : provider !== 'server' && !hasSavedKey ? '尚未配置' : '已保存'} · <Link to="/workbench/settings">系统设置 →</Link></span></div>
           <div className="verification-fields">
             <label>模型提供商<Select value={provider} disabled={!defaults || submitting || savingSettings} onChange={(value: ModelProvider) => { setProviderDraft(value); setModelDraft(null); setApiKey(''); setApiBaseDraft(null); markSettingsDirty() }} options={[{ value: 'server', label: '服务端默认配置' }, { value: 'deepseek', label: 'DeepSeek' }, { value: 'qwen', label: '阿里云百炼' }, { value: 'zhipu', label: '智谱 GLM' }, { value: 'siliconflow', label: '硅基流动' }]} /></label>
             <label>模型名称<Input value={model} disabled={!defaults || submitting || savingSettings} onChange={event => { setModelDraft(event.target.value); markSettingsDirty() }} placeholder="填写提供商的模型 ID" /></label>

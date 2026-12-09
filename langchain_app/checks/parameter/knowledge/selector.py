@@ -236,8 +236,8 @@ def _extract_time_axis_from_text(text: str, *, allow_bare_numeric: bool = False)
         return None
 
     for pattern in (
-        r"(?:标准值|Reference|标称值|Nominal|指示值|Indicated|测量值|Measured|值|Value)[^:：=]*[:：=]\s*([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|min|h|s)\b)",
-        r"([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|min|h|s)\b)",
+        r"(?:标准值|Reference|标称值|Nominal|指示值|Indicated|测量值|Measured|值|Value)[^:：=]*[:：=]\s*([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|min|h|s)\b(?!\s*/\s*[A-Za-z]))",
+        r"([-+]?\d*\.?\d+\s*(?:ps|ns|us|µs|μs|ms|min|h|s)\b(?!\s*/\s*[A-Za-z]))",
     ):
         match = re.search(pattern, text, flags=re.IGNORECASE)
         if not match:
@@ -702,6 +702,14 @@ def normalize_cert_point(
     elif param_semantic.condition_axis == "period_band" or (param_semantic.primary_quantity == "period" and time_axis is not None):
         axis_family = "period_band"
         axis_value = time_axis
+        if (
+            axis_value is None
+            and not measure_value
+            and not reference_value
+            and re.search(r"(?<![A-Za-z])s/d\b", f"{error_value} {limit_value} {cert_u}", re.IGNORECASE)
+        ):
+            # Daily-rate errors (s/d) without an explicit duration column represent a 24 h (86400 s) test span.
+            axis_value = 86400.0
     elif param_semantic.condition_axis == "frequency_band" or (param_semantic.primary_quantity == "frequency" and freq_axis is not None):
         axis_family = "frequency_band"
         axis_value = freq_axis
@@ -1855,6 +1863,13 @@ def select_kb_candidates(
                 )
             else:
                 candidate_reasons[candidate.candidate_id] = f"target mismatch: {candidate.capability_target} not in {target_set}"
+                continue
+        if candidate.candidate_id in llm_nominated_ids or candidate.semantic_subtype == "power_gain":
+            units_compatible, unit_reason = _llm_nominated_units_are_compatible(cert_point, candidate)
+            if not units_compatible:
+                if candidate.candidate_id not in llm_nominated_ids:
+                    unit_reason = unit_reason.replace("LLM nomination rejected: ", "")
+                candidate_reasons[candidate.candidate_id] = unit_reason
                 continue
         cert_unit_family = param_semantic.unit_family or "unknown"
         candidate_unit_family = _candidate_unit_family(candidate)

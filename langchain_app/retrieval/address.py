@@ -26,6 +26,7 @@ class AddressRetrievalService:
         collection_name: str = "calibration_address",
         embedding_model: str = "BAAI/bge-m3",
         resolve_from_pointer: bool = True,
+        embedding_function=None,
     ):
         """
         初始化地址检索服务
@@ -45,7 +46,8 @@ class AddressRetrievalService:
         self.db = VectorDatabase(
             collection_name=actual_collection,
             persist_directory=db_dir,
-            embedding_model=embedding_model
+            embedding_model=embedding_model,
+            embedding_function=embedding_function,
         )
         self.db_dir = db_dir
         self.collection_name = actual_collection
@@ -209,7 +211,7 @@ class AddressRetrievalService:
 
 # ==================== 工厂函数 ====================
 
-def create_address_retrieval_service(config) -> AddressRetrievalService:
+def create_address_retrieval_service(config, embedding_function=None) -> AddressRetrievalService:
     """
     根据配置创建地址检索服务
 
@@ -222,7 +224,8 @@ def create_address_retrieval_service(config) -> AddressRetrievalService:
     return AddressRetrievalService(
         db_dir=config.address_db_dir,
         collection_name=config.address_collection,
-        embedding_model=config.embed_model_path
+        embedding_model=config.embed_model_path,
+        embedding_function=embedding_function,
     )
 
 

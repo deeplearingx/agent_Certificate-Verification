@@ -80,7 +80,7 @@ transformers==4.57.3
 # 当前项目固定使用 CUDA 12.6，并与上面的 Torchvision 精确配套；2.8 是
 # lmdeploy 0.11.1 支持的最高 Torch 版本。
 torch==2.8.0+cu126
-chromadb>=0.4.0
+chromadb>=1.5.9,<2.0
 
 
 # 基础数据处理与工具

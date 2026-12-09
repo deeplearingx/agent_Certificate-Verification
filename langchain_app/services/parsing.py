@@ -7,6 +7,7 @@ Parsing services for LangGraph mainline.
 from __future__ import annotations
 
 import contextlib
+import base64
 import atexit
 import importlib
 import importlib.util
@@ -22,6 +23,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Optional
 import hashlib
@@ -37,11 +39,13 @@ from langchain_app.services.mineru_caption_repair import (
 )
 from langchain_app.services.mineru_table_cell_repair import (
     PULSE_TIME_SOURCE_UNCONFIRMED,
+    WAVE_AMPLITUDE_SOURCE_UNCONFIRMED,
     repair_cached_bandwidth_tables,
     repair_cached_flatness_tables,
     repair_cached_frequency_table,
     repair_cached_input_impedance_table,
     repair_cached_pulse_tables,
+    repair_cached_wave_amplitude_tables,
     table_cell_repair_config,
 )
 from langchain_app.services.cnas_scope_mark_repair import (
@@ -209,6 +213,15 @@ def _mineru_subprocess_enabled() -> bool:
     }
 
 
+def _load_pdf_md_module():
+    """Load native MinerU in this process only for explicitly in-process runs."""
+    if _mineru_subprocess_enabled():
+        return None
+    import importlib
+
+    return importlib.import_module("pdf_md")
+
+
 def _mineru_subprocess_timeout_seconds() -> float:
     raw_value = os.getenv(_MINERU_SUBPROCESS_TIMEOUT_ENV, "600")
     try:
@@ -370,6 +383,11 @@ def _pdf_md_cache_source_matches(
     """
     if not md_path.exists() or md_path.stat().st_size <= 0:
         return False
+    # A source hash proves which PDF a cache came from, but text-only
+    # fallback output has no reconstructed tables and cannot support
+    # parameter verification. Never promote it to a reusable MinerU cache.
+    if is_pdf_text_fallback(md_path):
+        return False
     try:
         cached_metadata = json.loads(
             _pdf_md_cache_meta_path(md_path).read_text(encoding="utf-8")
@@ -378,6 +396,13 @@ def _pdf_md_cache_source_matches(
         cached_metadata = None
 
     if isinstance(cached_metadata, dict):
+        parser_config = cached_metadata.get("parser_config")
+        if (
+            isinstance(parser_config, dict)
+            and str(parser_config.get("backend") or "").strip().lower()
+            == "pymupdf-text"
+        ):
+            return False
         if (
             cached_metadata.get("source_sha256") == expected_metadata.get("source_sha256")
             and cached_metadata.get("source_size") == expected_metadata.get("source_size")
@@ -412,6 +437,44 @@ def _reuse_stale_source_cache_enabled() -> bool:
     }
 
 
+def _clear_verified_wave_group_warnings(markdown: str, repairs: list[dict]) -> str:
+    """Remove only a warning resolved by a source-located, verified repair."""
+    verified = {
+        (item.get("page"), item.get("table"), item.get("section"))
+        for item in repairs
+        if item.get("repair_type") == "wave_amplitude_group_span_from_pdf_text"
+        and isinstance(item.get("page"), int)
+        and isinstance(item.get("table"), int)
+        and item.get("section")
+    }
+    if not verified:
+        return markdown
+
+    def replace_marker(match: re.Match) -> str:
+        try:
+            warnings = json.loads(base64.b64decode(match.group(1), validate=True))
+            if not isinstance(warnings, list) or not all(isinstance(item, dict) for item in warnings):
+                return match.group(0)
+        except (ValueError, UnicodeError):
+            return match.group(0)
+        remaining = [
+            item for item in warnings
+            if not (
+                item.get("warning_code") == WAVE_AMPLITUDE_SOURCE_UNCONFIRMED
+                and item.get("reason") == "unsupported_html_spans"
+                and (item.get("page"), item.get("table"), item.get("section")) in verified
+            )
+        ]
+        if len(remaining) == len(warnings):
+            return match.group(0)
+        if not remaining:
+            return ""
+        encoded = base64.b64encode(json.dumps(remaining, ensure_ascii=False).encode("utf-8")).decode("ascii")
+        return f"<!-- TABLE_CELL_WARNINGS_BASE64:{encoded} -->"
+
+    return re.sub(r"<!-- TABLE_CELL_WARNINGS_BASE64:([A-Za-z0-9+/=]+) -->", replace_marker, markdown)
+
+
 def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: dict, hooks) -> bool:
     try:
         with _PDF_MD_PUBLICATION_LOCK:
@@ -423,8 +486,11 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
         markdown, bandwidth_repairs, bandwidth_warnings = repair_cached_bandwidth_tables(pdf_path, markdown)
         markdown, pulse_repairs, pulse_warnings = repair_cached_pulse_tables(pdf_path, markdown)
         markdown, flatness_repairs, flatness_warnings = repair_cached_flatness_tables(pdf_path, markdown)
+        markdown, wave_repairs, wave_warnings = repair_cached_wave_amplitude_tables(pdf_path, markdown)
+        markdown = _clear_verified_wave_group_warnings(markdown, wave_repairs)
         markdown, mark_count, mark_warnings = repair_cached_scope_marks(pdf_path, markdown)
-        if cell_count or impedance_count or bandwidth_repairs or pulse_repairs or flatness_repairs or mark_count:
+        if (cell_count or impedance_count or bandwidth_repairs or pulse_repairs or flatness_repairs
+                or wave_repairs or mark_count or markdown.encode("utf-8") != original):
             with tempfile.TemporaryDirectory(prefix=".md-repair-", dir=md_path.parent) as temp_dir:
                 staged_md = Path(temp_dir) / md_path.name
                 staged_md.write_bytes(markdown.encode("utf-8"))
@@ -451,6 +517,10 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
                 logging.getLogger(__name__).info("Repaired amplitude flatness for %s: %s", pdf_path.name, flatness_repairs)
                 if hooks:
                     hooks.emit_info(f"已按 PDF 原页修正幅度平坦度的 {len(flatness_repairs)} 个 U 单元格")
+            if wave_repairs:
+                logging.getLogger(__name__).info("Repaired waveform amplitude for %s: %s", pdf_path.name, wave_repairs)
+                if hooks:
+                    hooks.emit_info(f"已按 PDF 原页修正输出幅度表的 {len(wave_repairs)} 个单元格")
             if hooks and mark_count:
                 hooks.emit_info(f"已按 PDF 原页补回 {mark_count} 个行级 CNAS 范围标记")
         if frequency_review and hooks:
@@ -474,6 +544,11 @@ def _refresh_source_matched_markdown(pdf_path: Path, md_path: Path, metadata: di
                 hooks.emit_warning(message)
         for warning in flatness_warnings:
             message = f"「{warning['section']}」无法与 PDF 原页唯一核对，请复核参考点和 U"
+            logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
+            if hooks:
+                hooks.emit_warning(message)
+        for warning in wave_warnings:
+            message = f"「{warning['section']}」无法与 PDF 原页唯一核对，请复核输出幅度和 U"
             logging.getLogger(__name__).warning("%s: %s (%s)", pdf_path.name, message, warning["reason"])
             if hooks:
                 hooks.emit_warning(message)
@@ -811,7 +886,7 @@ def _run_pdf_md_parse_in_subprocess(
     """Run MinerU in a persistent, killable child process."""
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
-    log_path = output_path / ".mineru_worker.log"
+    log_path = _mineru_worker_log_path(output_path)
     root_dir = Path(__file__).resolve().parents[2]
     module_name = str(getattr(pdf_md_module, "__name__", "pdf_md") or "pdf_md")
     request = {
@@ -860,10 +935,17 @@ def _run_pdf_md_parse_in_subprocess(
             raise
 
     if not response or response.get("ok") is not True:
-        detail = str(
-            (response or {}).get("error")
-            or "worker returned no success response"
-        )
+        worker_exit_code = process.poll()
+        if response:
+            detail = str(response.get("error") or "worker returned an unsuccessful response")
+        elif worker_exit_code is not None:
+            unsigned_exit_code = int(worker_exit_code) & 0xFFFFFFFF
+            detail = (
+                "worker exited without a response "
+                f"(exit code {worker_exit_code}, 0x{unsigned_exit_code:08X})"
+            )
+        else:
+            detail = "worker returned no success response"
         if response and response.get("raw"):
             detail = f"{detail}; raw={response['raw']}"
         try:
@@ -875,9 +957,25 @@ def _run_pdf_md_parse_in_subprocess(
         _stop_mineru_worker()
         raise RuntimeError(f"MinerU subprocess failed: {detail}")
     try:
-        return log_path.read_text(encoding="utf-8", errors="replace")
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return ""
+        log_text = ""
+    try:
+        log_path.unlink()
+    except OSError:
+        # A late native child can briefly retain the file on Windows.  Keep
+        # the parse result successful; the log lives outside the disposable
+        # MinerU output directory and can be cleaned up later.
+        pass
+    return log_text
+
+
+def _mineru_worker_log_path(output_path: Path) -> Path:
+    """Return a unique worker log path outside a disposable parse directory."""
+    log_dir = output_path.parent / ".mineru_worker_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    unique_id = f"{os.getpid()}-{time.time_ns()}-{uuid.uuid4().hex[:8]}"
+    return log_dir / f"mineru-{unique_id}.log"
 
 
 def _count_pdf_pages(pdf_path: Path) -> int:
@@ -955,7 +1053,7 @@ def _extract_pdf_header_text_with_mineru_probe(
             import sys
 
             sys.path.insert(0, str(config.root_dir))
-            import pdf_md  # type: ignore
+            pdf_md = _load_pdf_md_module()
 
             _apply_default_mineru_runtime_env("hybrid-auto-engine")
             _run_pdf_md_parse_with_capture(
@@ -1132,6 +1230,63 @@ def _collect_single_md_file(output_dir: Path) -> Optional[Path]:
     return md_files[0]
 
 
+def _offset_table_warning_pages(markdown: str, page_offset: int) -> str:
+    """Restore original page numbers in warnings from a sliced PDF."""
+    pattern = r"<!-- TABLE_CELL_WARNINGS_BASE64:([A-Za-z0-9+/=]+) -->"
+
+    def replace(match):
+        try:
+            warnings = json.loads(base64.b64decode(match.group(1), validate=True))
+            if not isinstance(warnings, list):
+                return match.group(0)
+            for warning in warnings:
+                if isinstance(warning, dict) and isinstance(warning.get("page"), int):
+                    warning["page"] += page_offset
+            encoded = base64.b64encode(json.dumps(warnings, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            return f"<!-- TABLE_CELL_WARNINGS_BASE64:{encoded} -->"
+        except (ValueError, UnicodeError):
+            return match.group(0)
+
+    text = re.sub(pattern, replace, markdown)
+
+    resolution_pattern = r"<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:([A-Za-z0-9+/=]+) -->"
+
+    def offset_resolutions(match):
+        try:
+            resolutions = json.loads(base64.b64decode(match.group(1), validate=True))
+            if not isinstance(resolutions, list):
+                return match.group(0)
+            for resolution in resolutions:
+                if not isinstance(resolution, dict):
+                    continue
+                for evidence in (resolution.get("warning"), resolution.get("evidence")):
+                    if isinstance(evidence, dict) and isinstance(evidence.get("page"), int):
+                        evidence["page"] += page_offset
+            encoded = base64.b64encode(json.dumps(resolutions, ensure_ascii=False).encode("utf-8")).decode("ascii")
+            return f"<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:{encoded} -->"
+        except (ValueError, UnicodeError):
+            return match.group(0)
+
+    text = re.sub(resolution_pattern, offset_resolutions, text)
+
+    def offset_table_source(match):
+        try:
+            return f'{match.group(1)}{int(match.group(2)) + page_offset}{match.group(3)}'
+        except (TypeError, ValueError):
+            return match.group(0)
+
+    # Table locators are emitted by MinerU on each page. Hybrid page retries
+    # concatenate one-page Markdown files, so restore the same global page
+    # numbering used by the warning metadata.
+    text = re.sub(
+        r'(data-docverify-source-page\s*=\s*["\'])(\d+)(["\'])',
+        offset_table_source,
+        text,
+        flags=re.IGNORECASE,
+    )
+    return text
+
+
 def _rerun_hybrid_per_page(
     pdf_md_module,
     *,
@@ -1183,7 +1338,7 @@ def _rerun_hybrid_per_page(
         if page_md_path is None:
             retry_error_details.append(f"page {page_index + 1} missing md")
             continue
-        page_md_chunks.append(page_md_path.read_text(encoding="utf-8"))
+        page_md_chunks.append(_offset_table_warning_pages(page_md_path.read_text(encoding="utf-8"), page_index))
 
     if retry_error_details:
         raise RuntimeError(
@@ -1311,7 +1466,7 @@ def pdf_to_md_first_step(
             import sys
 
             sys.path.insert(0, str(config.root_dir))
-            import pdf_md  # type: ignore
+            pdf_md = _load_pdf_md_module()
 
             try:
                 _apply_default_mineru_runtime_env(effective_backend)

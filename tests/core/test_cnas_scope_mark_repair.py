@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import base64
 from dataclasses import replace
+import json
+from pathlib import Path
+import re
 
 import fitz
 import pytest
 
 from langchain_app.services.cnas_scope_mark_repair import (
+    _resolve_scope_mark_source_conflicts,
     repair_cnas_scope_marks_from_pdf_text,
 )
 from langchain_app.services.parsing import (
@@ -87,6 +92,76 @@ def test_pdf_geometry_recovers_caption_and_row_scope_marks():
         "scope_mark_table_row_from_pdf_text",
     }
     assert warnings == []
+
+
+def test_sparse_signal_quality_scope_mark_requires_matching_row_source():
+    from langchain_app.services.cnas_scope_mark_repair import repair_cached_scope_marks
+    pdf = next(Path("pdf").rglob("2GB25010404-0041.pdf"), None)
+    md_path = Path("local_md/2GB25010404-0041.md")
+    if pdf is None or not md_path.is_file():
+        pytest.skip("真实证书样本不可用")
+    markdown = md_path.read_text(encoding="utf-8")
+    before = '<td>Phase Error</td><td>1.05</td><td>&lt;3.0</td><td>P</td><td>0.58</td>'
+    assert before in markdown
+    repaired, count, scope_warnings = repair_cached_scope_marks(pdf, markdown)
+    assert count >= 1
+    assert scope_warnings == []
+    assert before + '<td>▽</td>' in repaired
+    warning_match = re.search(r"<!-- TABLE_CELL_WARNINGS_BASE64:([A-Za-z0-9+/=]+) -->", repaired)
+    assert warning_match is None
+    resolution_match = re.search(r"<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:([A-Za-z0-9+/=]+) -->", repaired)
+    assert resolution_match is not None
+    resolutions = json.loads(base64.b64decode(resolution_match.group(1)))
+    resolved_rows = {
+        (item["warning"]["page"], item["warning"]["table"], item["warning"]["row"])
+        for item in resolutions
+    }
+    assert resolved_rows == {(6, 0, 4), (8, 1, 4)}
+    assert all(item["evidence"]["source_coordinates_confirmed"] for item in resolutions)
+    altered = markdown.replace(before, before.replace('1.05', '1.06'), 1)
+    rejected, _, _ = repair_cached_scope_marks(pdf, altered)
+    assert before.replace('1.05', '1.06') + '<td>▽</td>' not in rejected
+    full_row = '<tr><td>2491.75</td>' + before + '</tr>'
+    duplicated = markdown.replace(full_row, full_row + full_row, 1)
+    rejected_duplicate, _, _ = repair_cached_scope_marks(pdf, duplicated)
+    assert before + '<td>▽</td>' not in rejected_duplicate
+
+
+def test_scope_mark_resolution_clears_only_marker_only_conflicts():
+    confirmation = {
+        "page": 8,
+        "table": 1,
+        "raw_row": 4,
+        "mark_column": 5,
+        "trailing_unlabelled_marker_column": True,
+        "source_coordinates_confirmed": True,
+        "source_bbox": [547.5, 350.0, 553.7, 356.0],
+    }
+    marker_only = {
+        "page": 8,
+        "table": 1,
+        "row": 4,
+        "warning_code": "TABLE_CELL_SOURCE_CONFLICT",
+        "conflicts": [{"column": 4, "mineru_value": "0.58", "pdf_text_value": "0.58 ▽"}],
+    }
+    numerical_conflict = {
+        **marker_only,
+        "conflicts": [{"column": 4, "mineru_value": "0.58", "pdf_text_value": "0.59 ▽"}],
+    }
+    unrelated_row = {**marker_only, "row": 3}
+    remaining, resolutions = _resolve_scope_mark_source_conflicts(
+        [marker_only, numerical_conflict, unrelated_row], [confirmation],
+    )
+    assert remaining == [numerical_conflict, unrelated_row]
+    assert len(resolutions) == 1
+    assert resolutions[0]["warning"] == marker_only
+
+    # A trailing unlabeled marker column is required before accepting a
+    # conflict reported against the immediately preceding measurement cell.
+    confirmation["trailing_unlabelled_marker_column"] = False
+    remaining, resolutions = _resolve_scope_mark_source_conflicts([marker_only], [confirmation])
+    assert remaining == [marker_only]
+    assert resolutions == []
 
 
 def test_json_normalizes_marker_column_and_marker_inside_uncertainty():
@@ -181,6 +256,32 @@ def test_scope_mark_matches_signed_fields_and_inherited_channel():
     before = span["html"]
     assert repair_cnas_scope_marks_from_pdf_text(pdf, middle) == ([], [])
     assert span["html"] == before
+
+
+def test_fresh_pdf_parse_clears_only_the_confirmed_scope_glyph_conflict():
+    html = _trigger_html(_TRIGGER_ROWS)
+    middle, _ = _table_middle(html)
+    pdf = _trigger_pdf(_TRIGGER_ROWS, mark_at=5)
+    middle["_table_cell_warnings"] = [
+        {
+            "page": 1, "table": 0, "row": 4,
+            "warning_code": "TABLE_CELL_SOURCE_CONFLICT",
+            "conflicts": [{"column": 3, "mineru_value": "2.0", "pdf_text_value": "2.0 ▽"}],
+        },
+        {
+            "page": 1, "table": 0, "row": 4,
+            "warning_code": "TABLE_CELL_SOURCE_CONFLICT",
+            "conflicts": [{"column": 2, "mineru_value": "-10", "pdf_text_value": "-11 ▽"}],
+        },
+    ]
+
+    repairs, warnings = repair_cnas_scope_marks_from_pdf_text(pdf, middle)
+
+    assert warnings == []
+    assert repairs
+    assert len(middle["_table_cell_warnings"]) == 1
+    assert middle["_table_cell_warnings"][0]["conflicts"][0]["column"] == 2
+    assert middle["_table_cell_warning_resolutions"][0]["warning"]["conflicts"][0]["column"] == 3
 
 
 @pytest.mark.parametrize("has_neighbor", [True, False])

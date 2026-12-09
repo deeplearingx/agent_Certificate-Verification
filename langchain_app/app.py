@@ -12,11 +12,15 @@ import threading
 from pathlib import Path
 from typing import List
 
-import streamlit as st
-
 # 添加项目根目录到路径
 project_root = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(project_root))
+
+from langchain_app.windows_error_mode import suppress_windows_crash_dialogs
+
+suppress_windows_crash_dialogs()
+
+import streamlit as st
 
 from langchain_app.utils.runtime_cache import apply_default_windows_ai_cache_env
 

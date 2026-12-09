@@ -126,7 +126,17 @@ def test_overall_outcome_uses_the_worst_check_status():
     from api.analytics import overall_outcome
 
     assert overall_outcome({}) == "UNKNOWN"
-    assert overall_outcome({"integrity": "**状态**：PASS"}) == "PASS"
+    assert overall_outcome({"integrity": "**状态**：PASS"}) == "UNKNOWN"
+    complete = {
+        "integrity": "**状态**：PASS",
+        "environment": "| PASS |",
+        "location": "- 判定: **PASS**",
+        "cycle": "| PASS |",
+        "parameter": "最终核验统计\n- **通过(PASS)**: 1 个测量点",
+    }
+    assert overall_outcome(complete) == "PASS"
+    complete["parameter"] = "unrecognized output"
+    assert overall_outcome(complete) == "UNKNOWN"
     checks = {"integrity": "**状态**：PASS", "location": "- 判定: **FAIL**", "cycle": "| REVIEW |"}
     assert overall_outcome(checks) == "FAIL"
 

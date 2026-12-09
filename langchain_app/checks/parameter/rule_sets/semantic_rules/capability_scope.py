@@ -72,6 +72,18 @@ class ModulationQualityCapabilityScopeHandler(DynamicRangeCapabilityScopeHandler
     name = "modulation_quality"
 
 
+class CnrConsistencyCapabilityScopeHandler(DynamicRangeCapabilityScopeHandler):
+    """载噪比一致性以 KB 范围确认 CMC 覆盖，不将能力下界当作证书允差 FAIL。"""
+
+    name = "cnr_consistency"
+
+
+class PositionConsistencyCapabilityScopeHandler(DynamicRangeCapabilityScopeHandler):
+    """定位一致性以 KB 范围确认 CMC 覆盖，不将能力下界当作证书允差 FAIL。"""
+
+    name = "position_consistency"
+
+
 class TransmissionDelayCapabilityScopeHandler(_CapabilityScopeRangeHandler):
     name = "transmission_delay"
 

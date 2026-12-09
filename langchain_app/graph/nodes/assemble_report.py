@@ -20,7 +20,8 @@ def _select_report_sections(state: VerificationState) -> list[str]:
 
 
 def assemble_report_node(state: VerificationState) -> VerificationState:
-    state.set_progress(1.0, "报告组装")
+    if not state.errors:
+        state.set_progress(1.0, "报告组装")
     state.add_log("开始报告组装")
 
     try:
@@ -35,11 +36,18 @@ def assemble_report_node(state: VerificationState) -> VerificationState:
         for idx, section in enumerate(_select_report_sections(state)):
             report.add_section(section, prepend_divider=idx > 0)
 
+        if state.errors:
+            report.add_section("## 流程异常\n" + "\n".join(f"- {message}" for message in state.errors if message))
+
         state.final_report = report.render()
-        state.emit_status("Verification completed")
-        state.emit_progress(100)
-        state.set_progress(1.0, "报告组装完成")
-        state.add_log("报告组装完成")
+        if state.errors:
+            state.emit_status("Verification failed")
+            state.add_log("核验未完成，已生成错误信息")
+        else:
+            state.emit_status("Verification completed")
+            state.emit_progress(100)
+            state.set_progress(1.0, "报告组装完成")
+            state.add_log("报告组装完成")
         return state
     except Exception as exc:
         state.emit_error(f"报告组装失败: {exc}")

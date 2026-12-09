@@ -54,6 +54,7 @@ def classify_check(key: str, content: str | None) -> str:
         summary = content.rsplit("最终核验统计", 1)[-1]
         if summary == content:
             return "UNKNOWN"
+        summary = re.split(r"\n(?:---|##\s*依据级明细)", summary, maxsplit=1)[0]
         counts = {
             "PASS": r"\*\*通过\(PASS\)\*\*:\s*(\d+)",
             "FAIL": r"\*\*失败\(FAIL\)\*\*:\s*(\d+)",
@@ -61,6 +62,12 @@ def classify_check(key: str, content: str | None) -> str:
             "ERROR": r"\*\*错误\(ERROR\)\*\*:\s*(\d+)",
         }
         found = {status: int(match.group(1)) for status, pattern in counts.items() if (match := re.search(pattern, summary))}
+        policy = re.search(r"\*\*策略放行\(PASS\)\*\*:\s*(\d+)", summary)
+        if policy and int(policy.group(1)) > 0:
+            found["PASS"] = found.get("PASS", 0) + int(policy.group(1))
+        pending = re.search(r"\*\*未完成\*\*:\s*(\d+)", summary)
+        if pending and int(pending.group(1)) > 0:
+            found["REVIEW"] = found.get("REVIEW", 0) + int(pending.group(1))
         if not found or not any(found.values()):
             return "UNKNOWN"
         return _priority([status for status, count in found.items() if count > 0])
@@ -75,7 +82,10 @@ def classify_check(key: str, content: str | None) -> str:
 
 def overall_outcome(checks: dict[str, str | None]) -> str:
     """Single task-level conclusion derived from the five checks."""
-    return _priority([classify_check(key, (checks or {}).get(key)) for key in CHECKS])
+    statuses = [classify_check(key, (checks or {}).get(key)) for key in CHECKS]
+    if any(status in statuses for status in ("ERROR", "FAIL", "REVIEW")):
+        return _priority(statuses)
+    return "UNKNOWN" if "UNKNOWN" in statuses else "PASS"
 
 
 def instrument_type(checks: dict[str, str | None]) -> str:

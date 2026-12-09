@@ -18,9 +18,11 @@ from .base import RangeEvalContext, NO_AMBIGUITY
 from .reference_oscillator import ReferenceOscillatorRangeHandler
 from .input_sensitivity import InputSensitivityRangeHandler
 from .capability_scope import (
+    CnrConsistencyCapabilityScopeHandler,
     DynamicRangeCapabilityScopeHandler,
     JitterCapabilityScopeHandler,
     ModulationQualityCapabilityScopeHandler,
+    PositionConsistencyCapabilityScopeHandler,
     PowerAccuracyCapabilityScopeHandler,
     TransmissionDelayCapabilityScopeHandler,
     TransmissionDelayConsistencyCapabilityScopeHandler,
@@ -40,6 +42,8 @@ SEMANTIC_RANGE_HANDLERS: Tuple[Any, ...] = (
     InputSensitivityRangeHandler(),
     DynamicRangeCapabilityScopeHandler(),
     ModulationQualityCapabilityScopeHandler(),
+    CnrConsistencyCapabilityScopeHandler(),
+    PositionConsistencyCapabilityScopeHandler(),
     PowerAccuracyCapabilityScopeHandler(),
     TransmissionDelayCapabilityScopeHandler(),
     TransmissionDelayConsistencyCapabilityScopeHandler(),

@@ -47,6 +47,9 @@ class EvaluationRecord:
     planner_summary: Dict[str, Any] = field(default_factory=dict)
     semantic_auditor_summary: Dict[str, Any] = field(default_factory=dict)
     display_fields: Dict[str, str] = field(default_factory=dict)
+    review_reason_code: str = ""
+    review_scope: str = ""
+    evidence_location: str = ""
 
 
 @dataclass
@@ -72,6 +75,9 @@ class ParamCheckRow:
     raw_row: Dict[str, str]
     review_reason_type: str = ""
     evaluation_record: Optional[EvaluationRecord] = None
+    review_reason_code: str = ""
+    review_scope: str = ""
+    evidence_location: str = ""
 
 
 @dataclass
@@ -89,6 +95,8 @@ class PlannerExecutionResult:
     selection_context: str
     note: str = ""
     trace: Optional[Dict[str, Any]] = None
+    effective_param: Optional[Dict[str, Any]] = None
+    applied_field_bindings: Dict[str, Dict[str, str]] = field(default_factory=dict)
 
 
 @dataclass

@@ -36,6 +36,8 @@ from langchain_app.services.mineru_table_cell_repair import (
     FREQUENCY_SOURCE_UNCONFIRMED,
     IMPEDANCE_SOURCE_UNCONFIRMED,
     PULSE_SOURCE_UNCONFIRMED,
+    _attach_table_source_attributes,
+    _iter_table_spans,
     repair_mineru_table_cells_from_pdf_text,
 )
 from langchain_app.services.cnas_scope_mark_repair import (
@@ -457,6 +459,8 @@ def do_parse_md_only(
                 md_writer=md_writer,
                 f_make_md_mode=f_make_md_mode,
                 is_pipeline=True,
+                table_warnings=middle_json.get("_table_cell_warnings"),
+                table_resolutions=middle_json.get("_table_cell_warning_resolutions"),
             )
             _write_mineru_debug_artifacts(
                 pdf_file_name=pdf_file_name,
@@ -502,6 +506,8 @@ def do_parse_md_only(
                     md_writer=md_writer,
                     f_make_md_mode=f_make_md_mode,
                     is_pipeline=False,
+                    table_warnings=middle_json.get("_table_cell_warnings"),
+                    table_resolutions=middle_json.get("_table_cell_warning_resolutions"),
                 )
                 _write_mineru_debug_artifacts(
                     pdf_file_name=pdf_file_name,
@@ -560,6 +566,8 @@ def do_parse_md_only(
                     md_writer=md_writer,
                     f_make_md_mode=f_make_md_mode,
                     is_pipeline=False,
+                    table_warnings=middle_json.get("_table_cell_warnings"),
+                    table_resolutions=middle_json.get("_table_cell_warning_resolutions"),
                 )
                 _write_mineru_debug_artifacts(
                     pdf_file_name=pdf_file_name,
@@ -577,15 +585,58 @@ def _write_md_only(
     md_writer: FileBasedDataWriter,
     f_make_md_mode: MakeMode,
     is_pipeline: bool,
+    table_warnings=None,
+    table_resolutions=None,
 ):
     """只写 md（保留 images/ 目录用于 md 引用）"""
+    _attach_pdf_table_source_coordinates(pdf_info)
     image_dir = str(os.path.basename(local_image_dir))
     make_func = pipeline_union_make if is_pipeline else vlm_union_make
 
     md_content_str = make_func(pdf_info, f_make_md_mode, image_dir)
+    if table_resolutions:
+        import base64
+        import json
+
+        payload = json.dumps(table_resolutions, ensure_ascii=False).encode("utf-8")
+        encoded = base64.b64encode(payload).decode("ascii")
+        md_content_str = f"<!-- TABLE_CELL_WARNING_RESOLUTIONS_BASE64:{encoded} -->\n\n" + md_content_str
+    if table_warnings:
+        import base64
+        import json
+
+        payload = json.dumps(table_warnings, ensure_ascii=False).encode("utf-8")
+        encoded = base64.b64encode(payload).decode("ascii")
+        md_content_str = f"<!-- TABLE_CELL_WARNINGS_BASE64:{encoded} -->\n\n" + md_content_str
     md_writer.write_string(f"{pdf_file_name}.md", md_content_str)
 
     logger.info(f"[MD-ONLY] local output dir is {md_writer.base_dir if hasattr(md_writer, 'base_dir') else 'N/A'}")
+
+
+def _attach_pdf_table_source_coordinates(pdf_info) -> None:
+    """Preserve source page/table coordinates in Markdown table HTML."""
+    for page_position, page_info in enumerate(pdf_info or []):
+        raw_page_index = page_info.get("page_idx")
+        try:
+            page_number = int(raw_page_index if raw_page_index is not None else page_position) + 1
+        except (TypeError, ValueError):
+            page_number = page_position + 1
+        for table_index, (span, bbox_value) in enumerate(
+            table_span
+            for block in page_info.get("para_blocks", []) or []
+            for table_span in _iter_table_spans(block)
+        ):
+            attributes = (
+                f' data-docverify-source-page="{page_number}"'
+                f' data-docverify-source-table="{table_index}"'
+            )
+            try:
+                bbox = tuple(float(value) for value in bbox_value)
+            except (TypeError, ValueError):
+                bbox = ()
+            if len(bbox) == 4:
+                attributes += ' data-docverify-source-bbox="' + ",".join(f"{value:g}" for value in bbox) + '"'
+            span["html"] = _attach_table_source_attributes(str(span.get("html") or ""), attributes)
 
 
 def parse_doc_md_only(

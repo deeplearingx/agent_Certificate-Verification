@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 import logging
+from pathlib import Path
 
 import fitz
 import pytest
+from bs4 import BeautifulSoup
 
 from langchain_app.services.md_parser_pipeline import parse_md_to_json
 from langchain_app.services.mineru_table_cell_repair import (
@@ -14,14 +16,97 @@ from langchain_app.services.mineru_table_cell_repair import (
     PULSE_SOURCE_UNCONFIRMED,
     PULSE_TIME_SOURCE_UNCONFIRMED,
     repair_cached_pulse_tables,
+    repair_cached_wave_amplitude_tables,
     repair_mineru_table_cells_from_pdf_text,
 )
+from langchain_app.services import mineru_table_cell_repair as table_repair
 from langchain_app.services.parsing import (
     _build_pdf_md_cache_metadata,
     _write_pdf_md_cache_metadata,
     pdf_to_md_first_step,
 )
 from langchain_app.utils.config import AppConfig
+
+
+def test_wave_amplitude_merged_channel_and_impedance_require_pdf_evidence():
+    def words(values, y):
+        return [
+            table_repair._PdfWord(text=value, bbox=(x, y, x + 4, y + 4))
+            for x, value in zip(range(20, 340, 40), values) if value
+        ]
+
+    heading = words(["CH", "Z", "N", "R", "E", "L", "P", "U"], 5)
+    values = [
+        ["", "", "(Vp-p)", "(Vp-p)", "(Vp-p)", "(Vp-p)", "", "(Vp-p)"],
+        ["CH2", "50 Ω", "10.0", "9.9", "0.1", "±0.2", "P", "0.01"],
+        ["", "High Z", "20.0", "19.9", "0.1", "±0.2", "P", "0.02"],
+        ["", "", "5.0", "4.9", "0.1", "±0.2", "P", "0.01"],
+    ]
+    section = table_repair._VerifiedTableSection(
+        title="正弦波输出幅度", key="wave", kind="wave_amplitude", page=5,
+        header=heading, body=[words(row, 20 + i * 10) for i, row in enumerate(values)],
+    )
+    html = """<table><tr><td>header</td></tr>
+      <tr><td rowspan="2">CH2</td><td rowspan="2">50 Ω</td><td>(Vp-p)</td><td>(Vp-p)</td><td>(Vp-p)</td><td>(Vp-p)</td><td></td><td>(Vp-p)</td></tr>
+      <tr><td>10.0</td><td>9.9</td><td>0.1</td><td>±0.2</td><td>P</td><td>0.01</td></tr>
+      <tr><td colspan="2" rowspan="2">High Z</td><td>20.0</td><td>19.9</td><td>0.1</td><td>±0.2</td><td>P</td><td>0.02</td></tr>
+      <tr><td>5.0</td><td>4.9</td><td>0.1</td><td>±0.2</td><td>P</td><td>0.01</td></tr></table>"""
+    soup = BeautifulSoup(html, "html.parser")
+    table = soup.find("table")
+    repairs, warnings = table_repair._read_verified_wave_amplitude_table(
+        table_repair._expand_html_rows(table), 1, section,
+    )
+    assert not warnings
+    assert [item["repair_type"] for item in repairs] == ["wave_amplitude_group_span_from_pdf_text"]
+    row = table_repair._expand_html_rows(table)[3]
+    assert [(cell.start_column, cell.text) for cell in row.cells[:2]] == [(0, "CH2"), (1, "High Z")]
+    assert repairs[0]["source_bbox"] and repairs[0]["source_channel_bbox"]
+
+    altered = BeautifulSoup(html.replace("19.9", "19.8"), "html.parser").find("table")
+    before = str(altered)
+    repairs, warnings = table_repair._read_verified_wave_amplitude_table(
+        table_repair._expand_html_rows(altered), 1, section,
+    )
+    assert not repairs
+    assert warnings and warnings[0]["reason"] == "measurement_anchors_disagree"
+    assert str(altered) == before
+
+
+def test_wave_amplitude_uncertainty_uses_corresponding_pdf_row(tmp_path):
+    pdf = Path("pdf/通用计数器/2GB26001607-0027.pdf")
+    markdown_path = Path("local_md/2GB26001607-0027.md")
+    if not pdf.exists() or not markdown_path.exists():
+        pytest.skip("本地证书样本不可用")
+    markdown = markdown_path.read_text(encoding="utf-8")
+    markdown = markdown.replace(
+        "<td>4.995</td><td>0.005</td><td>±0.051</td><td>P</td><td>0.003</td>",
+        "<td>4.995</td><td>0.005</td><td>±0.051</td><td>P</td><td>0.001</td>",
+    )
+    markdown = markdown.replace(
+        '<td rowspan="3">High Z</td><td>20.0</td><td>19.979</td><td>0.021</td><td>±0.201</td><td>P</td><td>0.010</td>',
+        '<td rowspan="3">High Z</td><td>19.979</td><td>0.021</td><td>±0.201</td><td>P</td><td>0.010</td><td>0.003</td>',
+    )
+    corrected, repairs, _ = repair_cached_wave_amplitude_tables(pdf, markdown)
+    target = [r for r in repairs if r["section"].startswith("5 三角波") and r.get("field") == "uncertainty"]
+    assert len(target) == 1
+    assert (target[0]["old_value"], target[0]["new_value"]) == ("0.001", "0.003")
+    assert "<td>4.995</td><td>0.005</td><td>±0.051</td><td>P</td><td>0.003</td>" in corrected
+    assert any(r["repair_type"] == "wave_amplitude_row_shift_from_pdf_text" for r in repairs)
+    path = tmp_path / "corrected.md"
+    path.write_text(corrected, encoding="utf-8")
+    parsed = parse_md_to_json(str(path))
+    row = next(
+        item for item in parsed["依据参数_中间数据"]
+        if item.get("项目名称", "").startswith("5 三角波")
+        and item.get("__normalized_fields", {}).get("reference_value", "").startswith("4.995")
+    )
+    assert row["__normalized_fields"]["cert_u"].startswith("0.003")
+
+    altered = markdown.replace("<td>4.995</td>", "<td>4.994</td>", 1)
+    unchanged, repairs, warnings = repair_cached_wave_amplitude_tables(pdf, altered)
+    assert "<td>4.994</td><td>0.005</td><td>±0.051</td><td>P</td><td>0.001</td>" in unchanged
+    assert not any(r["section"].startswith("5 三角波") for r in repairs)
+    assert any(w["reason"] == "measurement_anchors_disagree" for w in warnings)
 
 
 def _pdf_bytes(lines: list[tuple[float, float, str]]) -> bytes:

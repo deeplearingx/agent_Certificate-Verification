@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 
@@ -13,6 +14,123 @@ from langchain_app.services.parsing import (
 )
 from langchain_app.utils import AppConfig
 from langchain_app.utils.runtime_cache import resolve_mineru_backend
+
+
+def test_mineru_worker_mode_does_not_import_native_parser_in_parent(monkeypatch):
+    import importlib
+    from langchain_app.services import parsing
+
+    imported = []
+    sentinel = object()
+    monkeypatch.setattr(importlib, "import_module", lambda name: imported.append(name) or sentinel)
+    monkeypatch.setenv("DOC_VERIFICATION_MINERU_SUBPROCESS", "1")
+    assert parsing._load_pdf_md_module() is None
+    assert imported == []
+    monkeypatch.setenv("DOC_VERIFICATION_MINERU_SUBPROCESS", "0")
+    assert parsing._load_pdf_md_module() is sentinel
+    assert imported == ["pdf_md"]
+
+
+def test_mineru_worker_log_is_outside_ephemeral_output_dir(tmp_path):
+    from langchain_app.services import parsing
+
+    mineru_tmp_root = tmp_path / "mineru-output"
+    mineru_tmp_root.mkdir()
+    with tempfile.TemporaryDirectory(dir=mineru_tmp_root) as output_dir:
+        output_path = Path(output_dir)
+        log_path = parsing._mineru_worker_log_path(output_path)
+        log_path.write_text("worker log", encoding="utf-8")
+
+    assert not output_path.exists()
+    assert log_path.exists()
+    assert output_path not in log_path.parents
+    log_path.unlink()
+
+
+def test_pdf_to_md_timeout_fallback_survives_open_worker_log(tmp_path, monkeypatch):
+    from langchain_app.services import parsing
+
+    config = _build_config(tmp_path)
+    config.local_md_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4")
+    monkeypatch.setitem(sys.modules, "pdf_md", types.SimpleNamespace())
+    opened_logs = []
+
+    def timeout_with_open_log(_module, *, output_dir, **_kwargs):
+        log_path = parsing._mineru_worker_log_path(Path(output_dir))
+        log_stream = log_path.open("w", encoding="utf-8")
+        log_stream.write("parse timed out")
+        log_stream.flush()
+        opened_logs.append((log_path, log_stream))
+        raise TimeoutError("MinerU parse timed out")
+
+    def write_fallback(_pdf_path: Path, dst_md_path: Path) -> Path:
+        dst_md_path.write_text(
+            "<!-- PDF_PARSE_FALLBACK: pymupdf-text -->\\n",
+            encoding="utf-8",
+        )
+        return dst_md_path
+
+    monkeypatch.setattr(parsing, "_run_pdf_md_parse_with_capture", timeout_with_open_log)
+    monkeypatch.setattr(parsing, "_write_pymupdf_text_fallback", write_fallback)
+
+    try:
+        result = pdf_to_md_first_step(pdf_path, config)
+        assert result == config.local_md_dir / "sample.md"
+        assert "PDF_PARSE_FALLBACK" in result.read_text(encoding="utf-8")
+        assert opened_logs and opened_logs[0][1].closed is False
+    finally:
+        for log_path, log_stream in opened_logs:
+            log_stream.close()
+            log_path.unlink(missing_ok=True)
+
+
+def test_source_matched_cache_rejects_pymupdf_text_fallback(tmp_path):
+    from langchain_app.services import parsing
+
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4 source")
+    md_path = tmp_path / "sample.md"
+    md_path.write_text(
+        "<!-- PDF_PARSE_FALLBACK: pymupdf-text -->\\ntext only",
+        encoding="utf-8",
+    )
+    metadata = {
+        "source_sha256": parsing._sha256_file(pdf_path),
+        "source_size": pdf_path.stat().st_size,
+        "parser_config": {"backend": "pymupdf-text"},
+    }
+    parsing._pdf_md_cache_meta_path(md_path).write_text(
+        json.dumps(metadata),
+        encoding="utf-8",
+    )
+
+    assert not parsing._pdf_md_cache_source_matches(md_path, metadata)
+
+
+def test_pdf_to_md_worker_path_does_not_import_pdf_md_in_parent(tmp_path, monkeypatch):
+    import importlib
+    from langchain_app.services import parsing
+
+    config = _build_config(tmp_path)
+    pdf_path = tmp_path / "sample.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4")
+    monkeypatch.setenv("DOC_VERIFICATION_MINERU_SUBPROCESS", "1")
+    real_import = importlib.import_module
+
+    def guarded_import(name, *args, **kwargs):
+        assert name != "pdf_md", "native parser was imported in the parent"
+        return real_import(name, *args, **kwargs)
+
+    def fake_worker(module, *, output_dir, **kwargs):
+        assert module is None
+        (Path(output_dir) / "sample.md").write_text("# parsed", encoding="utf-8")
+        return ""
+
+    monkeypatch.setattr(importlib, "import_module", guarded_import)
+    monkeypatch.setattr(parsing, "_run_pdf_md_parse_in_subprocess", fake_worker)
+    assert pdf_to_md_first_step(pdf_path, config).read_text(encoding="utf-8") == "# parsed"
 
 
 def _hybrid_backend() -> str:
